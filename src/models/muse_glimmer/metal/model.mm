@@ -8,6 +8,8 @@
 #include "metal/kernels_source_embed.hpp"
 #endif
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1324,8 +1326,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     if (const char* ev = std::getenv("WARPGRID_MG_LINEAR_MULTI_M_MAX"); ev && ev[0] != '\0') {
         errno = 0;
         char* end = nullptr;
-        long v = std::strtol(ev, &end, 10);
-        if (end == ev || *end != '\0' || errno != 0) {
+        const bool bad_prefix = (std::isspace((unsigned char)ev[0]) != 0);
+        long v = bad_prefix ? 0L : std::strtol(ev, &end, 10);
+        if (bad_prefix || end == ev || *end != '\0' || errno != 0) {
             fprintf(stderr,
                     "[warpgrid] Warning: invalid WARPGRID_MG_LINEAR_MULTI_M_MAX='%s'; keeping default 3\n",
                     ev);
