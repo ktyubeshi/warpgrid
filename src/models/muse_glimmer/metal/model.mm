@@ -342,6 +342,130 @@ struct MuseGlimmerModel::Impl {
     size_t kv_bytes_total = 0;
     size_t weight_bytes_total = 0;
 
+    struct OptionalPsoStatus {
+        std::string name;
+        bool ok = false;
+        std::string reason;
+    };
+    std::vector<OptionalPsoStatus> optional_pso_status;
+
+    enum class LinearCaller : uint8_t {
+        TargetOProj = 0,
+        TargetMlpDn = 1,
+        Df2Draft = 2,
+        Df2Ctx = 3,
+        BatchDecode = 4,
+        Other = 5,
+        Count = 6
+    };
+    enum class LinearPath : uint8_t {
+        Gemv1 = 0,
+        MultiM = 1,
+        Mpp16 = 2,
+        Mpp16SplitK = 3,
+        Mpp32 = 4,
+        DeqBf16Mpp128 = 5,
+        Mpp128 = 6,
+        Count = 7
+    };
+    static constexpr size_t kMBucketCount = 14u;
+    uint32_t linear_multi_m_max = 3u;
+    bool trace_dispatch = false;
+    bool trace_printed = false;
+    uint64_t linear_path_m[(size_t)LinearPath::Count][kMBucketCount] = {};
+    uint64_t linear_caller_path[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
+    uint64_t linear_caller_m8[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
+    uint64_t verify_calls = 0;
+    uint64_t verify_L_hist[18] = {};
+    double verify_wall_ms = 0.0;
+
+    static size_t m_bucket(uint32_t M) {
+        if (M >= 1u && M <= 9u) return (size_t)(M - 1u);
+        if (M <= 16u) return 9u;
+        if (M <= 32u) return 10u;
+        if (M < 96u) return 11u;
+        if (M < 256u) return 12u;
+        return 13u;
+    }
+
+    void reset_trace() {
+        trace_printed = false;
+        std::memset(linear_path_m, 0, sizeof(linear_path_m));
+        std::memset(linear_caller_path, 0, sizeof(linear_caller_path));
+        std::memset(linear_caller_m8, 0, sizeof(linear_caller_m8));
+        verify_calls = 0;
+        std::memset(verify_L_hist, 0, sizeof(verify_L_hist));
+        verify_wall_ms = 0.0;
+    }
+
+    void record_linear_trace(LinearCaller caller, LinearPath path, uint32_t M) {
+        const size_t ci = (size_t)caller;
+        const size_t pi = (size_t)path;
+        linear_path_m[pi][m_bucket(M)]++;
+        linear_caller_path[ci][pi]++;
+        if (M == 8u) linear_caller_m8[ci][pi]++;
+    }
+
+    void print_dispatch_trace() {
+        if (!trace_dispatch || trace_printed) return;
+        uint64_t total_linear = 0;
+        for (size_t p = 0; p < (size_t)LinearPath::Count; ++p) {
+            for (size_t b = 0; b < kMBucketCount; ++b) total_linear += linear_path_m[p][b];
+        }
+        if (total_linear == 0 && verify_calls == 0) return;
+        trace_printed = true;
+        static const char* kPathNames[(size_t)LinearPath::Count] = {
+            "Gemv1", "MultiM", "Mpp16", "Mpp16SplitK", "Mpp32", "DeqBf16Mpp128", "Mpp128"
+        };
+        static const char* kCallerNames[(size_t)LinearCaller::Count] = {
+            "target_oproj", "target_mlp_dn", "df2_draft", "df2_ctx", "batch_decode", "other"
+        };
+        static const char* kBucketNames[kMBucketCount] = {
+            "M=1", "M=2", "M=3", "M=4", "M=5", "M=6", "M=7", "M=8", "M=9",
+            "M=10-16", "M=17-32", "M=33-95", "M=96-255", "M>=256"
+        };
+        fprintf(stderr, "[mg-trace] linear_multi_m_max=%u verify_calls=%llu verify_avg_ms=%.3f",
+                linear_multi_m_max, (unsigned long long)verify_calls,
+                verify_calls > 0 ? verify_wall_ms / (double)verify_calls : 0.0);
+        for (size_t l = 0; l < 18u; ++l) {
+            if (verify_L_hist[l] > 0) {
+                fprintf(stderr, " L=%zu:%llu", l, (unsigned long long)verify_L_hist[l]);
+            }
+        }
+        fprintf(stderr, "\n");
+        for (size_t p = 0; p < (size_t)LinearPath::Count; ++p) {
+            bool any = false;
+            for (size_t b = 0; b < kMBucketCount; ++b) {
+                if (linear_path_m[p][b] > 0) { any = true; break; }
+            }
+            if (!any) continue;
+            fprintf(stderr, "[mg-trace] path=%s", kPathNames[p]);
+            for (size_t b = 0; b < kMBucketCount; ++b) {
+                if (linear_path_m[p][b] > 0) {
+                    fprintf(stderr, " %s:%llu", kBucketNames[b], (unsigned long long)linear_path_m[p][b]);
+                }
+            }
+            fprintf(stderr, "\n");
+        }
+        for (size_t c = 0; c < (size_t)LinearCaller::Count; ++c) {
+            bool any = false;
+            for (size_t p = 0; p < (size_t)LinearPath::Count; ++p) {
+                if (linear_caller_path[c][p] > 0) { any = true; break; }
+            }
+            if (!any) continue;
+            fprintf(stderr, "[mg-trace] caller=%s", kCallerNames[c]);
+            for (size_t p = 0; p < (size_t)LinearPath::Count; ++p) {
+                if (linear_caller_path[c][p] > 0) {
+                    fprintf(stderr, " %s:%llu", kPathNames[p], (unsigned long long)linear_caller_path[c][p]);
+                    if (linear_caller_m8[c][p] > 0) {
+                        fprintf(stderr, "(M8:%llu)", (unsigned long long)linear_caller_m8[c][p]);
+                    }
+                }
+            }
+            fprintf(stderr, "\n");
+        }
+    }
+
     id<MTLComputePipelineState> make_pso(const char* name) {
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
         if (!fn) throw std::runtime_error(std::string("Missing Metal kernel: ") + name);
@@ -356,9 +480,19 @@ struct MuseGlimmerModel::Impl {
 
     id<MTLComputePipelineState> make_pso_optional(const char* name) {
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-        if (!fn) return nil;
+        if (!fn) {
+            optional_pso_status.push_back({name, false, "missing_function"});
+            return nil;
+        }
         NSError* err = nil;
-        return [dev newComputePipelineStateWithFunction:fn error:&err];
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) {
+            optional_pso_status.push_back({name, false,
+                                           err ? err.localizedDescription.UTF8String : "pso_error"});
+            return nil;
+        }
+        optional_pso_status.push_back({name, true, "ok"});
+        return pso;
     }
 
     id<MTLComputePipelineState> make_pso_u32(const char* name, uint32_t c0) {
@@ -438,9 +572,11 @@ struct MuseGlimmerModel::Impl {
     }
 
     void encode_linear(id<MTLComputeCommandEncoder> enc, uint32_t M,
-                       id<MTLBuffer> A, const MetalNvfp4Weight& W, id<MTLBuffer> C) {
+                       id<MTLBuffer> A, const MetalNvfp4Weight& W, id<MTLBuffer> C,
+                       LinearCaller caller = LinearCaller::Other) {
         MgNvfp4GemvParams gp{M, W.N, W.K, W.gscale};
         if (M == 1u) {
+            if (trace_dispatch) record_linear_trace(caller, LinearPath::Gemv1, M);
             [enc setComputePipelineState:p_gemv1];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
@@ -449,7 +585,8 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 7u) / 8u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (M <= 3u) {
+        } else if (M >= 2u && M <= linear_multi_m_max && M <= 8u && p_gemvm[M] != nil) {
+            if (trace_dispatch) record_linear_trace(caller, LinearPath::MultiM, M);
             [enc setComputePipelineState:p_gemvm[M]];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
@@ -460,6 +597,7 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M <= 32u && p_gemm16 != nil) {
             if (W.K >= 16384u && W.N <= 8192u && p_gemm16_splitk != nil && p_splitk4_reduce != nil) {
+                if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp16SplitK, M);
                 const size_t need = 4u * (size_t)M * (size_t)W.N * sizeof(float);
                 if (need > d_splitk_cap) {
                     d_splitk_buf = alloc_private(need);
@@ -482,6 +620,7 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
+                if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp16, M);
                 [enc setComputePipelineState:p_gemm16];
                 [enc setBuffer:A offset:0 atIndex:0];
                 [enc setBuffer:W.fp4 offset:0 atIndex:1];
@@ -492,6 +631,7 @@ struct MuseGlimmerModel::Impl {
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else if (M < 96u) {
+            if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp32, M);
             [enc setComputePipelineState:p_gemm32];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
@@ -501,6 +641,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M >= 256u && p_dequant_bf16 != nil && p_bf16_gemm128 != nil) {
+            if (trace_dispatch) record_linear_trace(caller, LinearPath::DeqBf16Mpp128, M);
             const size_t need = (size_t)W.N * (size_t)W.K * 2u;
             if (need > d_w_deq_cap) {
                 d_w_deq = alloc_private(need);
@@ -523,6 +664,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 127u) / 128u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
+            if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp128, M);
             [enc setComputePipelineState:p_gemm];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
@@ -784,7 +926,7 @@ struct MuseGlimmerModel::Impl {
                             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
 
-                    encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out);
+                    encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj);
 
                     MgPostNormResParams pnp1{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
                     [enc setComputePipelineState:p_post_pre];
@@ -797,7 +939,7 @@ struct MuseGlimmerModel::Impl {
                     [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                     encode_gate_up(enc, T, lw, I, D);
-                    encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out);
+                    encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out, LinearCaller::TargetMlpDn);
 
                     if (l + 1 < cfg.num_hidden_layers) {
                         MgPostNormResParams pnp2{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
@@ -952,7 +1094,7 @@ struct MuseGlimmerModel::Impl {
                 }
             });
             run_timed(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc) {
-                encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out);
+                encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj);
             });
             run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 MgPostNormResParams pnp1{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
@@ -969,7 +1111,7 @@ struct MuseGlimmerModel::Impl {
                 encode_gate_up(enc, T, lw, I, D);
             });
             run_timed(prof.mlp_dn_ms, [&](id<MTLComputeCommandEncoder> enc) {
-                encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out);
+                encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out, LinearCaller::TargetMlpDn);
             });
             run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 if (l + 1 < cfg.num_hidden_layers) {
@@ -1101,7 +1243,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&attnp length:sizeof(attnp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                encode_linear(enc, B, d_attn_out, lw.o_proj, d_sub_out);
+                encode_linear(enc, B, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::BatchDecode);
 
                 MgPostNormResParams pnp1{B, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
                 [enc setComputePipelineState:p_post_pre];
@@ -1114,7 +1256,7 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
                 encode_gate_up(enc, B, lw, I, D);
-                encode_linear(enc, B, d_mlp_act, lw.mlp_down_proj, d_sub_out);
+                encode_linear(enc, B, d_mlp_act, lw.mlp_down_proj, d_sub_out, LinearCaller::BatchDecode);
 
                 if (l + 1 < cfg.num_hidden_layers) {
                     MgPostNormResParams pnp2{B, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
@@ -1170,10 +1312,40 @@ struct MuseGlimmerModel::Impl {
 };
 
 MuseGlimmerModel::MuseGlimmerModel() : impl_(std::make_unique<Impl>()) {}
-MuseGlimmerModel::~MuseGlimmerModel() = default;
+MuseGlimmerModel::~MuseGlimmerModel() {
+    if (impl_) impl_->print_dispatch_trace();
+}
 
 void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
     auto t0 = std::chrono::steady_clock::now();
+    impl_->optional_pso_status.clear();
+    impl_->reset_trace();
+    impl_->linear_multi_m_max = 3u;
+    if (const char* ev = std::getenv("WARPGRID_MG_LINEAR_MULTI_M_MAX"); ev && ev[0] != '\0') {
+        errno = 0;
+        char* end = nullptr;
+        long v = std::strtol(ev, &end, 10);
+        if (end == ev || *end != '\0' || errno != 0) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_LINEAR_MULTI_M_MAX='%s'; keeping default 3\n",
+                    ev);
+        } else if (v < 1L) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: WARPGRID_MG_LINEAR_MULTI_M_MAX=%ld < 1; clamping to 1\n", v);
+            impl_->linear_multi_m_max = 1u;
+        } else if (v > 8L) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: WARPGRID_MG_LINEAR_MULTI_M_MAX=%ld > 8; clamping to 8\n", v);
+            impl_->linear_multi_m_max = 8u;
+        } else {
+            impl_->linear_multi_m_max = (uint32_t)v;
+        }
+    }
+    if (const char* tev = std::getenv("WARPGRID_MG_TRACE_DISPATCH")) {
+        impl_->trace_dispatch = (std::strcmp(tev, "1") == 0);
+    } else {
+        impl_->trace_dispatch = false;
+    }
     cfg = MuseGlimmerConfig::load(model_dir + "/config.json");
     impl_->logit_softcap = cfg.final_logit_softcapping;
     cfg.final_logit_softcapping = 0.0f;
@@ -1239,6 +1411,31 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_attn_p = impl_->make_pso("mg_attn_gated_prefill");
     impl_->p_lm_mpp32 = impl_->make_pso("mg_nvfp4_lm_head_mpp32");
     impl_->p_argmax = impl_->make_pso("mg_argmax_f32");
+
+    {
+#ifdef WARPGRID_METAL_PRECOMPILED
+        const int precompiled = 1;
+#else
+        const int precompiled = 0;
+#endif
+        std::string opt_summary;
+        for (size_t i = 0; i < impl_->optional_pso_status.size(); ++i) {
+            const auto& st_opt = impl_->optional_pso_status[i];
+            if (i > 0) opt_summary += ' ';
+            opt_summary += st_opt.name;
+            opt_summary += '=';
+            if (st_opt.ok) {
+                opt_summary += "ok";
+            } else {
+                opt_summary += "FAIL(";
+                opt_summary += st_opt.reason;
+                opt_summary += ')';
+            }
+        }
+        fprintf(stderr,
+                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u trace=%d optional=[%s]\n",
+                precompiled, impl_->linear_multi_m_max, impl_->trace_dispatch ? 1 : 0, opt_summary.c_str());
+    }
 
     st.open(model_dir);
     const std::string lm_prefix = st.has("model.language_model.embed_tokens.weight")
@@ -1684,7 +1881,8 @@ void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_
         [enc setBytes:&cp length:sizeof(cp) atIndex:2];
         [enc dispatchThreads:MTLSizeMake(n_taps * D, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        impl_->encode_linear(enc, T, impl_->df2_ctx_cat, impl_->df2_fc, impl_->df2_ctx_fc);
+        impl_->encode_linear(enc, T, impl_->df2_ctx_cat, impl_->df2_fc, impl_->df2_ctx_fc,
+                             Impl::LinearCaller::Df2Ctx);
 
         Df2RmsParams rp{T, D, impl_->df2_eps};
         [enc setComputePipelineState:impl_->p_df2_rmsnorm];
@@ -1696,8 +1894,10 @@ void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_
 
         for (int l = 0; l < impl_->df2_num_layers; ++l) {
             const auto& dlw = impl_->df2_layers[(size_t)l];
-            impl_->encode_linear(enc, T, impl_->df2_ctx_norm, dlw.k_proj, impl_->df2_ctx_k);
-            impl_->encode_linear(enc, T, impl_->df2_ctx_norm, dlw.v_proj, impl_->df2_ctx_v);
+            impl_->encode_linear(enc, T, impl_->df2_ctx_norm, dlw.k_proj, impl_->df2_ctx_k,
+                                 Impl::LinearCaller::Df2Ctx);
+            impl_->encode_linear(enc, T, impl_->df2_ctx_norm, dlw.v_proj, impl_->df2_ctx_v,
+                                 Impl::LinearCaller::Df2Ctx);
 
             Df2QkRopeParams qrp{(uint32_t)start_pos, T, (uint32_t)impl_->df2_kv_heads,
                                 (uint32_t)impl_->df2_head_dim, impl_->df2_rope_theta, impl_->df2_eps};
@@ -1821,9 +2021,9 @@ void MuseGlimmerModel::draft_tokens(
             [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.q_proj, impl_->df2_q);
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.k_proj, impl_->df2_k);
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.v_proj, impl_->df2_v);
+            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.q_proj, impl_->df2_q, Impl::LinearCaller::Df2Draft);
+            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.k_proj, impl_->df2_k, Impl::LinearCaller::Df2Draft);
+            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.v_proj, impl_->df2_v, Impl::LinearCaller::Df2Draft);
 
             Df2QkRopeParams qrp_q{(uint32_t)anchor_pos, B, (uint32_t)impl_->df2_heads,
                                   (uint32_t)impl_->df2_head_dim, impl_->df2_rope_theta, impl_->df2_eps};
@@ -1857,7 +2057,7 @@ void MuseGlimmerModel::draft_tokens(
             [enc dispatchThreadgroups:MTLSizeMake((uint32_t)impl_->df2_heads, B, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-            impl_->encode_linear(enc, B, impl_->df2_attn_out, dlw.o_proj, impl_->df2_proj_out);
+            impl_->encode_linear(enc, B, impl_->df2_attn_out, dlw.o_proj, impl_->df2_proj_out, Impl::LinearCaller::Df2Draft);
 
             Df2ConvParams cv1{B, D, (uint32_t)impl_->df2_group_size, 1u};
             [enc setComputePipelineState:impl_->p_df2_conv];
@@ -1885,8 +2085,8 @@ void MuseGlimmerModel::draft_tokens(
             [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.gate_proj, impl_->df2_mlp_g);
-            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.up_proj, impl_->df2_mlp_u);
+            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.gate_proj, impl_->df2_mlp_g, Impl::LinearCaller::Df2Draft);
+            impl_->encode_linear(enc, B, impl_->df2_xc, dlw.up_proj, impl_->df2_mlp_u, Impl::LinearCaller::Df2Draft);
             {
                 MgSwigluParams sp{B * I};
                 uint32_t n4 = (B * I + 3u) / 4u;
@@ -1898,7 +2098,7 @@ void MuseGlimmerModel::draft_tokens(
                 [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-            impl_->encode_linear(enc, B, impl_->df2_mlp_g, dlw.down_proj, impl_->df2_proj_out);
+            impl_->encode_linear(enc, B, impl_->df2_mlp_g, dlw.down_proj, impl_->df2_proj_out, Impl::LinearCaller::Df2Draft);
 
             [enc setComputePipelineState:impl_->p_df2_conv];
             [enc setBuffer:impl_->df2_proj_out offset:0 atIndex:0];
@@ -2014,8 +2214,18 @@ void MuseGlimmerModel::forward_verify_greedy(
         h.insert(h.end(), h_tokens, h_tokens + L);
     }
     std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)L * sizeof(int32_t));
-    impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)start_pos, (uint32_t)slot_id,
-                                   true, true, profile_stages);
+    if (impl_->trace_dispatch) {
+        auto vt0 = std::chrono::steady_clock::now();
+        impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)start_pos, (uint32_t)slot_id,
+                                       true, true, profile_stages);
+        impl_->verify_wall_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - vt0).count();
+        impl_->verify_calls++;
+        impl_->verify_L_hist[(size_t)std::clamp(L, 0, 17)]++;
+    } else {
+        impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)start_pos, (uint32_t)slot_id,
+                                       true, true, profile_stages);
+    }
     std::memcpy(h_out_tokens, impl_->d_out_ids.contents, (size_t)L * sizeof(int32_t));
 }
 
@@ -2175,6 +2385,7 @@ void MuseGlimmerModel::reset_profile() {
 }
 
 void MuseGlimmerModel::print_profile() {
+    if (impl_->trace_dispatch) impl_->print_dispatch_trace();
     const auto& prof = impl_->prof;
     if (prof.steps <= 0) return;
     const double n = (double)prof.steps;
