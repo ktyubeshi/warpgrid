@@ -37,11 +37,19 @@ struct DispatchSnapshot {
     uint64_t gate_up_mpp32 = 0;
     uint64_t gate_up_mpp64 = 0;
     uint64_t gate_up_deq_sg8 = 0;
+    uint64_t attn_gqa_sram32 = 0;
+    uint64_t attn_gqa_devq64 = 0;
+    uint64_t attn_gqa_splitkv = 0;
+    uint32_t attn_gqa_splits_min = 0;
+    uint32_t attn_gqa_splits_max = 0;
+    uint64_t attn_decode_legacy = 0;
+    uint64_t attn_decode_splitkv = 0;
 };
 void set_metal31_source_override(const char* path);
 void begin_silent_trace(MuseGlimmerModel& m);
 DispatchSnapshot read_trace(const MuseGlimmerModel& m);
 void set_e5_pso_enabled(MuseGlimmerModel& m, uint32_t slot_idx, bool enabled);
+void set_e6_pso_enabled(MuseGlimmerModel& m, uint32_t slot_idx, bool enabled);
 int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
                      const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
                      float gscale, uint16_t* h_y, uint32_t guard_elems,
@@ -15594,6 +15602,618 @@ int main() {
                 }
             }
             fs::remove_all(base, ec);
+        });
+        run_test("muse_glimmer_metal_gqa_attn_e6", []() {
+            struct MgQkRopeParams {
+                uint32_t T;
+                uint32_t start_pos;
+                uint32_t Hq;
+                uint32_t Hkv;
+                uint32_t HD;
+                uint32_t kv_cap;
+                uint32_t slot_id;
+                uint64_t slot_stride;
+                float rope_theta;
+                float eps;
+                float qk_scale;
+            };
+            struct MgAttnGqaParams {
+                uint64_t slot_stride;
+                uint32_t T;
+                uint32_t start_pos;
+                uint32_t Hq;
+                uint32_t Hkv;
+                uint32_t HD;
+                uint32_t kv_cap;
+                uint32_t sliding_window;
+                uint32_t slot_id;
+                uint32_t num_splits;
+                uint32_t t_padded;
+            };
+            struct EnvGuard {
+                const char* key;
+                bool had = false;
+                std::string old;
+                EnvGuard(const char* k, const char* val) : key(k) {
+                    if (const char* cur = std::getenv(k)) { had = true; old = cur; }
+                    if (val) setenv(k, val, 1); else unsetenv(k);
+                }
+                ~EnvGuard() {
+                    if (had) setenv(key, old.c_str(), 1); else unsetenv(key);
+                }
+            };
+            struct M31OverrideGuard {
+                explicit M31OverrideGuard(const char* p) {
+                    ink::mg_test_internal::set_metal31_source_override(p);
+                }
+                ~M31OverrideGuard() {
+                    ink::mg_test_internal::set_metal31_source_override(nullptr);
+                }
+            };
+            struct PsoDisableGuardE6 {
+                ink::MuseGlimmerModel& m;
+                std::vector<uint32_t> slots;
+                PsoDisableGuardE6(ink::MuseGlimmerModel& model, std::initializer_list<uint32_t> s)
+                    : m(model), slots(s) {
+                    for (uint32_t idx : slots) ink::mg_test_internal::set_e6_pso_enabled(m, idx, false);
+                }
+                ~PsoDisableGuardE6() {
+                    for (uint32_t idx : slots) ink::mg_test_internal::set_e6_pso_enabled(m, idx, true);
+                }
+            };
+            namespace fs = std::filesystem;
+            const uint16_t kCanary = 0x7FC1u;
+            const uint32_t kGuard = 64u;
+
+#ifdef WARPGRID_TEST_EXPECT_METAL4
+            const bool expect_m4 = (WARPGRID_TEST_EXPECT_METAL4 != 0);
+#else
+            const bool expect_m4 = ([g_ctx.lib newFunctionWithName:@"mg_bf16_gemm_mpp128x64"] != nil);
+#endif
+            id<MTLComputePipelineState> p_qk_base = nil;
+            id<MTLComputePipelineState> p_qk_gqa = nil;
+            id<MTLComputePipelineState> p_sram32 = nil;
+            id<MTLComputePipelineState> p_devq64 = nil;
+            id<MTLComputePipelineState> p_red = nil;
+            bool have_m4 = true;
+            {
+                struct PsoEntry { const char* name; id<MTLComputePipelineState> __strong* out; bool req_m4; };
+                PsoEntry entries[] = {
+                    {"mg_qk_norm_rope_kv_write", &p_qk_base, false},
+                    {"mg_qk_norm_rope_kv_write_gqa", &p_qk_gqa, true},
+                    {"mg_attn_gqa_sram_32x64", &p_sram32, true},
+                    {"mg_attn_gqa_devq_64x64", &p_devq64, true},
+                    {"mg_attn_gqa_splitkv_reduce", &p_red, true},
+                };
+                for (const auto& ent : entries) {
+                    id<MTLFunction> fn = [g_ctx.lib newFunctionWithName:[NSString stringWithUTF8String:ent.name]];
+                    id<MTLComputePipelineState> pso = nil;
+                    const char* reason = "missing_function";
+                    if (fn) {
+                        NSError* e = nil;
+                        pso = [g_ctx.dev newComputePipelineStateWithFunction:fn error:&e];
+                        if (!pso) reason = e ? e.localizedDescription.UTF8String : "pso_error";
+                    }
+                    *ent.out = pso;
+                    if (!pso) {
+                        if (ent.req_m4) have_m4 = false;
+                        if (!ent.req_m4 || expect_m4) {
+                            fprintf(stderr, "Missing/failed E6 kernel %s: %s\n", ent.name, reason);
+                            EXPECT_TRUE(pso != nil);
+                        }
+                    } else {
+                        EXPECT_TRUE(pso.staticThreadgroupMemoryLength <= 32768ul);
+                    }
+                }
+            }
+
+            std::mt19937 rng(0xE67E57u);
+            std::normal_distribution<float> nd(0.0f, 0.35f);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            std::uniform_int_distribution<int> sc_dist(36, 56);
+            std::uniform_real_distribution<float> xdist(-0.35f, 0.35f);
+
+            auto cpu_ref_attn = [&](const std::vector<uint16_t>& q, const std::vector<uint16_t>& gate,
+                                    const std::vector<uint16_t>& kc, const std::vector<uint16_t>& vc,
+                                    uint32_t T, uint32_t start_pos, uint32_t Hq, uint32_t Hkv,
+                                    uint32_t HD, uint32_t kv_cap, uint32_t slot_id, uint32_t sw) {
+                const uint64_t slot_stride = (uint64_t)kv_cap * Hkv * HD;
+                const uint64_t slot_base = (uint64_t)slot_id * slot_stride;
+                const uint32_t G = Hq / Hkv;
+                const double scale = 1.0 / std::sqrt((double)HD);
+                std::vector<double> out((size_t)T * Hq * HD, 0.0);
+                for (uint32_t t = 0; t < T; ++t) {
+                    uint32_t pos = start_pos + t;
+                    uint32_t ks = (sw > 0u && pos >= sw) ? (pos - sw + 1u) : 0u;
+                    uint32_t ke = pos + 1u;
+                    for (uint32_t h = 0; h < Hq; ++h) {
+                        uint32_t kh = h / G;
+                        const uint16_t* qp = q.data() + ((size_t)t * Hq + h) * HD;
+                        std::vector<double> sc(ke - ks, 0.0);
+                        double mx = -1e300;
+                        for (uint32_t k = ks; k < ke; ++k) {
+                            uint32_t sk = k % kv_cap;
+                            const uint16_t* kp = kc.data() + slot_base + ((size_t)sk * Hkv + kh) * HD;
+                            double s = 0.0;
+                            for (uint32_t d = 0; d < HD; ++d) {
+                                s += (double)bf16_to_f32(qp[d]) * (double)bf16_to_f32(kp[d]);
+                            }
+                            s *= scale;
+                            sc[k - ks] = s;
+                            if (s > mx) mx = s;
+                        }
+                        double den = 0.0;
+                        for (double& s : sc) { s = std::exp(s - mx); den += s; }
+                        for (uint32_t d = 0; d < HD; ++d) {
+                            double acc = 0.0;
+                            for (uint32_t k = ks; k < ke; ++k) {
+                                uint32_t sk = k % kv_cap;
+                                acc += sc[k - ks] *
+                                       (double)bf16_to_f32(vc[slot_base + ((size_t)sk * Hkv + kh) * HD + d]);
+                            }
+                            size_t off = ((size_t)t * Hq + h) * HD + d;
+                            double g = (double)bf16_to_f32(gate[off]);
+                            double sig = 1.0 / (1.0 + std::exp(-g));
+                            out[off] = (den > 0.0 ? acc / den : 0.0) * sig;
+                        }
+                    }
+                }
+                return out;
+            };
+
+            if (have_m4) {
+                // 1. Direct mg_qk_norm_rope_kv_write_gqa bit-exact match vs baseline mg_qk_norm_rope_kv_write
+                {
+                    const uint32_t T = 17u, sp0 = 119u, Hq = 32u, Hkv = 2u, HD = 128u, G = 16u;
+                    const uint32_t kv_cap = 128u, slot_id = 1u;
+                    const uint64_t slot_stride = (uint64_t)kv_cap * Hkv * HD;
+                    std::vector<uint16_t> hq((size_t)T * Hq * HD), hk((size_t)T * Hkv * HD), hv((size_t)T * Hkv * HD);
+                    for (auto& v : hq) v = f32_to_bf16(nd(rng));
+                    for (auto& v : hk) v = f32_to_bf16(nd(rng));
+                    for (auto& v : hv) v = f32_to_bf16(nd(rng));
+                    auto bq_b = g_ctx.buf(hq.size() * 2u, hq.data());
+                    auto bq_in = g_ctx.buf(hq.size() * 2u, hq.data());
+                    auto bq_gqa = g_ctx.buf(hq.size() * 2u);
+                    auto bk = g_ctx.buf(hk.size() * 2u, hk.data());
+                    auto bv = g_ctx.buf(hv.size() * 2u, hv.data());
+                    auto bkc0 = g_ctx.buf((size_t)2u * slot_stride * 2u);
+                    auto bvc0 = g_ctx.buf((size_t)2u * slot_stride * 2u);
+                    auto bkc1 = g_ctx.buf((size_t)2u * slot_stride * 2u);
+                    auto bvc1 = g_ctx.buf((size_t)2u * slot_stride * 2u);
+                    std::fill_n((uint16_t*)bkc0.contents, 2u * slot_stride, (uint16_t)0x3C00u);
+                    std::fill_n((uint16_t*)bvc0.contents, 2u * slot_stride, (uint16_t)0x3C00u);
+                    std::fill_n((uint16_t*)bkc1.contents, 2u * slot_stride, (uint16_t)0x3C00u);
+                    std::fill_n((uint16_t*)bvc1.contents, 2u * slot_stride, (uint16_t)0x3C00u);
+                    MgQkRopeParams qkp{T, sp0, Hq, Hkv, HD, kv_cap, slot_id, slot_stride, 500000.0f, 1e-5f, 1.0f};
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:p_qk_base];
+                    [enc setBuffer:bq_b offset:0 atIndex:0];
+                    [enc setBuffer:bk offset:0 atIndex:1];
+                    [enc setBuffer:bv offset:0 atIndex:2];
+                    [enc setBuffer:bkc0 offset:0 atIndex:3];
+                    [enc setBuffer:bvc0 offset:0 atIndex:4];
+                    [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [enc setComputePipelineState:p_qk_gqa];
+                    [enc setBuffer:bq_in offset:0 atIndex:0];
+                    [enc setBuffer:bk offset:0 atIndex:1];
+                    [enc setBuffer:bv offset:0 atIndex:2];
+                    [enc setBuffer:bq_gqa offset:0 atIndex:3];
+                    [enc setBuffer:bkc1 offset:0 atIndex:4];
+                    [enc setBuffer:bvc1 offset:0 atIndex:5];
+                    [enc setBytes:&qkp length:sizeof(qkp) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+                    const uint16_t* qb = (const uint16_t*)bq_b.contents;
+                    const uint16_t* qg = (const uint16_t*)bq_gqa.contents;
+                    for (uint32_t t = 0; t < T; ++t) {
+                        for (uint32_t h = 0; h < Hq; ++h) {
+                            uint32_t kh = h / G, gh = h % G;
+                            for (uint32_t d = 0; d < HD; ++d) {
+                                uint16_t vb = qb[((size_t)t * Hq + h) * HD + d];
+                                uint16_t vg = qg[((size_t)kh * T + t) * G * HD + gh * HD + d];
+                                EXPECT_TRUE(vb == vg);
+                            }
+                        }
+                    }
+                    EXPECT_TRUE(std::memcmp(bkc0.contents, bkc1.contents, 2u * slot_stride * 2u) == 0);
+                    EXPECT_TRUE(std::memcmp(bvc0.contents, bvc1.contents, 2u * slot_stride * 2u) == 0);
+                }
+
+                // 2. Direct GQA kernel FP64 accuracy, nonzero slot, ring wrap, empty splits, canaries
+                struct DirectCase { uint32_t Hq, Hkv, T, start_pos, sw; };
+                const DirectCase cases[] = {
+                    {32u, 2u, 4u, 0u, 0u},
+                    {32u, 2u, 5u, 77u, 64u},
+                    {32u, 2u, 8u, 300u, 64u},
+                    {32u, 2u, 16u, 77u, 0u},
+                    {32u, 2u, 17u, 300u, 64u},
+                    {32u, 2u, 22u, 77u, 64u},
+                    {32u, 2u, 37u, 300u, 64u},
+                    {32u, 2u, 65u, 77u, 0u},
+                    {32u, 2u, 131u, 300u, 64u},
+                    {4u, 2u, 5u, 77u, 64u},
+                    {4u, 2u, 17u, 300u, 0u},
+                    {4u, 2u, 37u, 77u, 64u},
+                };
+                const uint32_t kv_cap = 128u, HD = 128u, slot_id = 1u;
+                for (const auto& dc : cases) {
+                    const uint32_t G = dc.Hq / dc.Hkv;
+                    const uint64_t slot_stride = (uint64_t)kv_cap * dc.Hkv * HD;
+                    std::vector<uint16_t> hq((size_t)dc.T * dc.Hq * HD), hg((size_t)dc.T * dc.Hq * HD);
+                    std::vector<uint16_t> hkc((size_t)2u * slot_stride), hvc((size_t)2u * slot_stride);
+                    for (auto& v : hq) v = f32_to_bf16(nd(rng));
+                    for (auto& v : hg) v = f32_to_bf16(nd(rng));
+                    for (auto& v : hkc) v = f32_to_bf16(nd(rng));
+                    for (auto& v : hvc) v = f32_to_bf16(nd(rng));
+                    std::vector<uint16_t> hq_gqa(hq.size());
+                    for (uint32_t t = 0; t < dc.T; ++t) {
+                        for (uint32_t h = 0; h < dc.Hq; ++h) {
+                            uint32_t kh = h / G, gh = h % G;
+                            std::memcpy(&hq_gqa[((size_t)kh * dc.T + t) * G * HD + gh * HD],
+                                        &hq[((size_t)t * dc.Hq + h) * HD], HD * 2u);
+                        }
+                    }
+                    auto ref = cpu_ref_attn(hq, hg, hkc, hvc, dc.T, dc.start_pos, dc.Hq, dc.Hkv,
+                                            HD, kv_cap, slot_id, dc.sw);
+                    auto bq = g_ctx.buf(hq.size() * 2u, hq.data());
+                    auto bqg = g_ctx.buf(hq_gqa.size() * 2u, hq_gqa.data());
+                    auto bg = g_ctx.buf(hg.size() * 2u, hg.data());
+                    auto bkc = g_ctx.buf(hkc.size() * 2u, hkc.data());
+                    auto bvc = g_ctx.buf(hvc.size() * 2u, hvc.data());
+                    auto bout = g_ctx.buf((hq.size() + kGuard) * 2u);
+                    auto bpml = g_ctx.buf((size_t)dc.T * dc.Hq * 16u * sizeof(float) * 2u);
+                    auto bpo = g_ctx.buf((size_t)dc.T * dc.Hq * 16u * HD * sizeof(float));
+
+                    for (int mode = 0; mode < 2; ++mode) {
+                        const uint32_t mt = (mode == 0) ? 32u : 64u;
+                        const uint32_t bt = mt / G;
+                        id<MTLComputePipelineState> pso = (mode == 0) ? p_sram32 : p_devq64;
+                        for (uint32_t sp : {1u, 4u, 16u}) {
+                            std::fill_n((uint16_t*)bout.contents, hq.size() + kGuard, kCanary);
+                            MgAttnGqaParams gp{slot_stride, dc.T, dc.start_pos, dc.Hq, dc.Hkv, HD,
+                                               kv_cap, dc.sw, slot_id, sp, dc.T};
+                            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:pso];
+                            [enc setBuffer:(mode == 0 ? bq : bqg) offset:0 atIndex:0];
+                            [enc setBuffer:bg offset:0 atIndex:1];
+                            [enc setBuffer:bkc offset:0 atIndex:2];
+                            [enc setBuffer:bvc offset:0 atIndex:3];
+                            [enc setBuffer:bout offset:0 atIndex:4];
+                            [enc setBuffer:bpml offset:0 atIndex:5];
+                            [enc setBuffer:bpo offset:0 atIndex:6];
+                            [enc setBytes:&gp length:sizeof(gp) atIndex:7];
+                            [enc dispatchThreadgroups:MTLSizeMake(dc.Hkv, (dc.T + bt - 1u) / bt, sp)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            if (sp > 1u) {
+                                [enc setComputePipelineState:p_red];
+                                [enc setBuffer:bpml offset:0 atIndex:0];
+                                [enc setBuffer:bpo offset:0 atIndex:1];
+                                [enc setBuffer:bg offset:0 atIndex:2];
+                                [enc setBuffer:bout offset:0 atIndex:3];
+                                [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                                [enc dispatchThreadgroups:MTLSizeMake((dc.Hq + 3u) / 4u, dc.T, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            }
+                            [enc endEncoding];
+                            EXPECT_TRUE(g_ctx.run_cb(cb));
+                            const uint16_t* got = (const uint16_t*)bout.contents;
+                            for (uint32_t g = 0; g < kGuard; ++g) EXPECT_TRUE(got[hq.size() + g] == kCanary);
+                            double diff2 = 0.0, ref2 = 0.0;
+                            for (size_t i = 0; i < ref.size(); ++i) {
+                                float v = bf16_to_f32(got[i]);
+                                EXPECT_TRUE(std::isfinite(v));
+                                double d = (double)v - ref[i];
+                                diff2 += d * d;
+                                ref2 += ref[i] * ref[i];
+                            }
+                            double rel = (ref2 > 0.0) ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
+                            EXPECT_TRUE(rel < 5e-3);
+                        }
+                    }
+                }
+            }
+
+            // 3. Synthetic 2-layer MuseGlimmerModel (G=16: Hq=16, Hkv=1, HD=128) for Metal 3.1 & Metal 4.0 tests
+            const fs::path base = fs::temp_directory_path() / "warpgrid_mg_e6_test";
+            std::error_code ec;
+            fs::remove_all(base, ec);
+            fs::create_directories(base);
+            struct DirGuard {
+                fs::path p;
+                ~DirGuard() { std::error_code e; fs::remove_all(p, e); }
+            } dir_guard{base};
+
+            const int D = 128, I = 256, Hq = 16, Hkv = 1, HD = 128, V = 256, L = 2;
+            {
+                std::ofstream cf(base / "config.json");
+                cf << R"({"model_type":"muse_glimmer","hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":16,"num_key_value_heads":1,"head_dim":128,"vocab_size":256,"max_position_embeddings":2560,"rms_norm_eps":1e-5,"post_norm_eps":1e-5,"sliding_window":64,"layer_types":["sliding_attention","full_attention"],"rope_theta":500000.0,"rope_local_base_freq":10000.0,"qk_scale_factor":1.0,"output_multiplier":1.0,"final_logit_softcapping":20.0})";
+            }
+            std::string hdr = "{";
+            std::vector<uint8_t> pay;
+            bool first = true;
+            auto add_tensor = [&](const std::string& name, const std::string& dtype,
+                                  const std::vector<size_t>& shape, const void* data, size_t nbytes) {
+                size_t start = pay.size();
+                pay.insert(pay.end(), (const uint8_t*)data, (const uint8_t*)data + nbytes);
+                size_t end = pay.size();
+                if (!first) hdr += ",";
+                first = false;
+                hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+                for (size_t i = 0; i < shape.size(); ++i) {
+                    if (i > 0) hdr += ",";
+                    hdr += std::to_string(shape[i]);
+                }
+                hdr += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(end) + "]}";
+            };
+            auto add_bf16 = [&](const std::string& name, const std::vector<size_t>& shape) {
+                size_t n = 1;
+                for (size_t d : shape) n *= d;
+                std::vector<uint16_t> v(n);
+                for (auto& x : v) x = f32_to_bf16(xdist(rng));
+                add_tensor(name, "BF16", shape, v.data(), v.size() * 2u);
+            };
+            auto add_nvfp4 = [&](const std::string& prefix, size_t N, size_t K) {
+                std::vector<uint8_t> w(N * (K / 2u)), sc(N * (K / 16u));
+                for (auto& b : w) b = (uint8_t)byte_dist(rng);
+                for (auto& s : sc) s = (uint8_t)sc_dist(rng);
+                float gs = 0.0625f;
+                add_tensor(prefix + ".weight", "U8", {N, K / 2u}, w.data(), w.size());
+                add_tensor(prefix + ".weight_scale", "U8", {N, K / 16u}, sc.data(), sc.size());
+                add_tensor(prefix + ".weight_scale_2", "F32", {1}, &gs, sizeof(gs));
+            };
+            add_nvfp4("model.embed_tokens", (size_t)V, (size_t)D);
+            add_nvfp4("lm_head", (size_t)V, (size_t)D);
+            add_bf16("model.norm.weight", {(size_t)D});
+            for (int l = 0; l < L; ++l) {
+                const std::string lp = "model.layers." + std::to_string(l);
+                add_bf16(lp + ".input_layernorm.weight", {(size_t)D});
+                add_bf16(lp + ".post_attention_layernorm.weight", {(size_t)D});
+                add_bf16(lp + ".pre_feedforward_layernorm.weight", {(size_t)D});
+                add_bf16(lp + ".post_feedforward_layernorm.weight", {(size_t)D});
+                add_nvfp4(lp + ".self_attn.q_proj", (size_t)(Hq * HD), (size_t)D);
+                add_nvfp4(lp + ".self_attn.k_proj", (size_t)(Hkv * HD), (size_t)D);
+                add_nvfp4(lp + ".self_attn.v_proj", (size_t)(Hkv * HD), (size_t)D);
+                add_nvfp4(lp + ".self_attn.gate_proj", (size_t)(Hq * HD), (size_t)D);
+                add_nvfp4(lp + ".self_attn.o_proj", (size_t)D, (size_t)(Hq * HD));
+                add_nvfp4(lp + ".mlp.gate_proj", (size_t)I, (size_t)D);
+                add_nvfp4(lp + ".mlp.up_proj", (size_t)I, (size_t)D);
+                add_nvfp4(lp + ".mlp.down_proj", (size_t)D, (size_t)I);
+            }
+            hdr += "}";
+            {
+                std::ofstream sf(base / "model.safetensors", std::ios::binary);
+                uint64_t hlen = (uint64_t)hdr.size();
+                sf.write((const char*)&hlen, sizeof(hlen));
+                sf.write(hdr.data(), (std::streamsize)hdr.size());
+                sf.write((const char*)pay.data(), (std::streamsize)pay.size());
+            }
+
+            auto snap_equal = [](const ink::mg_test_internal::DispatchSnapshot& a,
+                                 const ink::mg_test_internal::DispatchSnapshot& b) {
+                return a.metal4_lib == b.metal4_lib &&
+                       a.attn_gqa_sram32 == b.attn_gqa_sram32 &&
+                       a.attn_gqa_devq64 == b.attn_gqa_devq64 &&
+                       a.attn_gqa_splitkv == b.attn_gqa_splitkv &&
+                       a.attn_gqa_splits_min == b.attn_gqa_splits_min &&
+                       a.attn_gqa_splits_max == b.attn_gqa_splits_max &&
+                       a.attn_decode_legacy == b.attn_decode_legacy &&
+                       a.attn_decode_splitkv == b.attn_decode_splitkv;
+            };
+            auto check_logits = [&](const std::vector<float>& ref, const std::vector<float>& got,
+                                    bool exact_zero, double max_rel) {
+                EXPECT_TRUE((int)ref.size() == V && (int)got.size() == V);
+                double diff2 = 0.0, ref2 = 0.0;
+                float max_abs = 0.0f;
+                for (int i = 0; i < V; ++i) {
+                    EXPECT_TRUE(std::isfinite(ref[(size_t)i]) && std::isfinite(got[(size_t)i]));
+                    float d = got[(size_t)i] - ref[(size_t)i];
+                    max_abs = std::max(max_abs, std::fabs(d));
+                    diff2 += (double)d * (double)d;
+                    ref2 += (double)ref[(size_t)i] * (double)ref[(size_t)i];
+                }
+                double rel = (ref2 > 0.0) ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
+                if (exact_zero) EXPECT_TRUE(max_abs == 0.0f);
+                else EXPECT_TRUE(rel < max_rel);
+            };
+            std::uniform_int_distribution<int32_t> tdist(0, V - 1);
+
+            // 3a. Metal 3.1 off vs auto vs 1 must be identical (bit-exact logits, zero E6 dispatches)
+            {
+                fs::path m31_src = "src/models/muse_glimmer/metal/kernels.metal";
+                if (!fs::exists(m31_src)) {
+                    m31_src = fs::path(__FILE__).parent_path().parent_path() /
+                              "src/models/muse_glimmer/metal/kernels.metal";
+                }
+                EXPECT_TRUE(fs::exists(m31_src));
+                M31OverrideGuard m31_guard(m31_src.c_str());
+
+                EnvGuard e_off("WARPGRID_MG_GQA_ATTN", "0");
+                ink::MuseGlimmerModel m31_off;
+                m31_off.enable_prefix_snapshots = false;
+                m31_off.load(base.string(), 512, 512, 1);
+
+                EnvGuard e_auto("WARPGRID_MG_GQA_ATTN", "auto");
+                ink::MuseGlimmerModel m31_auto;
+                m31_auto.enable_prefix_snapshots = false;
+                m31_auto.load(base.string(), 512, 512, 1);
+
+                EnvGuard e_on("WARPGRID_MG_GQA_ATTN", "1");
+                ink::MuseGlimmerModel m31_on;
+                m31_on.enable_prefix_snapshots = false;
+                m31_on.load(base.string(), 512, 512, 1);
+
+                EXPECT_TRUE(!ink::mg_test_internal::read_trace(m31_off).metal4_lib);
+                EXPECT_TRUE(!ink::mg_test_internal::read_trace(m31_auto).metal4_lib);
+                EXPECT_TRUE(!ink::mg_test_internal::read_trace(m31_on).metal4_lib);
+
+                std::vector<int32_t> pfx(128u);
+                for (auto& t : pfx) t = tdist(rng);
+                std::vector<float> tmp;
+                m31_off.forward_logits(pfx.data(), 128, 0, tmp, 0);
+                m31_auto.forward_logits(pfx.data(), 128, 0, tmp, 0);
+                m31_on.forward_logits(pfx.data(), 128, 0, tmp, 0);
+
+                for (int T : {8, 16, 37, 167}) {
+                    std::vector<int32_t> toks((size_t)T);
+                    for (auto& t : toks) t = tdist(rng);
+                    std::vector<float> lo0, loa, lo1;
+                    ink::mg_test_internal::begin_silent_trace(m31_off);
+                    m31_off.forward_logits(toks.data(), T, 128, lo0, 0);
+                    auto s0 = ink::mg_test_internal::read_trace(m31_off);
+
+                    ink::mg_test_internal::begin_silent_trace(m31_auto);
+                    m31_auto.forward_logits(toks.data(), T, 128, loa, 0);
+                    auto sa = ink::mg_test_internal::read_trace(m31_auto);
+
+                    ink::mg_test_internal::begin_silent_trace(m31_on);
+                    m31_on.forward_logits(toks.data(), T, 128, lo1, 0);
+                    auto s1 = ink::mg_test_internal::read_trace(m31_on);
+
+                    EXPECT_TRUE(s0.attn_gqa_sram32 == 0u && s0.attn_gqa_devq64 == 0u && s0.attn_gqa_splitkv == 0u);
+                    EXPECT_TRUE(snap_equal(s0, sa));
+                    EXPECT_TRUE(snap_equal(s0, s1));
+                    check_logits(lo0, loa, true, 0.0);
+                    check_logits(lo0, lo1, true, 0.0);
+                }
+            }
+
+            // 3b. Metal 4.0 synthetic model parity, dispatch counts, partial-PSO fallback, env parser
+            {
+                EnvGuard e_off("WARPGRID_MG_GQA_ATTN", "0");
+                ink::MuseGlimmerModel m_off;
+                m_off.enable_prefix_snapshots = false;
+                m_off.load(base.string(), 2560, 2048, 1);
+
+                EnvGuard e_auto("WARPGRID_MG_GQA_ATTN", "auto");
+                ink::MuseGlimmerModel m_auto;
+                m_auto.enable_prefix_snapshots = false;
+                m_auto.load(base.string(), 2560, 2048, 1);
+
+                // start_pos=0: T=1 bit-exact, T=8 stays legacy
+                for (int T : {1, 8}) {
+                    std::vector<int32_t> toks((size_t)T);
+                    for (auto& t : toks) t = tdist(rng);
+                    std::vector<float> lo0, loa;
+                    m_off.reset_cache(0);
+                    m_auto.reset_cache(0);
+                    ink::mg_test_internal::begin_silent_trace(m_off);
+                    m_off.forward_logits(toks.data(), T, 0, lo0, 0);
+                    ink::mg_test_internal::begin_silent_trace(m_auto);
+                    m_auto.forward_logits(toks.data(), T, 0, loa, 0);
+                    auto sa = ink::mg_test_internal::read_trace(m_auto);
+                    check_logits(lo0, loa, true, 0.0);
+                    EXPECT_TRUE(sa.attn_gqa_sram32 == 0u && sa.attn_gqa_devq64 == 0u);
+                }
+
+                // Prefill 512 tokens (eff_kv < 2048 -> identical path), then probe start_pos=512
+                std::vector<int32_t> pfx512(512u);
+                for (auto& t : pfx512) t = tdist(rng);
+                std::vector<float> tmp;
+                m_off.reset_cache(0);
+                m_auto.reset_cache(0);
+                m_off.forward_logits(pfx512.data(), 512, 0, tmp, 0);
+                m_auto.forward_logits(pfx512.data(), 512, 0, tmp, 0);
+
+                for (int T : {8, 16, 22, 37, 64, 167}) {
+                    std::vector<int32_t> toks((size_t)T);
+                    for (auto& t : toks) t = tdist(rng);
+                    std::vector<float> lo0, loa;
+                    ink::mg_test_internal::begin_silent_trace(m_off);
+                    m_off.forward_logits(toks.data(), T, 512, lo0, 0);
+                    ink::mg_test_internal::begin_silent_trace(m_auto);
+                    m_auto.forward_logits(toks.data(), T, 512, loa, 0);
+                    auto sa = ink::mg_test_internal::read_trace(m_auto);
+                    check_logits(lo0, loa, false, 1.5e-2);
+                    if (have_m4) {
+                        if (T == 8) {
+                            EXPECT_TRUE(sa.attn_gqa_sram32 == 1u && sa.attn_gqa_devq64 == 0u &&
+                                        sa.attn_gqa_splitkv == 1u && sa.attn_gqa_splits_min == 8u);
+                        } else if (T == 16) {
+                            EXPECT_TRUE(sa.attn_gqa_sram32 == 2u && sa.attn_gqa_devq64 == 0u &&
+                                        sa.attn_gqa_splitkv == 2u);
+                        } else if (T == 22) {
+                            EXPECT_TRUE(sa.attn_gqa_sram32 == 2u && sa.attn_gqa_devq64 == 0u &&
+                                        sa.attn_gqa_splitkv == 2u);
+                        } else if (T == 37 || T == 64 || T == 167) {
+                            EXPECT_TRUE(sa.attn_gqa_devq64 == 1u && sa.attn_gqa_splitkv == 1u);
+                        }
+                    }
+                }
+
+                // T=300 at start_pos=1800 (eff_kv=2100 >= 2048 -> devq64 sp=1)
+                std::vector<int32_t> pfx1800(1800u);
+                for (auto& t : pfx1800) t = tdist(rng);
+                m_off.reset_cache(0);
+                m_auto.reset_cache(0);
+                m_off.forward_logits(pfx1800.data(), 1800, 0, tmp, 0);
+                m_auto.forward_logits(pfx1800.data(), 1800, 0, tmp, 0);
+                {
+                    std::vector<int32_t> toks(300u);
+                    for (auto& t : toks) t = tdist(rng);
+                    std::vector<float> lo0, loa;
+                    m_off.forward_logits(toks.data(), 300, 1800, lo0, 0);
+                    ink::mg_test_internal::begin_silent_trace(m_auto);
+                    m_auto.forward_logits(toks.data(), 300, 1800, loa, 0);
+                    auto sa = ink::mg_test_internal::read_trace(m_auto);
+                    check_logits(lo0, loa, false, 1.5e-2);
+                    if (have_m4) {
+                        EXPECT_TRUE(sa.attn_gqa_devq64 == 1u && sa.attn_gqa_splitkv == 0u);
+                    }
+                }
+
+                // Partial-PSO fallback checks (RAII)
+                if (have_m4) {
+                    std::vector<int32_t> t8(8u), t37(37u);
+                    for (auto& t : t8) t = tdist(rng);
+                    for (auto& t : t37) t = tdist(rng);
+                    {
+                        PsoDisableGuardE6 dg(m_auto, {3u}); // disable reduce
+                        std::vector<float> lo;
+                        ink::mg_test_internal::begin_silent_trace(m_auto);
+                        m_auto.forward_logits(t8.data(), 8, 512, lo, 0);
+                        auto sfb = ink::mg_test_internal::read_trace(m_auto);
+                        EXPECT_TRUE(sfb.attn_gqa_sram32 == 0u && sfb.attn_gqa_devq64 == 0u &&
+                                    sfb.attn_decode_splitkv == 1u && sfb.attn_decode_legacy == 1u);
+                    }
+                    {
+                        PsoDisableGuardE6 dg(m_auto, {0u}); // disable p_qk_gqa
+                        std::vector<float> lo;
+                        ink::mg_test_internal::begin_silent_trace(m_auto);
+                        m_auto.forward_logits(t37.data(), 37, 512, lo, 0);
+                        auto sfb = ink::mg_test_internal::read_trace(m_auto);
+                        EXPECT_TRUE(sfb.attn_gqa_devq64 == 0u);
+                    }
+                }
+            }
+
+            // 3c. Env-var parser coverage at T=37, start_pos=512
+            for (const char* env_val : {"0", "off", "false", "1", "on", "true", "auto", " auto", "invalid"}) {
+                EnvGuard eg("WARPGRID_MG_GQA_ATTN", env_val);
+                ink::MuseGlimmerModel m_ev;
+                m_ev.enable_prefix_snapshots = false;
+                m_ev.load(base.string(), 640, 512, 1);
+                std::vector<int32_t> pfx(512u), t37(37u);
+                for (int i = 0; i < 512; ++i) pfx[(size_t)i] = (i * 5 + 3) % V;
+                for (int i = 0; i < 37; ++i) t37[(size_t)i] = (i * 7 + 1) % V;
+                std::vector<float> lo;
+                m_ev.forward_logits(pfx.data(), 512, 0, lo, 0);
+                ink::mg_test_internal::begin_silent_trace(m_ev);
+                m_ev.forward_logits(t37.data(), 37, 512, lo, 0);
+                EXPECT_TRUE((int)lo.size() == V && std::isfinite(lo[0]));
+                auto s_ev = ink::mg_test_internal::read_trace(m_ev);
+                const bool is_off = (std::strcmp(env_val, "0") == 0 ||
+                                     std::strcmp(env_val, "off") == 0 ||
+                                     std::strcmp(env_val, "false") == 0);
+                if (is_off) {
+                    EXPECT_TRUE(s_ev.attn_gqa_devq64 == 0u && s_ev.attn_gqa_sram32 == 0u);
+                } else if (have_m4) {
+                    EXPECT_TRUE(s_ev.attn_gqa_devq64 == 1u && s_ev.attn_gqa_splitkv == 1u);
+                }
+            }
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
