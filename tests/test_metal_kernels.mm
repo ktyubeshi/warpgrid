@@ -82,10 +82,16 @@ struct RuntimeStateSnapshot {
     double load_ms = 0.0;
     int attn_split_kv_mode = -1;
     int gqa_attn_mode = -1;
+    bool resident_bf16_active = false;
+    uint64_t resident_bf16_bytes = 0u;
+    uint32_t load_dequant_calls = 0u;
+    char resident_bf16_reason[64] = {};
 };
 E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m);
 RuntimeStateSnapshot inspect_runtime_state(const MuseGlimmerModel& m);
 void fill_attn_scratch_nan(MuseGlimmerModel& m);
+void set_resident_bf16_test_budget_bytes(uint64_t bytes);
+bool verify_resident_bf16_layer_bits(MuseGlimmerModel& m, int layer_idx, uint64_t& mismatch_count);
 int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
                      const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
                      float gscale, uint16_t* h_y, uint32_t guard_elems,
@@ -16481,6 +16487,329 @@ int main() {
                     auto rs_after = ink::mg_test_internal::inspect_runtime_state(m);
                     EXPECT_TRUE(!rs_after.has_decode_splitkv && !rs_after.has_decode_reduce && !rs_after.has_gqa_reduce);
                     EXPECT_TRUE(rs_after.d_attn_part_ml_bytes == 0u && rs_after.d_attn_part_o_bytes == 0u);
+                }
+            }
+        });
+
+        run_test("muse_glimmer_metal_e8a_resident_bf16_ffn", []() {
+            namespace fs = std::filesystem;
+            const fs::path base = fs::temp_directory_path() / "wg_test_mg_e8a_resbf16";
+            const fs::path df2_dir = base / "df2";
+            struct Cleanup {
+                fs::path p;
+                ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+            } cl{base};
+            std::error_code ec;
+            fs::remove_all(base, ec);
+            fs::create_directories(df2_dir);
+
+            struct EnvGuard {
+                const char* key;
+                std::string old_val;
+                bool had_old = false;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* o = std::getenv(k)) { had_old = true; old_val = o; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() {
+                    if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key);
+                }
+            };
+            struct BudgetGuard {
+                explicit BudgetGuard(uint64_t b) { ink::mg_test_internal::set_resident_bf16_test_budget_bytes(b); }
+                ~BudgetGuard() { ink::mg_test_internal::set_resident_bf16_test_budget_bytes(0u); }
+            };
+            struct PsoDisableGuardE5 {
+                ink::MuseGlimmerModel& m;
+                std::vector<uint32_t> slots;
+                PsoDisableGuardE5(ink::MuseGlimmerModel& model, std::vector<uint32_t> s)
+                    : m(model), slots(std::move(s)) {
+                    for (uint32_t idx : slots) ink::mg_test_internal::set_e5_pso_enabled(m, idx, false);
+                }
+                ~PsoDisableGuardE5() {
+                    for (uint32_t idx : slots) ink::mg_test_internal::set_e5_pso_enabled(m, idx, true);
+                }
+            };
+            struct M31OverrideGuard {
+                M31OverrideGuard(const char* src_path) { ink::mg_test_internal::set_metal31_source_override(src_path); }
+                ~M31OverrideGuard() { ink::mg_test_internal::set_metal31_source_override(nullptr); }
+            };
+
+            const int V = 256, D = 128, I = 256, Hq = 32, Hkv = 2, HD = 128;
+            const int Qdim = Hq * HD, KVdim = Hkv * HD;
+            std::mt19937 rng(20261222u);
+            std::uniform_int_distribution<int> tdist(0, V - 1);
+            std::uniform_int_distribution<int> bdist(0, 255);
+
+            auto write_st = [&](const fs::path& dir, const std::string& cfg_json, auto&& populate) {
+                { std::ofstream cf(dir / "config.json"); cf << cfg_json; }
+                std::vector<uint8_t> pay;
+                std::string hdr = "{";
+                bool first = true;
+                auto add_tensor = [&](const std::string& name, const std::string& dtype,
+                                      const std::vector<int>& shape, const void* ptr, size_t nbytes) {
+                    while (pay.size() & 15u) pay.push_back(0u);
+                    size_t start = pay.size();
+                    const uint8_t* src = static_cast<const uint8_t*>(ptr);
+                    pay.insert(pay.end(), src, src + nbytes);
+                    if (!first) hdr += ',';
+                    first = false;
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+                    for (size_t i = 0; i < shape.size(); ++i) {
+                        if (i) hdr += ',';
+                        hdr += std::to_string(shape[i]);
+                    }
+                    hdr += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(start + nbytes) + "]}";
+                };
+                auto add_bf16 = [&](const std::string& name, int n, float base_bias = 0.0f) {
+                    std::vector<uint16_t> w((size_t)n);
+                    for (int i = 0; i < n; ++i) {
+                        float val = base_bias + 0.04f * std::sin((float)(i + 1) * 0.17f);
+                        uint32_t u; std::memcpy(&u, &val, 4);
+                        w[(size_t)i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                    }
+                    add_tensor(name, "BF16", {n}, w.data(), w.size() * 2u);
+                };
+                auto add_bf16_shape = [&](const std::string& name, const std::vector<int>& shape, float scale = 0.03f) {
+                    int n = 1; for (int d : shape) n *= d;
+                    std::vector<uint16_t> w((size_t)n);
+                    for (int i = 0; i < n; ++i) {
+                        float val = scale * std::cos((float)(i + 1) * 0.11f);
+                        uint32_t u; std::memcpy(&u, &val, 4);
+                        w[(size_t)i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                    }
+                    add_tensor(name, "BF16", shape, w.data(), w.size() * 2u);
+                };
+                auto add_nvfp4 = [&](const std::string& pref, int N, int K) {
+                    std::vector<uint8_t> fp4((size_t)N * (size_t)(K / 2));
+                    std::vector<uint8_t> sc((size_t)N * (size_t)(K / 16));
+                    for (auto& b : fp4) b = (uint8_t)bdist(rng);
+                    for (auto& b : sc) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                    float gs = 0.05f;
+                    add_tensor(pref + ".weight", "U8", {N, K / 2}, fp4.data(), fp4.size());
+                    add_tensor(pref + ".weight_scale", "F8_E4M3", {N, K / 16}, sc.data(), sc.size());
+                    add_tensor(pref + ".weight_scale_2", "F32", {1}, &gs, 4u);
+                };
+                populate(add_bf16, add_bf16_shape, add_nvfp4);
+                hdr += "}";
+                while (hdr.size() & 7u) hdr.push_back(' ');
+                std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                uint64_t hlen = (uint64_t)hdr.size();
+                sf.write((const char*)&hlen, sizeof(hlen));
+                sf.write(hdr.data(), (std::streamsize)hdr.size());
+                sf.write((const char*)pay.data(), (std::streamsize)pay.size());
+            };
+
+            const std::string target_cfg =
+                std::string(R"({"model_type":"muse_glimmer_text","vocab_size":)") + std::to_string(V) +
+                R"(,"hidden_size":)" + std::to_string(D) +
+                R"(,"intermediate_size":)" + std::to_string(I) +
+                R"(,"num_hidden_layers":2,"num_attention_heads":)" + std::to_string(Hq) +
+                R"(,"num_key_value_heads":)" + std::to_string(Hkv) +
+                R"(,"head_dim":)" + std::to_string(HD) +
+                R"(,"sliding_window":128,"max_position_embeddings":4096,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})";
+            write_st(base, target_cfg, [&](auto& add_bf16, auto&, auto& add_nvfp4) {
+                add_nvfp4("model.language_model.embed_tokens", V, D);
+                add_nvfp4("lm_head", V, D);
+                add_bf16("model.language_model.norm.weight", D, 1.0f);
+                for (int l = 0; l < 2; ++l) {
+                    std::string lp = "model.language_model.layers." + std::to_string(l);
+                    add_bf16(lp + ".input_layernorm.weight", D, 1.0f);
+                    add_bf16(lp + ".post_attention_layernorm.weight", D, 0.0f);
+                    add_bf16(lp + ".pre_feedforward_layernorm.weight", D, 1.0f);
+                    add_bf16(lp + ".post_feedforward_layernorm.weight", D, 0.0f);
+                    add_nvfp4(lp + ".self_attn.q_proj", Qdim, D);
+                    add_nvfp4(lp + ".self_attn.k_proj", KVdim, D);
+                    add_nvfp4(lp + ".self_attn.v_proj", KVdim, D);
+                    add_nvfp4(lp + ".self_attn.gate_proj", Qdim, D);
+                    add_nvfp4(lp + ".self_attn.o_proj", D, Qdim);
+                    add_nvfp4(lp + ".mlp.gate_proj", I, D);
+                    add_nvfp4(lp + ".mlp.up_proj", I, D);
+                    add_nvfp4(lp + ".mlp.down_proj", D, I);
+                }
+            });
+
+            const std::string df2_cfg =
+                std::string(R"({"num_hidden_layers":1,"hidden_size":)") + std::to_string(D) +
+                R"(,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"intermediate_size":)" + std::to_string(I) +
+                R"(,"rms_norm_eps":1e-5,"sliding_window":128,"rope_theta":500000.0,"dflash_config":{"block_size":8,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1]}})";
+            write_st(df2_dir, df2_cfg, [&](auto& add_bf16, auto& add_bf16_shape, auto& add_nvfp4) {
+                add_nvfp4("fc", D, D);
+                add_bf16("hidden_norm.weight", D, 1.0f);
+                add_bf16("norm.weight", D, 1.0f);
+                add_bf16_shape("candidate_selector.hidden_projection.weight", {16, D});
+                add_bf16_shape("candidate_selector.predecessor_codebook", {V, 16});
+                add_bf16_shape("candidate_selector.successor_codebook", {V, 16});
+                std::string lp = "layers.0";
+                add_bf16(lp + ".input_layernorm.weight", D, 1.0f);
+                add_bf16(lp + ".post_attention_layernorm.weight", D, 1.0f);
+                add_bf16(lp + ".self_attn.q_norm.weight", 32, 1.0f);
+                add_bf16(lp + ".self_attn.k_norm.weight", 32, 1.0f);
+                add_bf16_shape(lp + ".attention_conv.base_kernel", {D, 4});
+                add_bf16_shape(lp + ".attention_conv.kernel_projection.weight", {4 * (D / 16), D});
+                add_bf16_shape(lp + ".mlp_conv.base_kernel", {D, 4});
+                add_bf16_shape(lp + ".mlp_conv.kernel_projection.weight", {4 * (D / 16), D});
+                add_nvfp4(lp + ".self_attn.q_proj", 128, D);
+                add_nvfp4(lp + ".self_attn.k_proj", 64, D);
+                add_nvfp4(lp + ".self_attn.v_proj", 64, D);
+                add_nvfp4(lp + ".self_attn.o_proj", D, 128);
+                add_nvfp4(lp + ".mlp.gate_proj", I, D);
+                add_nvfp4(lp + ".mlp.up_proj", I, D);
+                add_nvfp4(lp + ".mlp.down_proj", D, I);
+            });
+
+            EnvGuard e_off("WARPGRID_MG_RESIDENT_BF16", "off");
+            ink::MuseGlimmerModel m_off;
+            m_off.enable_prefix_snapshots = false;
+            m_off.load(base.string(), 2560, 2048, 1);
+            auto rs_off = ink::mg_test_internal::inspect_runtime_state(m_off);
+            const bool have_m4 = rs_off.metal4_lib;
+            EXPECT_TRUE(!rs_off.resident_bf16_active && rs_off.resident_bf16_bytes == 0u);
+
+            EnvGuard e_ffn("WARPGRID_MG_RESIDENT_BF16", "ffn");
+            ink::MuseGlimmerModel m_ffn;
+            m_ffn.enable_prefix_snapshots = false;
+            m_ffn.load(base.string(), 2560, 2048, 1);
+            auto rs_ffn = ink::mg_test_internal::inspect_runtime_state(m_ffn);
+
+            if (have_m4) {
+                EXPECT_TRUE(rs_ffn.resident_bf16_active);
+                EXPECT_TRUE(rs_ffn.resident_bf16_bytes == 2ull * 3ull * (uint64_t)I * (uint64_t)D * 2ull);
+                EXPECT_TRUE(rs_ffn.load_dequant_calls == 6u);
+                // 1. Bit-exact BF16 weight check for all layers
+                for (int l = 0; l < 2; ++l) {
+                    uint64_t mism = 0u;
+                    EXPECT_TRUE(ink::mg_test_internal::verify_resident_bf16_layer_bits(m_ffn, l, mism));
+                    EXPECT_TRUE(mism == 0ull);
+                }
+            }
+
+            // 2. Boundary M sweep: 384, 385, 386, 511, 512, 1024, 2048
+            for (int M : {384, 385, 386, 511, 512, 1024, 2048}) {
+                std::vector<int32_t> toks((size_t)M);
+                for (int i = 0; i < M; ++i) toks[(size_t)i] = tdist(rng);
+                std::vector<float> lo0, lo1;
+                m_off.reset_cache(0);
+                m_ffn.reset_cache(0);
+                ink::mg_test_internal::begin_silent_trace(m_off);
+                m_off.forward_logits(toks.data(), M, 0, lo0, 0);
+                auto e7_0 = ink::mg_test_internal::read_e7_trace(m_off);
+                ink::mg_test_internal::begin_silent_trace(m_ffn);
+                m_ffn.forward_logits(toks.data(), M, 0, lo1, 0);
+                auto e7_1 = ink::mg_test_internal::read_e7_trace(m_ffn);
+
+                EXPECT_TRUE(lo0.size() == lo1.size() && (int)lo0.size() == V);
+                for (int i = 0; i < V; ++i) {
+                    EXPECT_TRUE(std::memcmp(&lo0[(size_t)i], &lo1[(size_t)i], 4) == 0);
+                }
+                if (have_m4) {
+                    if (M <= 384) {
+                        EXPECT_TRUE(e7_0.dequant_ffn_calls == 0ull);
+                        EXPECT_TRUE(e7_1.dequant_ffn_calls == 0ull);
+                    } else {
+                        EXPECT_TRUE(e7_0.dequant_ffn_calls == 6ull);
+                        EXPECT_TRUE(e7_1.dequant_ffn_calls == 0ull);
+                        EXPECT_TRUE(e7_0.dequant_qkvg_calls == 2ull);
+                        EXPECT_TRUE(e7_1.dequant_qkvg_calls == 2ull);
+                        EXPECT_TRUE(e7_0.dequant_other_calls == 2ull);
+                        EXPECT_TRUE(e7_1.dequant_other_calls == 2ull);
+                    }
+                }
+                // Follow-up decode T=1 & verify T=8 (KV state parity)
+                int32_t d1 = 17, v8[8] = {3, 5, 7, 9, 11, 13, 15, 19};
+                std::vector<float> dlo0, dlo1;
+                m_off.forward_logits(&d1, 1, M, dlo0, 0);
+                m_ffn.forward_logits(&d1, 1, M, dlo1, 0);
+                for (int i = 0; i < V; ++i) {
+                    EXPECT_TRUE(std::memcmp(&dlo0[(size_t)i], &dlo1[(size_t)i], 4) == 0);
+                }
+                int32_t vo0[8] = {}, vo1[8] = {};
+                m_off.forward_verify_greedy(v8, 8, M + 1, vo0, 0);
+                m_ffn.forward_verify_greedy(v8, 8, M + 1, vo1, 0);
+                EXPECT_TRUE(std::memcmp(vo0, vo1, sizeof(vo0)) == 0);
+            }
+
+            // 3. Multi-chunk tail sweep (max_chunk=512, totals={513, 519, 896, 897} -> tails {1, 7, 384, 385})
+            {
+                EnvGuard e_off2("WARPGRID_MG_RESIDENT_BF16", "off");
+                ink::MuseGlimmerModel mc_off;
+                mc_off.enable_prefix_snapshots = false;
+                mc_off.dflash2_dir = df2_dir.string();
+                mc_off.load(base.string(), 2048, 512, 1);
+
+                EnvGuard e_ffn2("WARPGRID_MG_RESIDENT_BF16", "ffn");
+                ink::MuseGlimmerModel mc_ffn;
+                mc_ffn.enable_prefix_snapshots = false;
+                mc_ffn.dflash2_dir = df2_dir.string();
+                mc_ffn.load(base.string(), 2048, 512, 1);
+
+                for (int total_len : {513, 519, 896, 897}) {
+                    std::vector<int32_t> toks((size_t)total_len);
+                    for (int i = 0; i < total_len; ++i) toks[(size_t)i] = tdist(rng);
+                    std::vector<float> lo0, lo1;
+                    mc_off.reset_cache(0);
+                    mc_ffn.reset_cache(0);
+                    ink::mg_test_internal::begin_silent_trace(mc_off);
+                    mc_off.forward_logits(toks.data(), total_len, 0, lo0, 0);
+                    auto t0 = ink::mg_test_internal::read_e7_trace(mc_off);
+                    ink::mg_test_internal::begin_silent_trace(mc_ffn);
+                    mc_ffn.forward_logits(toks.data(), total_len, 0, lo1, 0);
+                    auto t1 = ink::mg_test_internal::read_e7_trace(mc_ffn);
+                    for (int i = 0; i < V; ++i) {
+                        EXPECT_TRUE(std::memcmp(&lo0[(size_t)i], &lo1[(size_t)i], 4) == 0);
+                    }
+                    if (have_m4) {
+                        const uint64_t big_chunks = (total_len == 897) ? 2ull : 1ull;
+                        EXPECT_TRUE(t0.dequant_ffn_calls == big_chunks * 6ull);
+                        EXPECT_TRUE(t1.dequant_ffn_calls == 0ull);
+                        // DF2 ctx dequants remain identical
+                        EXPECT_TRUE(t0.dequant_other_calls == t1.dequant_other_calls);
+                    }
+                }
+            }
+
+            // 4. Budget-exhaustion injection, E5 PSO disable fallback, reload off cleanup, Metal 3.1 fallback
+            if (have_m4) {
+                {
+                    BudgetGuard bg(1024ull); // impossibly small -> must fall back cleanly
+                    EnvGuard eg("WARPGRID_MG_RESIDENT_BF16", "ffn");
+                    ink::MuseGlimmerModel m_oom;
+                    m_oom.enable_prefix_snapshots = false;
+                    m_oom.load(base.string(), 2560, 2048, 1);
+                    auto rs_oom = ink::mg_test_internal::inspect_runtime_state(m_oom);
+                    EXPECT_TRUE(!rs_oom.resident_bf16_active && rs_oom.resident_bf16_bytes == 0u);
+                    EXPECT_TRUE(std::strcmp(rs_oom.resident_bf16_reason, "insufficient_working_set_budget") == 0);
+                    std::vector<int32_t> toks(385u, 7);
+                    std::vector<float> lo_oom, lo_ref;
+                    m_oom.forward_logits(toks.data(), 385, 0, lo_oom, 0);
+                    m_off.reset_cache(0);
+                    m_off.forward_logits(toks.data(), 385, 0, lo_ref, 0);
+                    for (int i = 0; i < V; ++i) {
+                        EXPECT_TRUE(std::memcmp(&lo_oom[(size_t)i], &lo_ref[(size_t)i], 4) == 0);
+                    }
+                }
+                {
+                    PsoDisableGuardE5 dg(m_ffn, {6u}); // disable p_bf16_gemm64_sg8 -> fallback to NVFP4 path
+                    std::vector<int32_t> toks(385u, 5);
+                    std::vector<float> lo_fb;
+                    m_ffn.reset_cache(0);
+                    m_ffn.forward_logits(toks.data(), 385, 0, lo_fb, 0);
+                    EXPECT_TRUE((int)lo_fb.size() == V && std::isfinite(lo_fb[0]));
+                }
+                {
+                    EnvGuard e_off_r("WARPGRID_MG_RESIDENT_BF16", "off");
+                    m_ffn.load(base.string(), 2560, 2048, 1);
+                    auto rs_r = ink::mg_test_internal::inspect_runtime_state(m_ffn);
+                    EXPECT_TRUE(!rs_r.resident_bf16_active && rs_r.resident_bf16_bytes == 0u);
+                }
+                {
+                    M31OverrideGuard m31("src/models/muse_glimmer/metal/kernels.metal");
+                    EnvGuard e_m31("WARPGRID_MG_RESIDENT_BF16", "ffn");
+                    ink::MuseGlimmerModel m31_mod;
+                    m31_mod.enable_prefix_snapshots = false;
+                    m31_mod.load(base.string(), 1024, 512, 1);
+                    auto rs_m31 = ink::mg_test_internal::inspect_runtime_state(m31_mod);
+                    EXPECT_TRUE(!rs_m31.metal4_lib && !rs_m31.resident_bf16_active && rs_m31.resident_bf16_bytes == 0u);
                 }
             }
         });

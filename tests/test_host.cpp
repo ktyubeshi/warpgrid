@@ -27302,6 +27302,81 @@ int main(int argc, char** argv) {
             EXPECT_EQ(p_g4.splits_actual, 1u);
         }
     });
+    run_test("muse_glimmer_e8a_resident_bf16_budget_and_env", []() {
+        // Env parser
+        for (const char* s : {(const char*)nullptr, "", "off", "0", "false"}) {
+            auto r = ink::muse_glimmer_parse_resident_bf16_env(s);
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgResidentBf16Mode::Off);
+        }
+        {
+            auto r = ink::muse_glimmer_parse_resident_bf16_env("ffn");
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgResidentBf16Mode::Ffn);
+        }
+        {
+            auto r = ink::muse_glimmer_parse_resident_bf16_env("all_linear");
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgResidentBf16Mode::AllLinear);
+        }
+        for (const char* bad : {"on", "1", " ffn", "invalid"}) {
+            auto r = ink::muse_glimmer_parse_resident_bf16_env(bad);
+            EXPECT_TRUE(!r.valid && r.mode == (int)ink::MgResidentBf16Mode::Off);
+        }
+
+        // Exact 30B byte math: 52 * 3 * 19968 * 6656 * 2 = 41,466,986,496 B (~38.62 GiB)
+        ink::MgResidentBf16BudgetInput in;
+        in.num_layers = 52u;
+        in.D = 6656u;
+        in.I = 19968u;
+        in.current_allocated_bytes = 20ULL << 30;
+        in.unallocated_workspace_bytes = 10ULL << 20;
+        in.budget_limit_bytes = 384ULL << 30;
+        in.max_buffer_length = 64ULL << 30;
+        in.safety_reserve_bytes = 2ULL << 30;
+        in.prefix_snaps_mode = -1;
+        auto ok = ink::muse_glimmer_plan_resident_bf16_budget(in);
+        EXPECT_TRUE(ok.allowed);
+        EXPECT_TRUE(!ok.prefix_conflict_warning);
+        EXPECT_EQ(ok.one_mat_bytes, 265814016ull);
+        EXPECT_EQ(ok.total_bf16_bytes, 41466986496ull);
+        EXPECT_EQ(ok.projected_used_bytes,
+                  in.current_allocated_bytes + in.unallocated_workspace_bytes +
+                  in.safety_reserve_bytes + 41466986496ull);
+
+        // Overflow rejection
+        {
+            auto ov = in;
+            ov.D = 0xFFFFFFFFu;
+            ov.I = 0xFFFFFFFFu;
+            auto p = ink::muse_glimmer_plan_resident_bf16_budget(ov);
+            EXPECT_TRUE(!p.allowed && std::strcmp(p.reason, "size_overflow") == 0);
+        }
+        // maxBufferLength rejection
+        {
+            auto mb = in;
+            mb.max_buffer_length = 265814015ull;
+            auto p = ink::muse_glimmer_plan_resident_bf16_budget(mb);
+            EXPECT_TRUE(!p.allowed && std::strcmp(p.reason, "exceeds_max_buffer_length") == 0);
+        }
+        // Insufficient budget rejection (exact boundary)
+        {
+            auto tight = in;
+            tight.budget_limit_bytes = ok.projected_used_bytes - 1ull;
+            auto p = ink::muse_glimmer_plan_resident_bf16_budget(tight);
+            EXPECT_TRUE(!p.allowed && std::strcmp(p.reason, "insufficient_working_set_budget") == 0);
+
+            tight.budget_limit_bytes = ok.projected_used_bytes;
+            auto p_exact = ink::muse_glimmer_plan_resident_bf16_budget(tight);
+            EXPECT_TRUE(p_exact.allowed);
+        }
+        // Explicit PREFIX_SNAPS conflict warning
+        {
+            auto cf = in;
+            cf.budget_limit_bytes = ok.projected_used_bytes + (4ULL << 30);
+            cf.prefix_snaps_mode = 8;
+            cf.explicit_prefix_min_bytes = 5ULL << 30;
+            auto p = ink::muse_glimmer_plan_resident_bf16_budget(cf);
+            EXPECT_TRUE(p.allowed && p.prefix_conflict_warning);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
