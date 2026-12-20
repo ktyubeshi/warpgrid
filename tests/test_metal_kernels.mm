@@ -26,6 +26,29 @@
 #include "models/nemochonk/config.hpp"
 #include <random>
 
+namespace ink {
+namespace mg_test_internal {
+struct DispatchSnapshot {
+    bool metal4_lib = false;
+    uint64_t linear_by_path[12] = {};
+    uint64_t qkvg_mpp32 = 0;
+    uint64_t qkvg_mpp64 = 0;
+    uint64_t qkvg_deq_sg8 = 0;
+    uint64_t gate_up_mpp32 = 0;
+    uint64_t gate_up_mpp64 = 0;
+    uint64_t gate_up_deq_sg8 = 0;
+};
+void set_metal31_source_override(const char* path);
+void begin_silent_trace(MuseGlimmerModel& m);
+DispatchSnapshot read_trace(const MuseGlimmerModel& m);
+void set_e5_pso_enabled(MuseGlimmerModel& m, uint32_t slot_idx, bool enabled);
+int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
+                     const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
+                     float gscale, uint16_t* h_y, uint32_t guard_elems,
+                     uint16_t canary, bool dry_run);
+} // namespace mg_test_internal
+} // namespace ink
+
 static int g_passed = 0;
 static int g_failed = 0;
 
@@ -14923,39 +14946,53 @@ int main() {
             id<MTLComputePipelineState> p_n_q32 = nil, p_n_q64 = nil;
             id<MTLComputePipelineState> p_n_gu32 = nil, p_n_gu64 = nil;
             id<MTLComputePipelineState> p_n_g32_sk4 = nil, p_sk4_red = nil, p_n_g64 = nil;
+#ifdef WARPGRID_TEST_EXPECT_METAL4
+            const bool expect_m4 = (WARPGRID_TEST_EXPECT_METAL4 != 0);
+#else
+            const bool expect_m4 = ([g_ctx.lib newFunctionWithName:@"mg_bf16_gemm_mpp128x64"] != nil);
+#endif
+            bool have_m4 = true;
             {
-                auto try_fn = [&](const char* name) -> id<MTLComputePipelineState> {
-                    id<MTLFunction> fn = [g_ctx.lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-                    if (!fn) return nil;
-                    NSError* e = nil;
-                    return [g_ctx.dev newComputePipelineStateWithFunction:fn error:&e];
+                struct PsoEntry { const char* name; id<MTLComputePipelineState> __strong* out; };
+                PsoEntry entries[] = {
+                    {"mg_dequant_nvfp4_bf16", &p_deq},
+                    {"mg_dequant_qkvg_nvfp4_bf16", &p_deq_qkvg},
+                    {"mg_bf16_gemm_mpp128x64_sg8", &p_b_g128},
+                    {"mg_bf16_gemm_mpp64x64_sg8", &p_b_g64},
+                    {"mg_bf16_gemm_mpp32x64_sg4", &p_b_g32},
+                    {"mg_bf16_qkvg_mpp128x64_sg8", &p_b_q128},
+                    {"mg_bf16_qkvg_mpp64x64_sg8", &p_b_q64},
+                    {"mg_bf16_qkvg_mpp32x64_sg4", &p_b_q32},
+                    {"mg_bf16_gemm_swiglu_epilogue_mpp128x64_sg8", &p_b_ep128},
+                    {"mg_bf16_gemm_swiglu_epilogue_mpp64x64_sg8", &p_b_ep64},
+                    {"mg_bf16_gemm_swiglu_epilogue_mpp32x64_sg4", &p_b_ep32},
+                    {"mg_nvfp4_qkvg_mpp32", &p_n_q32},
+                    {"mg_nvfp4_qkvg_mpp64", &p_n_q64},
+                    {"mg_nvfp4_gate_up_swiglu_mpp32", &p_n_gu32},
+                    {"mg_nvfp4_gate_up_swiglu_mpp64", &p_n_gu64},
+                    {"mg_nvfp4_gemm_mpp32_splitk4", &p_n_g32_sk4},
+                    {"mg_splitk4_reduce_bf16", &p_sk4_red},
+                    {"mg_nvfp4_gemm_mpp64", &p_n_g64},
                 };
-                p_deq = try_fn("mg_dequant_nvfp4_bf16");
-                p_deq_qkvg = try_fn("mg_dequant_qkvg_nvfp4_bf16");
-                p_b_g128 = try_fn("mg_bf16_gemm_mpp128x64_sg8");
-                p_b_g64 = try_fn("mg_bf16_gemm_mpp64x64_sg8");
-                p_b_g32 = try_fn("mg_bf16_gemm_mpp32x64_sg4");
-                p_b_q128 = try_fn("mg_bf16_qkvg_mpp128x64_sg8");
-                p_b_q64 = try_fn("mg_bf16_qkvg_mpp64x64_sg8");
-                p_b_q32 = try_fn("mg_bf16_qkvg_mpp32x64_sg4");
-                p_b_ep128 = try_fn("mg_bf16_gemm_swiglu_epilogue_mpp128x64_sg8");
-                p_b_ep64 = try_fn("mg_bf16_gemm_swiglu_epilogue_mpp64x64_sg8");
-                p_b_ep32 = try_fn("mg_bf16_gemm_swiglu_epilogue_mpp32x64_sg4");
-                p_n_q32 = try_fn("mg_nvfp4_qkvg_mpp32");
-                p_n_q64 = try_fn("mg_nvfp4_qkvg_mpp64");
-                p_n_gu32 = try_fn("mg_nvfp4_gate_up_swiglu_mpp32");
-                p_n_gu64 = try_fn("mg_nvfp4_gate_up_swiglu_mpp64");
-                p_n_g32_sk4 = try_fn("mg_nvfp4_gemm_mpp32_splitk4");
-                p_sk4_red = try_fn("mg_splitk4_reduce_bf16");
-                p_n_g64 = try_fn("mg_nvfp4_gemm_mpp64");
+                for (const auto& ent : entries) {
+                    id<MTLFunction> fn = [g_ctx.lib newFunctionWithName:[NSString stringWithUTF8String:ent.name]];
+                    id<MTLComputePipelineState> pso = nil;
+                    const char* reason = "missing_function";
+                    if (fn) {
+                        NSError* e = nil;
+                        pso = [g_ctx.dev newComputePipelineStateWithFunction:fn error:&e];
+                        if (!pso) reason = e ? e.localizedDescription.UTF8String : "pso_error";
+                    }
+                    *ent.out = pso;
+                    if (!pso) {
+                        have_m4 = false;
+                        if (expect_m4) {
+                            fprintf(stderr, "Missing/failed Metal 4 kernel %s: %s\n", ent.name, reason);
+                            EXPECT_TRUE(pso != nil);
+                        }
+                    }
+                }
             }
-            const bool have_m4 = (p_deq != nil && p_deq_qkvg != nil &&
-                                  p_b_g128 != nil && p_b_g64 != nil && p_b_g32 != nil &&
-                                  p_b_q128 != nil && p_b_q64 != nil && p_b_q32 != nil &&
-                                  p_b_ep128 != nil && p_b_ep64 != nil && p_b_ep32 != nil &&
-                                  p_n_q32 != nil && p_n_q64 != nil &&
-                                  p_n_gu32 != nil && p_n_gu64 != nil &&
-                                  p_n_g32_sk4 != nil && p_sk4_red != nil && p_n_g64 != nil);
             if (have_m4) {
                 const uint32_t kGuard = 64u;
                 const uint32_t qkvg_shapes[2][4] = {{96u, 32u, 32u, 96u}, {80u, 48u, 48u, 80u}};
@@ -15289,6 +15326,126 @@ int main() {
                 sf.write((const char*)pay.data(), (std::streamsize)pay.size());
             }
 
+            auto snap_equal = [](const ink::mg_test_internal::DispatchSnapshot& a,
+                                 const ink::mg_test_internal::DispatchSnapshot& b) {
+                if (a.metal4_lib != b.metal4_lib ||
+                    a.qkvg_mpp32 != b.qkvg_mpp32 || a.qkvg_mpp64 != b.qkvg_mpp64 ||
+                    a.qkvg_deq_sg8 != b.qkvg_deq_sg8 ||
+                    a.gate_up_mpp32 != b.gate_up_mpp32 || a.gate_up_mpp64 != b.gate_up_mpp64 ||
+                    a.gate_up_deq_sg8 != b.gate_up_deq_sg8) {
+                    return false;
+                }
+                for (size_t i = 0; i < 12u; ++i) {
+                    if (a.linear_by_path[i] != b.linear_by_path[i]) return false;
+                }
+                return true;
+            };
+            auto snap_no_e5 = [](const ink::mg_test_internal::DispatchSnapshot& s) {
+                return s.linear_by_path[9] == 0 && s.linear_by_path[10] == 0 &&
+                       s.linear_by_path[11] == 0 &&
+                       s.qkvg_mpp32 == 0 && s.qkvg_mpp64 == 0 && s.qkvg_deq_sg8 == 0 &&
+                       s.gate_up_mpp32 == 0 && s.gate_up_mpp64 == 0 && s.gate_up_deq_sg8 == 0;
+            };
+            auto check_logits_rel = [&](const std::vector<float>& ref, const std::vector<float>& got,
+                                        bool exact_zero, double max_rel) {
+                EXPECT_TRUE((int)ref.size() == V && (int)got.size() == V);
+                double diff2 = 0.0, ref2 = 0.0;
+                float max_abs = 0.0f;
+                for (int i = 0; i < V; ++i) {
+                    EXPECT_TRUE(std::isfinite(ref[(size_t)i]) && std::isfinite(got[(size_t)i]));
+                    float d = got[(size_t)i] - ref[(size_t)i];
+                    max_abs = std::max(max_abs, std::fabs(d));
+                    diff2 += (double)d * (double)d;
+                    ref2 += (double)ref[(size_t)i] * (double)ref[(size_t)i];
+                }
+                double rel = (ref2 > 0.0) ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
+                if (exact_zero) EXPECT_TRUE(max_abs == 0.0f);
+                else EXPECT_TRUE(rel < max_rel);
+            };
+            struct M31OverrideGuard {
+                explicit M31OverrideGuard(const char* p) {
+                    ink::mg_test_internal::set_metal31_source_override(p);
+                }
+                ~M31OverrideGuard() {
+                    ink::mg_test_internal::set_metal31_source_override(nullptr);
+                }
+            };
+            struct PsoDisableGuard {
+                ink::MuseGlimmerModel& m;
+                std::vector<uint32_t> slots;
+                PsoDisableGuard(ink::MuseGlimmerModel& model, std::initializer_list<uint32_t> s)
+                    : m(model), slots(s) {
+                    for (uint32_t idx : slots) ink::mg_test_internal::set_e5_pso_enabled(m, idx, false);
+                }
+                ~PsoDisableGuard() {
+                    for (uint32_t idx : slots) ink::mg_test_internal::set_e5_pso_enabled(m, idx, true);
+                }
+            };
+
+            std::uniform_int_distribution<int32_t> tdist(0, V - 1);
+
+            // Metal 3.1 runtime-compiled library: off vs auto vs 1 must be identical at M={95,96,167,256}
+            {
+                fs::path m31_src = "src/models/muse_glimmer/metal/kernels.metal";
+                if (!fs::exists(m31_src)) {
+                    m31_src = fs::path(__FILE__).parent_path().parent_path() /
+                              "src/models/muse_glimmer/metal/kernels.metal";
+                }
+                EXPECT_TRUE(fs::exists(m31_src));
+                M31OverrideGuard m31_guard(m31_src.c_str());
+
+                EnvGuard e_off("WARPGRID_MG_PREFILL_GEMM", "0");
+                ink::MuseGlimmerModel m31_off;
+                m31_off.enable_prefix_snapshots = false;
+                m31_off.load(base.string(), 512, 512, 1);
+
+                EnvGuard e_auto("WARPGRID_MG_PREFILL_GEMM", "auto");
+                ink::MuseGlimmerModel m31_auto;
+                m31_auto.enable_prefix_snapshots = false;
+                m31_auto.load(base.string(), 512, 512, 1);
+
+                EnvGuard e_on("WARPGRID_MG_PREFILL_GEMM", "1");
+                ink::MuseGlimmerModel m31_on;
+                m31_on.enable_prefix_snapshots = false;
+                m31_on.load(base.string(), 512, 512, 1);
+
+                EXPECT_TRUE(!ink::mg_test_internal::read_trace(m31_off).metal4_lib);
+                EXPECT_TRUE(!ink::mg_test_internal::read_trace(m31_auto).metal4_lib);
+                EXPECT_TRUE(!ink::mg_test_internal::read_trace(m31_on).metal4_lib);
+
+                for (int T : {95, 96, 167, 256}) {
+                    std::vector<int32_t> toks((size_t)T);
+                    for (auto& t : toks) t = tdist(rng);
+                    std::vector<float> lo_off, lo_auto, lo_on;
+
+                    m31_off.reset_cache(0);
+                    ink::mg_test_internal::begin_silent_trace(m31_off);
+                    m31_off.forward_logits(toks.data(), T, 0, lo_off, 0);
+                    auto s_off = ink::mg_test_internal::read_trace(m31_off);
+
+                    m31_auto.reset_cache(0);
+                    ink::mg_test_internal::begin_silent_trace(m31_auto);
+                    m31_auto.forward_logits(toks.data(), T, 0, lo_auto, 0);
+                    auto s_auto = ink::mg_test_internal::read_trace(m31_auto);
+
+                    m31_on.reset_cache(0);
+                    ink::mg_test_internal::begin_silent_trace(m31_on);
+                    m31_on.forward_logits(toks.data(), T, 0, lo_on, 0);
+                    auto s_on = ink::mg_test_internal::read_trace(m31_on);
+
+                    if (T == 95) {
+                        EXPECT_TRUE(s_off.linear_by_path[4] == 16u && s_off.linear_by_path[6] == 0u);
+                    } else {
+                        EXPECT_TRUE(s_off.linear_by_path[6] == 16u && s_off.linear_by_path[4] == 0u);
+                    }
+                    EXPECT_TRUE(snap_no_e5(s_off));
+                    EXPECT_TRUE(snap_equal(s_off, s_auto));
+                    EXPECT_TRUE(snap_equal(s_off, s_on));
+                    check_logits_rel(lo_off, lo_auto, true, 0.0);
+                    check_logits_rel(lo_off, lo_on, true, 0.0);
+                }
+            }
+
             {
                 EnvGuard e_off("WARPGRID_MG_PREFILL_GEMM", "0");
                 ink::MuseGlimmerModel m_off;
@@ -15299,41 +15456,142 @@ int main() {
                 m_auto.enable_prefix_snapshots = false;
                 m_auto.load(base.string(), 512, 512, 1);
 
-                std::uniform_int_distribution<int32_t> tdist(0, V - 1);
-                for (int T : {8, 23, 36, 64, 167, 396}) {
+                for (int T : {8, 16, 17, 64, 65, 167, 256, 257, 384, 385, 396}) {
                     std::vector<int32_t> toks((size_t)T);
                     for (auto& t : toks) t = tdist(rng);
                     std::vector<float> lo_off, lo_auto;
                     m_off.reset_cache(0);
+                    ink::mg_test_internal::begin_silent_trace(m_off);
                     m_off.forward_logits(toks.data(), T, 0, lo_off, 0);
                     m_auto.reset_cache(0);
+                    ink::mg_test_internal::begin_silent_trace(m_auto);
                     m_auto.forward_logits(toks.data(), T, 0, lo_auto, 0);
-                    double diff2 = 0.0, ref2 = 0.0;
-                    float max_abs = 0.0f;
-                    for (int i = 0; i < V; ++i) {
-                        EXPECT_TRUE(std::isfinite(lo_off[(size_t)i]) && std::isfinite(lo_auto[(size_t)i]));
-                        float d = lo_auto[(size_t)i] - lo_off[(size_t)i];
-                        max_abs = std::max(max_abs, std::fabs(d));
-                        diff2 += (double)d * (double)d;
-                        ref2 += (double)lo_off[(size_t)i] * (double)lo_off[(size_t)i];
+                    auto s_auto = ink::mg_test_internal::read_trace(m_auto);
+                    check_logits_rel(lo_off, lo_auto, (T == 8 || T == 16), 1.5e-2);
+                    if (have_m4) {
+                        EXPECT_TRUE(s_auto.metal4_lib);
+                        if (T == 16) {
+                            EXPECT_TRUE(s_auto.linear_by_path[2] == 4u && snap_no_e5(s_auto));
+                        } else if (T >= 17 && T <= 256) {
+                            EXPECT_TRUE(s_auto.linear_by_path[4] == 4u &&
+                                        s_auto.qkvg_mpp32 == 2u && s_auto.gate_up_mpp32 == 2u);
+                        } else if (T == 257 || T == 384) {
+                            EXPECT_TRUE(s_auto.linear_by_path[10] == 4u &&
+                                        s_auto.qkvg_mpp64 == 2u && s_auto.gate_up_mpp64 == 2u);
+                        } else if (T >= 385) {
+                            EXPECT_TRUE(s_auto.linear_by_path[11] == 4u &&
+                                        s_auto.qkvg_deq_sg8 == 2u && s_auto.gate_up_deq_sg8 == 2u);
+                        }
                     }
-                    double rel = (ref2 > 0.0) ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
-                    if (T == 8) {
-                        EXPECT_TRUE(max_abs == 0.0f);
-                    } else {
-                        EXPECT_TRUE(rel < 1.5e-2);
+                }
+
+                if (have_m4) {
+                    // Negative & boundary selector probes on encode_linear
+                    const uint32_t kGuard = 64u;
+                    auto run_and_check_probe = [&](uint32_t M, uint32_t N, uint32_t K,
+                                                   int expect_path, bool dry_run) {
+                        if (dry_run) {
+                            int got_path = ink::mg_test_internal::run_linear_probe(
+                                m_auto, M, N, K, nullptr, nullptr, nullptr, 0.05f,
+                                nullptr, 0u, kCanary, true);
+                            EXPECT_TRUE(got_path != expect_path && got_path >= 0);
+                            return;
+                        }
+                        auto w = make_nvfp4(N, K, 0.05f);
+                        std::vector<uint16_t> x((size_t)M * K);
+                        for (auto& v : x) v = f32_to_bf16(xdist(rng));
+                        std::vector<uint16_t> y((size_t)M * N + kGuard, kCanary);
+                        int got_path = ink::mg_test_internal::run_linear_probe(
+                            m_auto, M, N, K, x.data(), w.fp4.data(), w.sc.data(), w.gs,
+                            y.data(), kGuard, kCanary, false);
+                        EXPECT_TRUE(got_path == expect_path);
+                        auto ref = cpu_matmul(x, w.bf16, M, N, K, 0u);
+                        check_mat(y.data(), ref, M, N, 0u, kGuard, 5e-3);
+                    };
+
+                    run_and_check_probe(64u, 64u, 16384u, 9, false);   // Mpp32SplitK
+                    run_and_check_probe(65u, 64u, 16384u, 4, false);   // Mpp32 (above split-K cap)
+                    run_and_check_probe(17u, 66u, 16384u, 4, false);   // misaligned M*N -> Mpp32
+                    run_and_check_probe(18u, 66u, 16384u, 9, false);   // aligned M*N -> Mpp32SplitK
+                    run_and_check_probe(167u, 128u, 80u, 6, false);    // K%64!=0 -> Mpp128
+                    run_and_check_probe(300u, 128u, 80u, 5, false);    // K%64!=0 -> DeqBf16Mpp128
+                    run_and_check_probe(385u, 128u, 80u, 11, false);   // K%16==0 -> DeqBf16Sg8Adapt
+                    run_and_check_probe(385u, 128u, 24u, 11, true);    // K%16!=0 -> reject DeqBf16Sg8Adapt
+
+                    // Partial PSO fallbacks (RAII restore)
+                    {
+                        PsoDisableGuard dg(m_auto, {0u});
+                        run_and_check_probe(32u, 64u, 16384u, 4, false);
+                    }
+                    {
+                        std::vector<int32_t> toks(167u);
+                        for (auto& t : toks) t = tdist(rng);
+                        std::vector<float> lo_off, lo_fb;
+                        m_off.reset_cache(0);
+                        m_off.forward_logits(toks.data(), 167, 0, lo_off, 0);
+                        PsoDisableGuard dg(m_auto, {1u, 2u});
+                        m_auto.reset_cache(0);
+                        ink::mg_test_internal::begin_silent_trace(m_auto);
+                        m_auto.forward_logits(toks.data(), 167, 0, lo_fb, 0);
+                        auto s_fb = ink::mg_test_internal::read_trace(m_auto);
+                        EXPECT_TRUE(s_fb.linear_by_path[4] == 16u &&
+                                    s_fb.qkvg_mpp32 == 0u && s_fb.gate_up_mpp32 == 0u);
+                        check_logits_rel(lo_off, lo_fb, false, 1.5e-2);
+                    }
+                    {
+                        std::vector<int32_t> toks(300u);
+                        for (auto& t : toks) t = tdist(rng);
+                        std::vector<float> lo_off, lo_fb;
+                        m_off.reset_cache(0);
+                        m_off.forward_logits(toks.data(), 300, 0, lo_off, 0);
+                        PsoDisableGuard dg(m_auto, {3u, 4u, 5u});
+                        m_auto.reset_cache(0);
+                        ink::mg_test_internal::begin_silent_trace(m_auto);
+                        m_auto.forward_logits(toks.data(), 300, 0, lo_fb, 0);
+                        auto s_fb = ink::mg_test_internal::read_trace(m_auto);
+                        EXPECT_TRUE(s_fb.linear_by_path[5] == 16u && s_fb.linear_by_path[10] == 0u &&
+                                    s_fb.qkvg_mpp64 == 0u && s_fb.gate_up_mpp64 == 0u);
+                        check_logits_rel(lo_off, lo_fb, false, 1.5e-2);
+                    }
+                    {
+                        std::vector<int32_t> toks(385u);
+                        for (auto& t : toks) t = tdist(rng);
+                        std::vector<float> lo_off, lo_fb;
+                        m_off.reset_cache(0);
+                        m_off.forward_logits(toks.data(), 385, 0, lo_off, 0);
+                        PsoDisableGuard dg(m_auto, {6u, 7u, 8u});
+                        m_auto.reset_cache(0);
+                        ink::mg_test_internal::begin_silent_trace(m_auto);
+                        m_auto.forward_logits(toks.data(), 385, 0, lo_fb, 0);
+                        auto s_fb = ink::mg_test_internal::read_trace(m_auto);
+                        EXPECT_TRUE(s_fb.linear_by_path[5] == 16u && s_fb.linear_by_path[11] == 0u &&
+                                    s_fb.qkvg_deq_sg8 == 0u && s_fb.gate_up_deq_sg8 == 0u);
+                        check_logits_rel(lo_off, lo_fb, false, 1.5e-2);
                     }
                 }
             }
-            for (const char* env_val : {"off", "1", " auto", "invalid"}) {
+            for (const char* env_val : {"0", "off", "false", "1", "on", "true", "auto", " auto", "invalid"}) {
                 EnvGuard eg("WARPGRID_MG_PREFILL_GEMM", env_val);
                 ink::MuseGlimmerModel m_ev;
                 m_ev.enable_prefix_snapshots = false;
                 m_ev.load(base.string(), 64, 64, 1);
-                std::vector<int32_t> toks = {1, 2, 3, 4};
+                std::vector<int32_t> toks(36u);
+                for (int i = 0; i < 36; ++i) toks[(size_t)i] = (i * 7 + 1) % V;
                 std::vector<float> lo;
-                m_ev.forward_logits(toks.data(), 4, 0, lo, 0);
+                ink::mg_test_internal::begin_silent_trace(m_ev);
+                m_ev.forward_logits(toks.data(), 36, 0, lo, 0);
                 EXPECT_TRUE((int)lo.size() == V && std::isfinite(lo[0]));
+                auto s_ev = ink::mg_test_internal::read_trace(m_ev);
+                const bool is_off = (std::strcmp(env_val, "0") == 0 ||
+                                     std::strcmp(env_val, "off") == 0 ||
+                                     std::strcmp(env_val, "false") == 0);
+                if (is_off) {
+                    EXPECT_TRUE(s_ev.linear_by_path[4] == 16u &&
+                                s_ev.qkvg_mpp32 == 0u && s_ev.gate_up_mpp32 == 0u);
+                } else if (have_m4) {
+                    EXPECT_TRUE(s_ev.linear_by_path[4] == 4u &&
+                                s_ev.qkvg_mpp32 == 2u && s_ev.gate_up_mpp32 == 2u);
+                }
             }
             fs::remove_all(base, ec);
         });

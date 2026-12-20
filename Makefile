@@ -80,7 +80,7 @@ tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_exp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/models/muse_glimmer/metal/model.o src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
-	$(CXX) $(OBJCXXFLAGS) tests/test_metal_kernels.mm src/models/muse_glimmer/metal/model.o -o tests/test_metal_kernels $(LDFLAGS)
+	$(CXX) $(OBJCXXFLAGS) -DWARPGRID_TEST_EXPECT_METAL4=$(HAS_METAL4) tests/test_metal_kernels.mm src/models/muse_glimmer/metal/model.o -o tests/test_metal_kernels $(LDFLAGS)
 
 test: tests/test_host tests/test_metal_kernels
 	./tests/test_host

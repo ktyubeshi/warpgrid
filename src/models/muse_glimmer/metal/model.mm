@@ -16,12 +16,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 
 namespace ink {
 
 namespace {
+
+std::mutex g_test_m31_mu;
+std::string g_test_m31_src_path;
+id<MTLLibrary> g_test_m31_cached_lib = nil;
+id<MTLDevice> g_test_m31_cached_dev = nil;
 
 inline float mg_bf16_bits_to_f32(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
@@ -479,7 +485,7 @@ struct MuseGlimmerModel::Impl {
         DeqBf16Sg8Adapt = 11,
         Count = 12
     };
-    static constexpr size_t kMBucketCount = 15u;
+    static constexpr size_t kMBucketCount = 17u;
     static constexpr uint32_t kMaxAttnDecodeT = 16u;
     static constexpr uint32_t kMaxAttnSplits = 64u;
     static constexpr uint32_t kPrefillMpp32Min = 17u;
@@ -489,6 +495,8 @@ struct MuseGlimmerModel::Impl {
     static constexpr uint32_t kPrefillDeqMin = 385u;
     static constexpr int kMaxPrefixSnapshots = 64;
     static constexpr int kAutoPrefixSnapshots = 16;
+    bool metal4_lib = false;
+    id<MTLComputePipelineState> test_saved_e5_pso[9] = {};
     uint32_t linear_multi_m_max = 3u;
     int attn_split_kv_mode = -1;
     int sg8_mode = -1;
@@ -540,9 +548,11 @@ struct MuseGlimmerModel::Impl {
         if (M <= 16u) return 9u;
         if (M <= 32u) return 10u;
         if (M <= 64u) return 11u;
-        if (M <= 256u) return 12u;
-        if (M <= 384u) return 13u;
-        return 14u;
+        if (M <= 95u) return 12u;
+        if (M <= 255u) return 13u;
+        if (M == 256u) return 14u;
+        if (M <= 384u) return 15u;
+        return 16u;
     }
 
     void reset_trace() {
@@ -593,9 +603,14 @@ struct MuseGlimmerModel::Impl {
         static const char* kCallerNames[(size_t)LinearCaller::Count] = {
             "target_oproj", "target_mlp_dn", "df2_draft", "df2_ctx", "batch_decode", "other"
         };
-        static const char* kBucketNames[kMBucketCount] = {
+        const bool e5_buckets = (prefill_gemm_mode != 0 && metal4_lib);
+        static const char* kE5BucketNames[15] = {
             "M=1", "M=2", "M=3", "M=4", "M=5", "M=6", "M=7", "M=8", "M=9",
             "M=10-16", "M=17-32", "M=33-64", "M=65-256", "M=257-384", "M>=385"
+        };
+        static const char* kLegacyBucketNames[14] = {
+            "M=1", "M=2", "M=3", "M=4", "M=5", "M=6", "M=7", "M=8", "M=9",
+            "M=10-16", "M=17-32", "M=33-95", "M=96-255", "M>=256"
         };
         fprintf(stderr, "[mg-trace] linear_multi_m_max=%u verify_calls=%llu verify_avg_ms=%.3f",
                 linear_multi_m_max, (unsigned long long)verify_calls,
@@ -607,15 +622,29 @@ struct MuseGlimmerModel::Impl {
         }
         fprintf(stderr, "\n");
         for (size_t p = 0; p < (size_t)LinearPath::Count; ++p) {
+            uint64_t display_counts[15] = {};
+            const size_t n_disp = e5_buckets ? 15u : 14u;
+            for (size_t b = 0; b <= 10u; ++b) display_counts[b] = linear_path_m[p][b];
+            if (e5_buckets) {
+                display_counts[11] = linear_path_m[p][11];
+                display_counts[12] = linear_path_m[p][12] + linear_path_m[p][13] + linear_path_m[p][14];
+                display_counts[13] = linear_path_m[p][15];
+                display_counts[14] = linear_path_m[p][16];
+            } else {
+                display_counts[11] = linear_path_m[p][11] + linear_path_m[p][12];
+                display_counts[12] = linear_path_m[p][13];
+                display_counts[13] = linear_path_m[p][14] + linear_path_m[p][15] + linear_path_m[p][16];
+            }
             bool any = false;
-            for (size_t b = 0; b < kMBucketCount; ++b) {
-                if (linear_path_m[p][b] > 0) { any = true; break; }
+            for (size_t b = 0; b < n_disp; ++b) {
+                if (display_counts[b] > 0) { any = true; break; }
             }
             if (!any) continue;
             fprintf(stderr, "[mg-trace] path=%s", kPathNames[p]);
-            for (size_t b = 0; b < kMBucketCount; ++b) {
-                if (linear_path_m[p][b] > 0) {
-                    fprintf(stderr, " %s:%llu", kBucketNames[b], (unsigned long long)linear_path_m[p][b]);
+            const char* const* names = e5_buckets ? kE5BucketNames : kLegacyBucketNames;
+            for (size_t b = 0; b < n_disp; ++b) {
+                if (display_counts[b] > 0) {
+                    fprintf(stderr, " %s:%llu", names[b], (unsigned long long)display_counts[b]);
                 }
             }
             fprintf(stderr, "\n");
@@ -995,7 +1024,7 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
-        } else if (prefill_gemm_mode != 0 && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
                    W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && p_gemm32 != nil) {
             if (M <= kPrefillMpp32SplitkMax && W.K >= 16384u && W.N <= 8192u &&
                 (((size_t)M * (size_t)W.N) & 3u) == 0u &&
@@ -1029,7 +1058,7 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 31u) / 32u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-        } else if (prefill_gemm_mode != 0 && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
                    W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && p_gemm64 != nil) {
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp64, M);
             [enc setComputePipelineState:p_gemm64];
@@ -1040,7 +1069,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && M >= kPrefillDeqMin &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
                    W.N > 0u && W.K > 0u && (W.K & 15u) == 0u && has_e5_bf16_gemm()) {
             if (trace_dispatch) record_linear_trace(caller, LinearPath::DeqBf16Sg8Adapt, M);
             ensure_w_deq_bytes((size_t)W.N * (size_t)W.K * 2u);
@@ -1214,7 +1243,7 @@ struct MuseGlimmerModel::Impl {
                 encode_red(d_v, M * KVdim, stk, off_v);
                 encode_red(d_gate, M * Qdim, stq, off_g);
             }
-        } else if (prefill_gemm_mode != 0 && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && p_qkvg32 != nil) {
             if (trace_dispatch) qkvg_mpp32_calls++;
             MgNvfp4QkvgParams qp{
@@ -1240,7 +1269,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&qp length:sizeof(qp) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(tgx, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && p_qkvg64 != nil) {
             if (trace_dispatch) qkvg_mpp64_calls++;
             MgNvfp4QkvgParams qp{
@@ -1266,7 +1295,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&qp length:sizeof(qp) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(tgx, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && M >= kPrefillDeqMin &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 15u) == 0u && has_e5_bf16_qkvg()) {
             if (trace_dispatch) qkvg_deq_sg8_calls++;
             const uint64_t total_n = (uint64_t)Qdim + (uint64_t)KVdim + (uint64_t)KVdim + (uint64_t)Qdim;
@@ -1349,7 +1378,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
                    I > 0u && D > 0u && (D & 63u) == 0u && p_gate_up32 != nil) {
             if (trace_dispatch) gate_up_mpp32_calls++;
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
@@ -1363,7 +1392,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 63u) / 64u, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
                    I > 0u && D > 0u && (D & 63u) == 0u && p_gate_up64 != nil) {
             if (trace_dispatch) gate_up_mpp64_calls++;
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
@@ -1377,7 +1406,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 63u) / 64u, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && M >= kPrefillDeqMin &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
                    I > 0u && D > 0u && (D & 15u) == 0u && has_e5_bf16_swiglu_ep()) {
             if (trace_dispatch) gate_up_deq_sg8_calls++;
             ensure_w_deq_bytes((size_t)I * (size_t)D * 2u);
@@ -2193,22 +2222,59 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->vram_total_mib = (double)[impl_->dev recommendedMaxWorkingSetSize] / (1024.0 * 1024.0);
 
     NSError* err = nil;
+    std::string m31_override_path;
+    {
+        std::lock_guard<std::mutex> lk(g_test_m31_mu);
+        m31_override_path = g_test_m31_src_path;
+        if (!m31_override_path.empty() && g_test_m31_cached_dev == impl_->dev &&
+            g_test_m31_cached_lib != nil) {
+            impl_->lib = g_test_m31_cached_lib;
+        }
+    }
+    if (!m31_override_path.empty()) {
+        if (!impl_->lib) {
+            std::ifstream sf(m31_override_path);
+            if (!sf) {
+                throw std::runtime_error("Metal 3.1 test override source not found: " + m31_override_path);
+            }
+            std::stringstream ss;
+            ss << sf.rdbuf();
+            const std::string src_str = ss.str();
+            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+            opts.languageVersion = MTLLanguageVersion3_1;
+            NSString* src = [[NSString alloc] initWithBytes:src_str.data()
+                                                     length:src_str.size()
+                                                   encoding:NSUTF8StringEncoding];
+            impl_->lib = [impl_->dev newLibraryWithSource:src options:opts error:&err];
+            if (!impl_->lib) {
+                throw std::runtime_error(std::string("Metal 3.1 test override compile failed: ") +
+                                         (err ? err.localizedDescription.UTF8String : "unknown"));
+            }
+            std::lock_guard<std::mutex> lk(g_test_m31_mu);
+            if (g_test_m31_src_path == m31_override_path) {
+                g_test_m31_cached_dev = impl_->dev;
+                g_test_m31_cached_lib = impl_->lib;
+            }
+        }
+    } else {
 #ifdef WARPGRID_METAL_PRECOMPILED
-    dispatch_data_t data = dispatch_data_create(
-        kMetalLibBytes, kMetalLibLen, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    impl_->lib = [impl_->dev newLibraryWithData:data error:&err];
+        dispatch_data_t data = dispatch_data_create(
+            kMetalLibBytes, kMetalLibLen, dispatch_get_main_queue(), DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+        impl_->lib = [impl_->dev newLibraryWithData:data error:&err];
 #else
-    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-    opts.languageVersion = MTLLanguageVersion3_1;
-    NSString* src = [[NSString alloc] initWithBytes:kMetalSourceBytes
-                                             length:kMetalSourceLen
-                                           encoding:NSUTF8StringEncoding];
-    impl_->lib = [impl_->dev newLibraryWithSource:src options:opts error:&err];
+        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+        opts.languageVersion = MTLLanguageVersion3_1;
+        NSString* src = [[NSString alloc] initWithBytes:kMetalSourceBytes
+                                                 length:kMetalSourceLen
+                                               encoding:NSUTF8StringEncoding];
+        impl_->lib = [impl_->dev newLibraryWithSource:src options:opts error:&err];
 #endif
+    }
     if (!impl_->lib) {
         throw std::runtime_error(std::string("Metal library load failed: ") +
                                  (err ? err.localizedDescription.UTF8String : "unknown"));
     }
+    impl_->metal4_lib = ([impl_->lib newFunctionWithName:@"mg_dequant_nvfp4_bf16"] != nil);
 
     impl_->p_embed = impl_->make_pso("mg_embed_norm_nvfp4");
     impl_->p_rms = impl_->make_pso("mg_rmsnorm");
@@ -2666,7 +2732,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
     }
 
-    if (impl_->prefill_gemm_mode != 0 &&
+    if (impl_->prefill_gemm_mode != 0 && impl_->metal4_lib &&
         (uint32_t)max_batch_tokens >= Impl::kPrefillDeqMin &&
         impl_->has_e5_bf16_gemm()) {
         size_t max_deq = 0u;
@@ -2684,8 +2750,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
     impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
-            "[warpgrid] MuseGlimmer Metal 4.0 loaded on %s: %d layers (%d sliding/%d full), D=%u, I=%u, "
+            "[warpgrid] MuseGlimmer Metal %s loaded on %s: %d layers (%d sliding/%d full), D=%u, I=%u, "
             "weights=%.2f GiB, KV=%.2f GiB (%d slots, max_seq=%d), load=%.2fs\n",
+            impl_->metal4_lib ? "4.0" : "3.1",
             impl_->gpu_name.c_str(), cfg.num_hidden_layers, cfg.num_sliding_layers(), cfg.num_full_layers(),
             D, I, (double)impl_->weight_bytes_total / (1024.0 * 1024.0 * 1024.0),
             (double)impl_->kv_bytes_total / (1024.0 * 1024.0 * 1024.0),
@@ -3744,5 +3811,137 @@ void MuseGlimmerModel::print_profile() {
            prof.mlp_dn_ms / n, 100.0 * prof.mlp_dn_ms / std::max(tot, 1e-9),
            prof.lm_head_ms / n, 100.0 * prof.lm_head_ms / std::max(tot, 1e-9));
 }
+
+struct MgTestAccess {
+    static auto* impl(MuseGlimmerModel& m) { return m.impl_.get(); }
+    static const auto* impl(const MuseGlimmerModel& m) { return m.impl_.get(); }
+};
+
+namespace mg_test_internal {
+
+struct DispatchSnapshot {
+    bool metal4_lib = false;
+    uint64_t linear_by_path[12] = {};
+    uint64_t qkvg_mpp32 = 0;
+    uint64_t qkvg_mpp64 = 0;
+    uint64_t qkvg_deq_sg8 = 0;
+    uint64_t gate_up_mpp32 = 0;
+    uint64_t gate_up_mpp64 = 0;
+    uint64_t gate_up_deq_sg8 = 0;
+};
+
+void set_metal31_source_override(const char* path) {
+    std::lock_guard<std::mutex> lk(g_test_m31_mu);
+    std::string next = (path && path[0] != '\0') ? std::string(path) : std::string();
+    if (next != g_test_m31_src_path || next.empty()) {
+        g_test_m31_cached_lib = nil;
+        g_test_m31_cached_dev = nil;
+    }
+    g_test_m31_src_path = std::move(next);
+}
+
+void begin_silent_trace(MuseGlimmerModel& m) {
+    auto* impl = MgTestAccess::impl(m);
+    impl->trace_dispatch = true;
+    impl->reset_trace();
+    impl->trace_printed = true;
+}
+
+DispatchSnapshot read_trace(const MuseGlimmerModel& m) {
+    const auto* impl = MgTestAccess::impl(m);
+    DispatchSnapshot snap;
+    snap.metal4_lib = impl->metal4_lib;
+    for (size_t p = 0; p < 12u; ++p) {
+        uint64_t total = 0;
+        for (size_t b = 0; b < 17u; ++b) {
+            total += impl->linear_path_m[p][b];
+        }
+        snap.linear_by_path[p] = total;
+    }
+    snap.qkvg_mpp32 = impl->qkvg_mpp32_calls;
+    snap.qkvg_mpp64 = impl->qkvg_mpp64_calls;
+    snap.qkvg_deq_sg8 = impl->qkvg_deq_sg8_calls;
+    snap.gate_up_mpp32 = impl->gate_up_mpp32_calls;
+    snap.gate_up_mpp64 = impl->gate_up_mpp64_calls;
+    snap.gate_up_deq_sg8 = impl->gate_up_deq_sg8_calls;
+    return snap;
+}
+
+void set_e5_pso_enabled(MuseGlimmerModel& m, uint32_t slot_idx, bool enabled) {
+    auto* impl = MgTestAccess::impl(m);
+    id<MTLComputePipelineState> __strong* slot = nullptr;
+    switch (slot_idx) {
+        case 0u: slot = &impl->p_gemm32_splitk4; break;
+        case 1u: slot = &impl->p_qkvg32; break;
+        case 2u: slot = &impl->p_gate_up32; break;
+        case 3u: slot = &impl->p_gemm64; break;
+        case 4u: slot = &impl->p_qkvg64; break;
+        case 5u: slot = &impl->p_gate_up64; break;
+        case 6u: slot = &impl->p_bf16_gemm64_sg8; break;
+        case 7u: slot = &impl->p_bf16_qkvg64_sg8; break;
+        case 8u: slot = &impl->p_bf16_swiglu_ep64_sg8; break;
+        default: return;
+    }
+    if (!enabled) {
+        if (*slot != nil) {
+            impl->test_saved_e5_pso[slot_idx] = *slot;
+            *slot = nil;
+        }
+    } else {
+        if (*slot == nil && impl->test_saved_e5_pso[slot_idx] != nil) {
+            *slot = impl->test_saved_e5_pso[slot_idx];
+            impl->test_saved_e5_pso[slot_idx] = nil;
+        }
+    }
+}
+
+int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
+                     const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
+                     float gscale, uint16_t* h_y, uint32_t guard_elems,
+                     uint16_t canary, bool dry_run) {
+    auto* impl = MgTestAccess::impl(m);
+    begin_silent_trace(m);
+    if (dry_run) {
+        MetalNvfp4Weight w{nil, nil, N, K, gscale};
+        impl->encode_linear(nil, M, nil, w, nil);
+    } else {
+        @autoreleasepool {
+            const size_t x_bytes = (size_t)M * (size_t)K * 2u;
+            const size_t fp4_bytes = (size_t)N * (size_t)(K / 2u);
+            const size_t sc_bytes = (size_t)N * (size_t)(K / 16u);
+            const size_t y_elems = (size_t)M * (size_t)N + (size_t)guard_elems;
+            id<MTLBuffer> bA = impl->alloc_shared(x_bytes);
+            id<MTLBuffer> bWf = impl->alloc_shared(fp4_bytes);
+            id<MTLBuffer> bWs = impl->alloc_shared(sc_bytes);
+            id<MTLBuffer> bC = impl->alloc_shared(y_elems * 2u);
+            std::memcpy(bA.contents, h_x, x_bytes);
+            std::memcpy(bWf.contents, h_fp4, fp4_bytes);
+            std::memcpy(bWs.contents, h_sc, sc_bytes);
+            std::fill_n((uint16_t*)bC.contents, y_elems, canary);
+            MetalNvfp4Weight w{bWf, bWs, N, K, gscale};
+            id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            impl->encode_linear(enc, M, bA, w, bC);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                throw std::runtime_error(std::string("Metal linear probe failed: ") +
+                                         (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+            }
+            std::memcpy(h_y, bC.contents, y_elems * 2u);
+        }
+    }
+    DispatchSnapshot snap = read_trace(m);
+    uint64_t total = 0;
+    int picked = -1;
+    for (int p = 0; p < 12; ++p) {
+        total += snap.linear_by_path[p];
+        if (snap.linear_by_path[p] == 1u) picked = p;
+    }
+    return (total == 1u) ? picked : -1;
+}
+
+} // namespace mg_test_internal
 
 }

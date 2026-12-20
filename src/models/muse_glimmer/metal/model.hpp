@@ -133,6 +133,7 @@ public:
     void shutdown_tp_workers() {}
 
 private:
+    friend struct MgTestAccess;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
