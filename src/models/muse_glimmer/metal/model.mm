@@ -506,8 +506,8 @@ struct MuseGlimmerModel::Impl {
         Count = 12
     };
     static constexpr size_t kMBucketCount = 17u;
-    static constexpr uint32_t kMaxAttnDecodeT = 16u;
-    static constexpr uint32_t kMaxAttnSplits = 64u;
+    static constexpr uint32_t kMaxAttnDecodeT = kMgMaxAttnDecodeT;
+    static constexpr uint32_t kMaxAttnSplits = kMgMaxAttnSplits;
     static constexpr uint32_t kPrefillMpp32Min = 17u;
     static constexpr uint32_t kPrefillMpp32SplitkMax = 64u;
     static constexpr uint32_t kPrefillMpp32Max = 256u;
@@ -566,6 +566,27 @@ struct MuseGlimmerModel::Impl {
     uint64_t attn_gqa_splitkv_calls = 0;
     uint32_t attn_gqa_splits_min = 0;
     uint32_t attn_gqa_splits_max = 0;
+    uint64_t attn_prefill_legacy_calls = 0;
+    uint32_t attn_splits_req_min = 0;
+    uint32_t attn_splits_req_max = 0;
+    uint32_t attn_splits_act_min = 0;
+    uint32_t attn_splits_act_max = 0;
+    uint64_t attn_fallback_counts[(size_t)MgAttnFallback::Count] = {};
+    uint64_t dequant_calls = 0;
+    uint64_t dequant_ffn_calls = 0;
+    uint64_t dequant_qkvg_calls = 0;
+    uint64_t dequant_other_calls = 0;
+    uint64_t blit_calls = 0;
+    uint64_t blit_bytes = 0;
+    uint64_t wait_count = 0;
+    double gpu_cb_ms = 0.0;
+    bool saved_trace_dispatch = false;
+    bool bench_trial_active = false;
+    std::string pso_summary_str;
+    std::string last_fallback_reason = "none";
+    size_t d_attn_part_ml_bytes = 0;
+    size_t d_attn_part_o_bytes = 0;
+    size_t d_q_gqa_bytes = 0;
     uint64_t verify_calls = 0;
     uint64_t verify_L_hist[18] = {};
     double verify_wall_ms = 0.0;
@@ -605,6 +626,20 @@ struct MuseGlimmerModel::Impl {
         attn_gqa_splitkv_calls = 0;
         attn_gqa_splits_min = 0;
         attn_gqa_splits_max = 0;
+        attn_prefill_legacy_calls = 0;
+        attn_splits_req_min = 0;
+        attn_splits_req_max = 0;
+        attn_splits_act_min = 0;
+        attn_splits_act_max = 0;
+        std::memset(attn_fallback_counts, 0, sizeof(attn_fallback_counts));
+        dequant_calls = 0;
+        dequant_ffn_calls = 0;
+        dequant_qkvg_calls = 0;
+        dequant_other_calls = 0;
+        blit_calls = 0;
+        blit_bytes = 0;
+        wait_count = 0;
+        gpu_cb_ms = 0.0;
         verify_calls = 0;
         std::memset(verify_L_hist, 0, sizeof(verify_L_hist));
         verify_wall_ms = 0.0;
@@ -710,6 +745,20 @@ struct MuseGlimmerModel::Impl {
                     (unsigned long long)attn_gqa_devq64_calls,
                     (unsigned long long)attn_gqa_splitkv_calls,
                     attn_gqa_splits_min, attn_gqa_splits_max);
+        }
+        if (attn_prefill_legacy_calls > 0 || dequant_calls > 0 || blit_calls > 0) {
+            fprintf(stderr,
+                    "[mg-trace] e7_diag: attn_prefill_legacy=%llu splits_req=[%u..%u] splits_act=[%u..%u] "
+                    "dequant=%llu(ffn=%llu,qkvg=%llu,other=%llu) blit_calls=%llu blit_bytes=%llu\n",
+                    (unsigned long long)attn_prefill_legacy_calls,
+                    attn_splits_req_min, attn_splits_req_max,
+                    attn_splits_act_min, attn_splits_act_max,
+                    (unsigned long long)dequant_calls,
+                    (unsigned long long)dequant_ffn_calls,
+                    (unsigned long long)dequant_qkvg_calls,
+                    (unsigned long long)dequant_other_calls,
+                    (unsigned long long)blit_calls,
+                    (unsigned long long)blit_bytes);
         }
         if (qkvg_sg8_calls > 0 || gate_up_sg8_calls > 0 || lm_head_sg8_calls > 0) {
             fprintf(stderr, "[mg-trace] sg8_fused: qkvg=%llu gate_up=%llu lm_head=%llu\n",
@@ -1114,7 +1163,12 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
                    W.N > 0u && W.K > 0u && (W.K & 15u) == 0u && has_e5_bf16_gemm()) {
-            if (trace_dispatch) record_linear_trace(caller, LinearPath::DeqBf16Sg8Adapt, M);
+            if (trace_dispatch) {
+                record_linear_trace(caller, LinearPath::DeqBf16Sg8Adapt, M);
+                dequant_calls++;
+                if (caller == LinearCaller::TargetMlpDn) dequant_ffn_calls++;
+                else dequant_other_calls++;
+            }
             ensure_w_deq_bytes((size_t)W.N * (size_t)W.K * 2u);
             const uint64_t nblks = (uint64_t)W.N * (uint64_t)(W.K >> 4u);
             [enc setComputePipelineState:p_dequant_bf16];
@@ -1171,7 +1225,12 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M >= 256u && p_dequant_bf16 != nil && p_bf16_gemm128 != nil) {
-            if (trace_dispatch) record_linear_trace(caller, LinearPath::DeqBf16Mpp128, M);
+            if (trace_dispatch) {
+                record_linear_trace(caller, LinearPath::DeqBf16Mpp128, M);
+                dequant_calls++;
+                if (caller == LinearCaller::TargetMlpDn) dequant_ffn_calls++;
+                else dequant_other_calls++;
+            }
             const size_t need = (size_t)W.N * (size_t)W.K * 2u;
             if (need > d_w_deq_cap) {
                 d_w_deq = alloc_private(need);
@@ -1340,7 +1399,11 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 15u) == 0u && has_e5_bf16_qkvg()) {
-            if (trace_dispatch) qkvg_deq_sg8_calls++;
+            if (trace_dispatch) {
+                qkvg_deq_sg8_calls++;
+                dequant_calls++;
+                dequant_qkvg_calls++;
+            }
             const uint64_t total_n = (uint64_t)Qdim + (uint64_t)KVdim + (uint64_t)KVdim + (uint64_t)Qdim;
             ensure_w_deq_bytes((size_t)(total_n * (uint64_t)D * 2ull));
             const uint64_t nblks = total_n * (uint64_t)(D >> 4u);
@@ -1451,7 +1514,11 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
                    I > 0u && D > 0u && (D & 15u) == 0u && has_e5_bf16_swiglu_ep()) {
-            if (trace_dispatch) gate_up_deq_sg8_calls++;
+            if (trace_dispatch) {
+                gate_up_deq_sg8_calls++;
+                dequant_calls += 2u;
+                dequant_ffn_calls += 2u;
+            }
             ensure_w_deq_bytes((size_t)I * (size_t)D * 2u);
             const uint64_t nblks = (uint64_t)I * (uint64_t)(D >> 4u);
             MgNvfp4GemvParams gp_g{M, I, D, lw.mlp_gate_proj.gscale};
@@ -1588,43 +1655,84 @@ struct MuseGlimmerModel::Impl {
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    uint32_t choose_attn_splits(uint32_t eff_kv, uint32_t T, uint32_t Hq, uint32_t HD) const {
-        if (attn_split_kv_mode == 0 || T == 0u || T >= kMaxAttnDecodeT || Hq == 0u || HD != 128u ||
-            p_attn_d_splitkv == nil || p_attn_d_reduce == nil ||
-            d_attn_part_ml == nil || d_attn_part_o == nil) {
-            return 1u;
+    size_t attn_scratch_records_per_head(uint32_t Hq) const {
+        if (Hq == 0u || d_attn_part_ml == nil || d_attn_part_o == nil) return 0u;
+        const size_t ml_rec = d_attn_part_ml.length / (sizeof(float) * 2u * (size_t)Hq);
+        const size_t o_rec = d_attn_part_o.length / (128u * sizeof(float) * (size_t)Hq);
+        return std::min(ml_rec, o_rec);
+    }
+
+    MgAttnPlan make_attn_plan(const MetalLayerWeights& lw, const MuseGlimmerConfig& cfg,
+                              uint32_t T, uint32_t start_pos,
+                              uint32_t Hq, uint32_t Hkv, uint32_t HD,
+                              int gqa_mode_override) const {
+        MgAttnPlanInput in;
+        in.is_sliding = lw.is_sliding;
+        in.T = T;
+        in.start_pos = start_pos;
+        in.sliding_window = (uint32_t)cfg.sliding_window;
+        in.Hq = Hq;
+        in.Hkv = Hkv;
+        in.HD = HD;
+        in.kv_cap = lw.kv_cap;
+        in.metal4_lib = metal4_lib;
+        in.gqa_mode = gqa_mode_override;
+        in.split_kv_mode = attn_split_kv_mode;
+        in.has_decode_splitkv = (p_attn_d_splitkv != nil);
+        in.has_decode_reduce = (p_attn_d_reduce != nil);
+        in.has_qk_gqa = (p_qk_gqa != nil);
+        in.has_gqa_sram32 = (p_attn_gqa_sram32 != nil);
+        in.has_gqa_devq64 = (p_attn_gqa_devq64 != nil);
+        in.has_gqa_reduce = (p_attn_gqa_reduce != nil);
+        in.q_gqa_cap_tokens = (d_q_gqa != nil && Hq > 0u) ? (d_q_gqa.length / ((size_t)Hq * 128u * 2u)) : 0u;
+        in.scratch_records_per_head = attn_scratch_records_per_head(Hq);
+        return muse_glimmer_resolve_attention_plan(in);
+    }
+
+    void record_attn_plan_trace(const MgAttnPlan& plan) {
+        if (!trace_dispatch) return;
+        if (attn_splits_req_min == 0u || plan.splits_requested < attn_splits_req_min) {
+            attn_splits_req_min = plan.splits_requested;
         }
-        if (attn_split_kv_mode >= 2) {
-            return (uint32_t)std::min<int>(attn_split_kv_mode, (int)kMaxAttnSplits);
+        if (plan.splits_requested > attn_splits_req_max) attn_splits_req_max = plan.splits_requested;
+        if (attn_splits_act_min == 0u || plan.splits_actual < attn_splits_act_min) {
+            attn_splits_act_min = plan.splits_actual;
         }
-        // Calibrated on M3 Ultra (Apple9, 80 GPU cores; Suite C microbenchmark). M5 hardware is unverified; set WARPGRID_MG_ATTN_SPLIT_KV=0 (or off) to disable Split-KV PSOs, scratch allocation, and dispatch.
-        if (eff_kv < 128u) return 1u;
-        if (T == 1u) {
-            if (eff_kv < 256u) return 8u;
-            if (eff_kv < 1024u) return 16u;
-            if (eff_kv < 4096u) return 32u;
-            return 64u;
+        if (plan.splits_actual > attn_splits_act_max) attn_splits_act_max = plan.splits_actual;
+        const size_t fi = (size_t)plan.fallback_reason;
+        if (fi < (size_t)MgAttnFallback::Count) attn_fallback_counts[fi]++;
+        if (plan.kernel == MgAttnKernel::GqaSram32 || plan.kernel == MgAttnKernel::GqaDevq64) {
+            if (plan.kernel == MgAttnKernel::GqaDevq64) attn_gqa_devq64_calls++;
+            else attn_gqa_sram32_calls++;
+            if (plan.splits_actual > 1u) attn_gqa_splitkv_calls++;
+            if (attn_gqa_splits_min == 0u || plan.splits_actual < attn_gqa_splits_min) {
+                attn_gqa_splits_min = plan.splits_actual;
+            }
+            if (plan.splits_actual > attn_gqa_splits_max) attn_gqa_splits_max = plan.splits_actual;
+        } else if (plan.kernel == MgAttnKernel::LegacyPrefill) {
+            attn_prefill_legacy_calls++;
+        } else if (plan.splits_actual > 1u) {
+            attn_decode_splitkv_calls++;
+            if (attn_decode_splits_min == 0u || plan.splits_actual < attn_decode_splits_min) {
+                attn_decode_splits_min = plan.splits_actual;
+            }
+            if (plan.splits_actual > attn_decode_splits_max) attn_decode_splits_max = plan.splits_actual;
         } else {
-            if (eff_kv < 400u) return 8u;
-            if (eff_kv < 4096u) return 16u;
-            if (eff_kv < 16384u) return 32u;
-            return 64u;
+            attn_decode_legacy_calls++;
         }
     }
 
     void encode_decode_attn(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights& lw,
                             const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
-                            uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD) {
+                            uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD,
+                            const MgAttnPlan* precomputed_plan = nullptr) {
         const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
-        const uint32_t max_pos = start_pos + (T > 0u ? T - 1u : 0u);
-        const uint32_t eff_kv = (sw > 0u && max_pos >= sw) ? sw : (max_pos + 1u);
-        const uint32_t splits = choose_attn_splits(eff_kv, T, Hq, HD);
-        if (splits > 1u) {
-            if (trace_dispatch) {
-                attn_decode_splitkv_calls++;
-                if (attn_decode_splits_min == 0u || splits < attn_decode_splits_min) attn_decode_splits_min = splits;
-                if (splits > attn_decode_splits_max) attn_decode_splits_max = splits;
-            }
+        const MgAttnPlan plan = precomputed_plan
+            ? *precomputed_plan
+            : make_attn_plan(lw, cfg, T, start_pos, Hq, Hkv, HD, 0);
+        const uint32_t splits = plan.splits_actual;
+        record_attn_plan_trace(plan);
+        if (splits > 1u && plan.uses_reduce) {
             MgAttnSplitKvParams spkp{
                 lw.slot_stride, T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, splits, 0u
             };
@@ -1647,7 +1755,6 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(hg, T, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            if (trace_dispatch) attn_decode_legacy_calls++;
             MgAttnParams attnp{T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, lw.slot_stride};
             [enc setComputePipelineState:p_attn_d];
             [enc setBuffer:d_q offset:0 atIndex:0];
@@ -1665,83 +1772,17 @@ struct MuseGlimmerModel::Impl {
                                  const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                  uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD) {
         const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
-        const uint32_t max_pos = start_pos + (T > 0u ? T - 1u : 0u);
-        const uint32_t eff_kv = (sw > 0u && max_pos >= sw) ? sw : (max_pos + 1u);
-        const uint32_t k_begin = (sw > 0u && start_pos >= sw) ? (start_pos - sw + 1u) : 0u;
-        const uint32_t k_span = (max_pos + 1u > k_begin) ? (max_pos + 1u - k_begin) : 1u;
-        const uint32_t n_kv_tiles = (k_span + 63u) >> 6u;
-
-        const bool gqa_ok = (gqa_attn_mode != 0 && metal4_lib && T >= 2u && HD == 128u &&
-                             Hkv > 0u && Hq >= Hkv && (Hq % Hkv) == 0u && lw.kv_cap > 0u);
-        const uint32_t G = gqa_ok ? (Hq / Hkv) : 1u;
-        const bool can_sram32 = gqa_ok && G >= 2u && G <= 32u && (32u % G) == 0u &&
-                                p_attn_gqa_sram32 != nil;
-        const bool can_devq64 = gqa_ok && G >= 2u && G <= 64u && (64u % G) == 0u &&
-                                has_e6_devq_psos() && d_q_gqa != nil &&
-                                (size_t)T * (size_t)Hq * 128u * 2u <= d_q_gqa.length;
-        const bool can_split = (p_attn_gqa_reduce != nil && d_attn_part_ml != nil && d_attn_part_o != nil);
-        const uint32_t max_sp_mem = (T > 0u && T <= 1024u) ? (1024u / T) : 1u;
-        const uint32_t max_sp = std::max(1u, std::min(max_sp_mem, n_kv_tiles));
-
-        // Calibrated on M3 Ultra (Apple9, 80 GPU cores; E6-M3 microbench_e6). M5 unverified;
-        // set WARPGRID_MG_GQA_ATTN=0 (or off) for exact rollback.
-        int pick = 0; // 0=pre-E6, 1=sram32, 2=devq64
-        uint32_t sp = 1u;
-        if (can_sram32 || can_devq64) {
-            if (T <= 15u) {
-                const uint32_t min_kv = (T < 6u) ? 1024u : 512u;
-                if (eff_kv >= min_kv && can_split && max_sp >= 2u) {
-                    if (eff_kv >= 12288u && T >= 6u && can_devq64) {
-                        pick = 2;
-                        sp = std::min(32u, max_sp);
-                    } else if (can_sram32) {
-                        pick = 1;
-                        uint32_t want = (eff_kv < 1024u) ? 8u : ((eff_kv < 4096u || T > 4u) ? 16u : 32u);
-                        sp = std::min(want, max_sp);
-                    } else if (can_devq64) {
-                        pick = 2;
-                        uint32_t want = (eff_kv < 1024u) ? 8u : ((eff_kv < 4096u || T > 4u) ? 16u : 32u);
-                        sp = std::min(want, max_sp);
-                    }
-                }
-            } else if (T <= 32u) {
-                if (can_split) {
-                    if (eff_kv >= 1024u && can_devq64) {
-                        pick = 2;
-                        uint32_t want = (eff_kv < 4096u || (T == 16u && eff_kv < 32768u)) ? 16u : 32u;
-                        sp = std::min(want, max_sp);
-                    } else if (can_sram32) {
-                        pick = 1;
-                        uint32_t want = (eff_kv < 512u) ? 4u : 8u;
-                        sp = std::min(want, max_sp);
-                    }
-                }
-            } else if (T <= 128u) {
-                if (eff_kv >= 256u && can_devq64 && can_split) {
-                    pick = 2;
-                    uint32_t want = (eff_kv < 2048u) ? 4u : 16u;
-                    sp = std::min(want, max_sp);
-                }
-            } else if (T <= 256u) {
-                if (eff_kv >= 512u && can_devq64) {
-                    pick = 2;
-                    sp = can_split ? std::min(4u, max_sp) : 1u;
-                }
-            } else {
-                if (eff_kv >= 2048u && can_devq64) {
-                    pick = 2;
-                    sp = 1u;
-                }
-            }
-        }
+        const MgAttnPlan plan = make_attn_plan(lw, cfg, T, start_pos, Hq, Hkv, HD, gqa_attn_mode);
+        const uint32_t sp = plan.splits_actual;
+        const uint32_t G = (Hkv > 0u && Hq >= Hkv && (Hq % Hkv) == 0u) ? (Hq / Hkv) : 1u;
 
         MgQkRopeParams qkp{
             T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
             lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
         };
 
-        if (pick == 1 || pick == 2) {
-            const bool use_devq = (pick == 2);
+        if (plan.kernel == MgAttnKernel::GqaSram32 || plan.kernel == MgAttnKernel::GqaDevq64) {
+            const bool use_devq = (plan.kernel == MgAttnKernel::GqaDevq64);
             if (use_devq) {
                 [enc setComputePipelineState:p_qk_gqa];
                 [enc setBuffer:d_q offset:0 atIndex:0];
@@ -1762,13 +1803,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
-            if (trace_dispatch) {
-                if (use_devq) attn_gqa_devq64_calls++;
-                else attn_gqa_sram32_calls++;
-                if (sp > 1u) attn_gqa_splitkv_calls++;
-                if (attn_gqa_splits_min == 0u || sp < attn_gqa_splits_min) attn_gqa_splits_min = sp;
-                if (sp > attn_gqa_splits_max) attn_gqa_splits_max = sp;
-            }
+            record_attn_plan_trace(plan);
             const uint32_t mt = use_devq ? 64u : 32u;
             const uint32_t bt = mt / G;
             MgAttnGqaParams gp{
@@ -1787,7 +1822,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gp length:sizeof(gp) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(Hkv, (T + bt - 1u) / bt, sp)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            if (sp > 1u) {
+            if (sp > 1u && plan.uses_reduce) {
                 [enc setComputePipelineState:p_attn_gqa_reduce];
                 [enc setBuffer:d_attn_part_ml offset:0 atIndex:0];
                 [enc setBuffer:d_attn_part_o offset:0 atIndex:1];
@@ -1809,7 +1844,8 @@ struct MuseGlimmerModel::Impl {
         [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
         [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-        if (T >= 16u && HD == 128u) {
+        if (plan.kernel == MgAttnKernel::LegacyPrefill) {
+            record_attn_plan_trace(plan);
             MgAttnParams attnp{
                 T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, lw.slot_stride
             };
@@ -1823,8 +1859,135 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else {
-            encode_decode_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
+            encode_decode_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, &plan);
         }
+    }
+
+    void record_cb_completed(id<MTLCommandBuffer> cb) {
+        wait_count++;
+        if (cb != nil && cb.GPUEndTime > cb.GPUStartTime) {
+            gpu_cb_ms += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+        }
+    }
+
+    void reset_optional_resources() {
+        p_dequant_bf16 = nil;
+        p_dequant_qkvg = nil;
+        p_bf16_gemm128 = nil;
+        p_bf16_gemm128_sg8 = nil;
+        p_bf16_gemm64_sg8 = nil;
+        p_bf16_gemm32_sg4 = nil;
+        p_bf16_qkvg128_sg8 = nil;
+        p_bf16_qkvg64_sg8 = nil;
+        p_bf16_qkvg32_sg4 = nil;
+        p_bf16_swiglu_ep128_sg8 = nil;
+        p_bf16_swiglu_ep64_sg8 = nil;
+        p_bf16_swiglu_ep32_sg4 = nil;
+        p_gemm16 = nil;
+        p_gemm16_splitk = nil;
+        p_gemm32_splitk4 = nil;
+        p_splitk4_reduce = nil;
+        p_qkvg16 = nil;
+        p_qkvg32 = nil;
+        p_qkvg64 = nil;
+        p_gate_up16 = nil;
+        p_gate_up32 = nil;
+        p_gate_up64 = nil;
+        p_gemm64 = nil;
+        p_linear_sg8 = nil;
+        p_gate_up_sg8 = nil;
+        p_qkvg_sg8 = nil;
+        p_lm_sg8 = nil;
+        p_splitk_reduce = nil;
+        p_qk_gqa = nil;
+        p_attn_d_splitkv = nil;
+        p_attn_d_reduce = nil;
+        p_attn_gqa_sram32 = nil;
+        p_attn_gqa_devq64 = nil;
+        p_attn_gqa_reduce = nil;
+        for (auto& s : test_saved_e5_pso) s = nil;
+        for (auto& s : test_saved_e6_pso) s = nil;
+        d_attn_part_ml = nil;
+        d_attn_part_o = nil;
+        d_attn_part_ml_bytes = 0;
+        d_attn_part_o_bytes = 0;
+        d_q_gqa = nil;
+        d_q_gqa_bytes = 0;
+        d_w_deq = nil;
+        d_w_deq_cap = 0;
+        d_splitk_buf = nil;
+        d_splitk_cap = 0;
+        layers.clear();
+        df2_layers.clear();
+        df2_k_cache.clear();
+        df2_v_cache.clear();
+        kv_pool_k.clear();
+        kv_pool_v.clear();
+        snapshots.clear();
+        df2_loaded = false;
+        pso_summary_str.clear();
+        last_fallback_reason = "none";
+        metal4_lib = false;
+    }
+
+    std::string build_attn_fallback_summary() const {
+        std::string s;
+        for (size_t i = 1u; i < (size_t)MgAttnFallback::Count; ++i) {
+            if (attn_fallback_counts[i] == 0u) continue;
+            if (!s.empty()) s += ',';
+            s += mg_attn_fallback_name((MgAttnFallback)i);
+            s += ':';
+            s += std::to_string(attn_fallback_counts[i]);
+        }
+        return s.empty() ? std::string("none") : s;
+    }
+
+    void fill_diagnostics(BenchDiagnostics& d) const {
+        d.load_ms = model_load_s * 1e3;
+        d.current_allocated_bytes = dev ? (uint64_t)[dev currentAllocatedSize] : 0u;
+        d.recommended_ws_bytes = dev ? (uint64_t)[dev recommendedMaxWorkingSetSize] : 0u;
+        d.weight_bytes = (uint64_t)weight_bytes_total;
+        d.kv_bytes = (uint64_t)kv_bytes_total;
+        d.resident_bf16_bytes = 0u;
+        d.metal4_lib = metal4_lib;
+        d.linear_multi_m_max = linear_multi_m_max;
+        d.attn_split_kv = (attn_split_kv_mode == -1) ? "auto"
+                        : (attn_split_kv_mode == 0) ? "off"
+                        : std::to_string(attn_split_kv_mode);
+        d.gqa_attn = (gqa_attn_mode == -1) ? "auto"
+                   : (gqa_attn_mode == 0) ? "off"
+                   : "on";
+        d.sg8_verify = (sg8_mode == -1) ? "auto"
+                     : (sg8_mode == 0) ? "off"
+                     : std::to_string(sg8_mode);
+        d.prefill_gemm = (prefill_gemm_mode == -1) ? "auto"
+                       : (prefill_gemm_mode == 0) ? "off"
+                       : "on";
+        d.prefix_snaps = (prefix_snaps_mode == -1) ? "auto"
+                       : (prefix_snaps_mode == 0) ? "off"
+                       : std::to_string(prefix_snaps_mode);
+        d.resident_bf16 = "off";
+        d.pso_summary = pso_summary_str;
+        d.fallback_reason = last_fallback_reason;
+        d.dequant_calls = dequant_calls;
+        d.dequant_ffn_calls = dequant_ffn_calls;
+        d.dequant_qkvg_calls = dequant_qkvg_calls;
+        d.dequant_other_calls = dequant_other_calls;
+        d.blit_calls = blit_calls;
+        d.blit_bytes = blit_bytes;
+        d.wait_count = wait_count;
+        d.gpu_cb_ms = gpu_cb_ms;
+        d.attn_gqa_sram32 = attn_gqa_sram32_calls;
+        d.attn_gqa_devq64 = attn_gqa_devq64_calls;
+        d.attn_gqa_splitkv = attn_gqa_splitkv_calls;
+        d.attn_decode_legacy = attn_decode_legacy_calls;
+        d.attn_decode_splitkv = attn_decode_splitkv_calls;
+        d.attn_prefill_legacy = attn_prefill_legacy_calls;
+        d.splits_req_min = attn_splits_req_min;
+        d.splits_req_max = attn_splits_req_max;
+        d.splits_act_min = attn_splits_act_min;
+        d.splits_act_max = attn_splits_act_max;
+        d.attn_fallback_summary = build_attn_fallback_summary();
     }
 
     void run_forward_single_slot(const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
@@ -1944,6 +2107,7 @@ struct MuseGlimmerModel::Impl {
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
+                record_cb_completed(cb);
                 if (cb.status != MTLCommandBufferStatusCompleted) {
                     throw std::runtime_error(std::string("Metal command buffer failed: ") +
                                              (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
@@ -1960,6 +2124,7 @@ struct MuseGlimmerModel::Impl {
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
+                record_cb_completed(cb);
                 if (cb.GPUEndTime > cb.GPUStartTime) {
                     acc += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
                 }
@@ -2204,6 +2369,7 @@ struct MuseGlimmerModel::Impl {
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            record_cb_completed(cb);
             if (cb.status != MTLCommandBufferStatusCompleted) {
                 throw std::runtime_error(std::string("Metal batch decode failed: ") +
                                          (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
@@ -2221,6 +2387,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     auto t0 = std::chrono::steady_clock::now();
     impl_->optional_pso_status.clear();
     impl_->reset_trace();
+    impl_->reset_optional_resources();
+    df2.loaded = false;
     impl_->linear_multi_m_max = 3u;
     if (const char* ev = std::getenv("WARPGRID_MG_LINEAR_MULTI_M_MAX"); ev && ev[0] != '\0') {
         errno = 0;
@@ -2243,32 +2411,19 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             impl_->linear_multi_m_max = (uint32_t)v;
         }
     }
-    impl_->attn_split_kv_mode = -1;
-    if (const char* aev = std::getenv("WARPGRID_MG_ATTN_SPLIT_KV"); aev && aev[0] != '\0') {
-        if (std::strcmp(aev, "auto") == 0) {
-            impl_->attn_split_kv_mode = -1;
-        } else if (std::strcmp(aev, "off") == 0) {
-            impl_->attn_split_kv_mode = 0;
-        } else {
-            errno = 0;
-            char* end = nullptr;
-            const bool bad_prefix = (std::isspace((unsigned char)aev[0]) != 0);
-            long v = bad_prefix ? -1L : std::strtol(aev, &end, 10);
-            if (bad_prefix || end == aev || *end != '\0' || errno != 0 || v < 0L) {
-                fprintf(stderr,
-                        "[warpgrid] Warning: invalid WARPGRID_MG_ATTN_SPLIT_KV='%s'; keeping default auto\n",
-                        aev);
-            } else if (v <= 1L) {
-                impl_->attn_split_kv_mode = 0;
-            } else if (v > (long)Impl::kMaxAttnSplits) {
-                fprintf(stderr,
-                        "[warpgrid] Warning: WARPGRID_MG_ATTN_SPLIT_KV=%ld > %u; clamping to %u\n",
-                        v, Impl::kMaxAttnSplits, Impl::kMaxAttnSplits);
-                impl_->attn_split_kv_mode = (int)Impl::kMaxAttnSplits;
-            } else {
-                impl_->attn_split_kv_mode = (int)v;
-            }
+    {
+        const char* aev = std::getenv("WARPGRID_MG_ATTN_SPLIT_KV");
+        const auto parsed = muse_glimmer_parse_attn_split_kv_env(aev);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_ATTN_SPLIT_KV='%s'; keeping default auto\n",
+                    aev);
+        } else if (parsed.clamped) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: WARPGRID_MG_ATTN_SPLIT_KV=%s > %u; clamping to %u\n",
+                    aev, Impl::kMaxAttnSplits, Impl::kMaxAttnSplits);
         }
+        impl_->attn_split_kv_mode = parsed.mode;
     }
     impl_->sg8_mode = -1;
     if (const char* sev = std::getenv("WARPGRID_MG_SG8_VERIFY"); sev && sev[0] != '\0') {
@@ -2314,22 +2469,15 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             impl_->prefill_gemm_mode = -1;
         }
     }
-    impl_->gqa_attn_mode = -1;
-    if (const char* gaev = std::getenv("WARPGRID_MG_GQA_ATTN"); gaev && gaev[0] != '\0') {
-        if (std::strcmp(gaev, "auto") == 0) {
-            impl_->gqa_attn_mode = -1;
-        } else if (std::strcmp(gaev, "0") == 0 || std::strcmp(gaev, "off") == 0 ||
-                   std::strcmp(gaev, "false") == 0) {
-            impl_->gqa_attn_mode = 0;
-        } else if (std::strcmp(gaev, "1") == 0 || std::strcmp(gaev, "on") == 0 ||
-                   std::strcmp(gaev, "true") == 0) {
-            impl_->gqa_attn_mode = 1;
-        } else {
+    {
+        const char* gaev = std::getenv("WARPGRID_MG_GQA_ATTN");
+        const auto parsed = muse_glimmer_parse_gqa_attn_env(gaev);
+        if (!parsed.valid) {
             fprintf(stderr,
                     "[warpgrid] Warning: invalid WARPGRID_MG_GQA_ATTN='%s'; keeping default auto\n",
                     gaev);
-            impl_->gqa_attn_mode = -1;
         }
+        impl_->gqa_attn_mode = parsed.mode;
     }
     impl_->prefix_snaps_mode = -1;
     if (const char* pev = std::getenv("WARPGRID_MG_PREFIX_SNAPS"); pev && pev[0] != '\0') {
@@ -2477,7 +2625,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_qk_gqa = impl_->make_pso_optional("mg_qk_norm_rope_kv_write_gqa");
         impl_->p_attn_gqa_sram32 = impl_->make_pso_optional("mg_attn_gqa_sram_32x64");
         impl_->p_attn_gqa_devq64 = impl_->make_pso_optional("mg_attn_gqa_devq_64x64");
-        impl_->p_attn_gqa_reduce = impl_->make_pso_optional("mg_attn_gqa_splitkv_reduce");
+        if (impl_->attn_split_kv_mode != 0) {
+            impl_->p_attn_gqa_reduce = impl_->make_pso_optional("mg_attn_gqa_splitkv_reduce");
+        }
     }
     if (impl_->sg8_mode != 0) {
         impl_->p_linear_sg8 = impl_->make_pso_optional("mg_nvfp4_linear_sg8");
@@ -2544,6 +2694,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         std::string psnaps_str = (impl_->prefix_snaps_mode == -1) ? "auto"
                                : (impl_->prefix_snaps_mode == 0) ? "off"
                                : std::to_string(impl_->prefix_snaps_mode);
+        impl_->pso_summary_str = opt_summary;
         fprintf(stderr,
                 "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s sg8_verify=%s prefill_gemm=%s trace=%d prefix_snaps=%s optional=[%s]\n",
                 precompiled, impl_->linear_multi_m_max, splitkv_str.c_str(), gqa_str.c_str(), sg8_str.c_str(),
@@ -2621,19 +2772,22 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->d_mlp_up = impl_->alloc_private(max_T * (size_t)I * 2u);
     impl_->d_mlp_act = impl_->alloc_private(max_T * (size_t)I * 2u);
     impl_->d_logits_f32 = impl_->alloc_shared(max_L * (size_t)cfg.vocab_size * sizeof(float));
-    if (((impl_->attn_split_kv_mode != 0 &&
-          impl_->p_attn_d_splitkv != nil && impl_->p_attn_d_reduce != nil) ||
+    if (impl_->attn_split_kv_mode != 0 &&
+        ((impl_->p_attn_d_splitkv != nil && impl_->p_attn_d_reduce != nil) ||
          (impl_->gqa_attn_mode != 0 && impl_->metal4_lib &&
           impl_->p_attn_gqa_reduce != nil &&
           (impl_->p_attn_gqa_sram32 != nil || impl_->has_e6_devq_psos()))) &&
         cfg.head_dim == 128 && cfg.num_attention_heads > 0) {
-        const size_t n_ml = (size_t)Impl::kMaxAttnDecodeT * (size_t)cfg.num_attention_heads *
-                            (size_t)Impl::kMaxAttnSplits;
-        impl_->d_attn_part_ml = impl_->alloc_private(n_ml * sizeof(float) * 2u);
-        impl_->d_attn_part_o = impl_->alloc_private(n_ml * 128u * sizeof(float));
+        const size_t n_ml = mg_attn_scratch_records_per_head(Impl::kMaxAttnDecodeT, Impl::kMaxAttnSplits) *
+                            (size_t)cfg.num_attention_heads;
+        impl_->d_attn_part_ml_bytes = n_ml * sizeof(float) * 2u;
+        impl_->d_attn_part_o_bytes = n_ml * 128u * sizeof(float);
+        impl_->d_attn_part_ml = impl_->alloc_private(impl_->d_attn_part_ml_bytes);
+        impl_->d_attn_part_o = impl_->alloc_private(impl_->d_attn_part_o_bytes);
     }
     if (impl_->gqa_attn_mode != 0 && impl_->metal4_lib && impl_->has_e6_devq_psos()) {
-        impl_->d_q_gqa = impl_->alloc_private((max_T + 128u) * (size_t)Qdim * 2u);
+        impl_->d_q_gqa_bytes = (max_T + 128u) * (size_t)Qdim * 2u;
+        impl_->d_q_gqa = impl_->alloc_private(impl_->d_q_gqa_bytes);
     }
 
     impl_->slot_ngram_hist.assign((size_t)max_slots, {});
@@ -2957,6 +3111,30 @@ void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
     p.prefix_snapshots = num_snapshots;
 }
 
+void MuseGlimmerModel::begin_bench_trial(bool count_dispatches) {
+    impl_->saved_trace_dispatch = impl_->trace_dispatch;
+    impl_->bench_trial_active = true;
+    impl_->reset_trace();
+    impl_->trace_dispatch = count_dispatches;
+    impl_->trace_printed = true;
+}
+
+MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::end_bench_trial() {
+    BenchDiagnostics d;
+    impl_->fill_diagnostics(d);
+    if (impl_->bench_trial_active) {
+        impl_->trace_dispatch = impl_->saved_trace_dispatch;
+        impl_->bench_trial_active = false;
+    }
+    return d;
+}
+
+MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::startup_diagnostics() const {
+    BenchDiagnostics d;
+    impl_->fill_diagnostics(d);
+    return d;
+}
+
 void MuseGlimmerModel::reset_cache(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots) return;
     impl_->slot_ngram_hist[(size_t)slot_id].clear();
@@ -2975,6 +3153,8 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
             const size_t off = (size_t)slot_id * slot_bytes;
             [bl fillBuffer:lw.k_cache range:NSMakeRange(off, slot_bytes) value:0];
             [bl fillBuffer:lw.v_cache range:NSMakeRange(off, slot_bytes) value:0];
+            impl_->blit_calls += 2u;
+            impl_->blit_bytes += (uint64_t)slot_bytes * 2u;
         }
         if (impl_->df2_loaded) {
             const size_t dkv_bytes = (size_t)impl_->df2_kv_cap * (size_t)(impl_->df2_kv_heads * impl_->df2_head_dim) * 2u;
@@ -2982,11 +3162,14 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
             for (int l = 0; l < impl_->df2_num_layers; ++l) {
                 [bl fillBuffer:impl_->df2_k_cache[(size_t)l] range:NSMakeRange(doff, dkv_bytes) value:0];
                 [bl fillBuffer:impl_->df2_v_cache[(size_t)l] range:NSMakeRange(doff, dkv_bytes) value:0];
+                impl_->blit_calls += 2u;
+                impl_->blit_bytes += (uint64_t)dkv_bytes * 2u;
             }
         }
         [bl endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        impl_->record_cb_completed(cb);
     }
 }
 
@@ -3096,6 +3279,8 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
                     [blit copyFromBuffer:lw.v_cache sourceOffset:slot_off + blk_off
                                 toBuffer:impl_->kv_pool_v[fi] destinationOffset:pool_off
                                     size:blk_kv_bytes];
+                    impl_->blit_calls += 2u;
+                    impl_->blit_bytes += (uint64_t)blk_kv_bytes * 2u;
                 }
             }
         }
@@ -3109,6 +3294,8 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
             [blit copyFromBuffer:lw.v_cache sourceOffset:slot_off
                         toBuffer:sn.swa_v[si] destinationOffset:0
                             size:swa_bytes];
+            impl_->blit_calls += 2u;
+            impl_->blit_bytes += (uint64_t)swa_bytes * 2u;
         }
         if (has_df2) {
             for (int l = 0; l < impl_->df2_num_layers; ++l) {
@@ -3118,11 +3305,14 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
                 [blit copyFromBuffer:impl_->df2_v_cache[(size_t)l] sourceOffset:df2_slot_off
                             toBuffer:sn.df2_v[(size_t)l] destinationOffset:0
                                 size:df2_kv_bytes];
+                impl_->blit_calls += 2u;
+                impl_->blit_bytes += (uint64_t)df2_kv_bytes * 2u;
             }
         }
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        impl_->record_cb_completed(cb);
         if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
             throw std::runtime_error(std::string("MuseGlimmer save_boundary_snapshot blit failed: ") +
                                      (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
@@ -3217,6 +3407,8 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
                     [blit copyFromBuffer:impl_->kv_pool_v[fi] sourceOffset:pool_off
                                 toBuffer:lw.v_cache destinationOffset:slot_off + blk_off
                                     size:blk_kv_bytes];
+                    impl_->blit_calls += 2u;
+                    impl_->blit_bytes += (uint64_t)blk_kv_bytes * 2u;
                 }
             }
         }
@@ -3230,6 +3422,8 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
             [blit copyFromBuffer:sn.swa_v[si] sourceOffset:0
                         toBuffer:lw.v_cache destinationOffset:slot_off
                             size:swa_bytes];
+            impl_->blit_calls += 2u;
+            impl_->blit_bytes += (uint64_t)swa_bytes * 2u;
         }
         if (restore_df2) {
             for (int l = 0; l < impl_->df2_num_layers; ++l) {
@@ -3239,11 +3433,14 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
                 [blit copyFromBuffer:sn.df2_v[(size_t)l] sourceOffset:0
                             toBuffer:impl_->df2_v_cache[(size_t)l] destinationOffset:df2_slot_off
                                 size:df2_kv_bytes];
+                impl_->blit_calls += 2u;
+                impl_->blit_bytes += (uint64_t)df2_kv_bytes * 2u;
             }
         }
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        impl_->record_cb_completed(cb);
         if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
             return false;
         }
@@ -3510,6 +3707,7 @@ void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        impl_->record_cb_completed(cb);
     }
 }
 
@@ -3735,6 +3933,7 @@ void MuseGlimmerModel::draft_tokens(
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        impl_->record_cb_completed(cb);
 
         const float* top_v = reinterpret_cast<const float*>(impl_->df2_top_v.contents);
         const int32_t* top_i = reinterpret_cast<const int32_t*>(impl_->df2_top_i.contents);
@@ -4142,6 +4341,7 @@ int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            impl->record_cb_completed(cb);
             if (cb.status != MTLCommandBufferStatusCompleted) {
                 throw std::runtime_error(std::string("Metal linear probe failed: ") +
                                          (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
@@ -4157,6 +4357,107 @@ int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
         if (snap.linear_by_path[p] == 1u) picked = p;
     }
     return (total == 1u) ? picked : -1;
+}
+
+struct E7TraceSnapshot {
+    uint64_t attn_prefill_legacy = 0;
+    uint32_t splits_req_min = 0;
+    uint32_t splits_req_max = 0;
+    uint32_t splits_act_min = 0;
+    uint32_t splits_act_max = 0;
+    uint64_t dequant_calls = 0;
+    uint64_t dequant_ffn_calls = 0;
+    uint64_t dequant_qkvg_calls = 0;
+    uint64_t dequant_other_calls = 0;
+    uint64_t blit_calls = 0;
+    uint64_t blit_bytes = 0;
+    uint64_t wait_count = 0;
+    double gpu_cb_ms = 0.0;
+    uint64_t attn_fallback_counts[16] = {};
+};
+
+struct RuntimeStateSnapshot {
+    bool metal4_lib = false;
+    bool has_decode_splitkv = false;
+    bool has_decode_reduce = false;
+    bool has_qk_gqa = false;
+    bool has_gqa_sram32 = false;
+    bool has_gqa_devq64 = false;
+    bool has_gqa_reduce = false;
+    size_t d_attn_part_ml_bytes = 0;
+    size_t d_attn_part_o_bytes = 0;
+    size_t d_q_gqa_bytes = 0;
+    size_t d_w_deq_cap = 0;
+    uint64_t current_allocated_bytes = 0;
+    double load_ms = 0.0;
+    int attn_split_kv_mode = -1;
+    int gqa_attn_mode = -1;
+};
+
+E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m) {
+    const auto* impl = MgTestAccess::impl(m);
+    E7TraceSnapshot s;
+    s.attn_prefill_legacy = impl->attn_prefill_legacy_calls;
+    s.splits_req_min = impl->attn_splits_req_min;
+    s.splits_req_max = impl->attn_splits_req_max;
+    s.splits_act_min = impl->attn_splits_act_min;
+    s.splits_act_max = impl->attn_splits_act_max;
+    s.dequant_calls = impl->dequant_calls;
+    s.dequant_ffn_calls = impl->dequant_ffn_calls;
+    s.dequant_qkvg_calls = impl->dequant_qkvg_calls;
+    s.dequant_other_calls = impl->dequant_other_calls;
+    s.blit_calls = impl->blit_calls;
+    s.blit_bytes = impl->blit_bytes;
+    s.wait_count = impl->wait_count;
+    s.gpu_cb_ms = impl->gpu_cb_ms;
+    const size_t n_copy = std::min<size_t>((size_t)MgAttnFallback::Count, 16u);
+    for (size_t i = 0; i < n_copy; ++i) s.attn_fallback_counts[i] = impl->attn_fallback_counts[i];
+    return s;
+}
+
+RuntimeStateSnapshot inspect_runtime_state(const MuseGlimmerModel& m) {
+    const auto* impl = MgTestAccess::impl(m);
+    RuntimeStateSnapshot s;
+    s.metal4_lib = impl->metal4_lib;
+    s.has_decode_splitkv = (impl->p_attn_d_splitkv != nil);
+    s.has_decode_reduce = (impl->p_attn_d_reduce != nil);
+    s.has_qk_gqa = (impl->p_qk_gqa != nil);
+    s.has_gqa_sram32 = (impl->p_attn_gqa_sram32 != nil);
+    s.has_gqa_devq64 = (impl->p_attn_gqa_devq64 != nil);
+    s.has_gqa_reduce = (impl->p_attn_gqa_reduce != nil);
+    s.d_attn_part_ml_bytes = impl->d_attn_part_ml_bytes;
+    s.d_attn_part_o_bytes = impl->d_attn_part_o_bytes;
+    s.d_q_gqa_bytes = impl->d_q_gqa_bytes;
+    s.d_w_deq_cap = impl->d_w_deq_cap;
+    s.current_allocated_bytes = impl->dev ? (uint64_t)[impl->dev currentAllocatedSize] : 0u;
+    s.load_ms = impl->model_load_s * 1e3;
+    s.attn_split_kv_mode = impl->attn_split_kv_mode;
+    s.gqa_attn_mode = impl->gqa_attn_mode;
+    return s;
+}
+
+void fill_attn_scratch_nan(MuseGlimmerModel& m) {
+    auto* impl = MgTestAccess::impl(m);
+    if (impl->d_attn_part_ml == nil && impl->d_attn_part_o == nil) return;
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        if (impl->d_attn_part_ml != nil) {
+            const size_t n = impl->d_attn_part_ml.length;
+            id<MTLBuffer> tmp = impl->alloc_shared(n);
+            std::fill_n((uint32_t*)tmp.contents, n / 4u, 0x7FC00000u);
+            [bl copyFromBuffer:tmp sourceOffset:0 toBuffer:impl->d_attn_part_ml destinationOffset:0 size:n];
+        }
+        if (impl->d_attn_part_o != nil) {
+            const size_t n = impl->d_attn_part_o.length;
+            id<MTLBuffer> tmp = impl->alloc_shared(n);
+            std::fill_n((uint32_t*)tmp.contents, n / 4u, 0x7FC00000u);
+            [bl copyFromBuffer:tmp sourceOffset:0 toBuffer:impl->d_attn_part_o destinationOffset:0 size:n];
+        }
+        [bl endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
 }
 
 } // namespace mg_test_internal

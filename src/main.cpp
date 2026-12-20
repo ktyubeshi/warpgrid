@@ -51,10 +51,154 @@
 #include <windows.h>
 #endif
 #if defined(__APPLE__)
+#include <crt_externs.h>
 #include <mach-o/dyld.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
 #endif
 
 namespace {
+
+static std::string wg_json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", (unsigned)c);
+                    out += buf;
+                } else {
+                    out.push_back((char)c);
+                }
+        }
+    }
+    return out;
+}
+
+static std::string wg_sha256_bytes_hex(const void* data, size_t len) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    auto ror = [](uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); };
+    uint32_t h[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    std::vector<uint8_t> msg(p, p + len);
+    const uint64_t bit_len = (uint64_t)len * 8ull;
+    msg.push_back(0x80u);
+    while ((msg.size() % 64u) != 56u) msg.push_back(0u);
+    for (int i = 7; i >= 0; --i) msg.push_back((uint8_t)((bit_len >> (i * 8)) & 0xffu));
+    for (size_t off = 0; off < msg.size(); off += 64u) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            const size_t j = off + (size_t)i * 4u;
+            w[i] = ((uint32_t)msg[j] << 24) | ((uint32_t)msg[j + 1] << 16) |
+                   ((uint32_t)msg[j + 2] << 8) | (uint32_t)msg[j + 3];
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t temp1 = hh + S1 + ch + K[i] + w[i];
+            const uint32_t S0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t temp2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+    char hex[65];
+    for (int i = 0; i < 8; ++i) std::snprintf(hex + i * 8, 9, "%08x", h[i]);
+    hex[64] = '\0';
+    return std::string(hex);
+}
+
+static std::string wg_sha256_file_hex(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return "";
+    std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return wg_sha256_bytes_hex(data.data(), data.size());
+}
+
+static std::string wg_macos_os_string() {
+#if defined(__APPLE__)
+    auto sysctl_str = [](const char* key) -> std::string {
+        size_t sz = 0;
+        if (sysctlbyname(key, nullptr, &sz, nullptr, 0) != 0 || sz == 0) return "";
+        std::string s(sz, '\0');
+        if (sysctlbyname(key, s.data(), &sz, nullptr, 0) != 0) return "";
+        while (!s.empty() && s.back() == '\0') s.pop_back();
+        return s;
+    };
+    const std::string pv = sysctl_str("kern.osproductversion");
+    const std::string bv = sysctl_str("kern.osversion");
+    if (!pv.empty() && !bv.empty()) return "macOS " + pv + " (" + bv + ")";
+    if (!pv.empty()) return "macOS " + pv;
+    return "macOS";
+#else
+    return "unknown";
+#endif
+}
+
+static uint64_t wg_peak_rss_bytes() {
+#if defined(__APPLE__)
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+        return (uint64_t)ru.ru_maxrss;
+    }
+#endif
+    return 0u;
+}
+
+static std::string wg_warpgrid_env_json() {
+    std::string out = "{";
+    bool first = true;
+#if defined(__APPLE__)
+    char** envp = *_NSGetEnviron();
+#elif !defined(_WIN32)
+    extern char** environ;
+    char** envp = environ;
+#else
+    char** envp = nullptr;
+#endif
+    for (char** ep = envp; ep && *ep; ++ep) {
+        if (std::strncmp(*ep, "WARPGRID_", 9) != 0) continue;
+        const char* eq = std::strchr(*ep, '=');
+        if (!eq) continue;
+        std::string k(*ep, (size_t)(eq - *ep));
+        std::string v(eq + 1);
+        if (!first) out += ',';
+        first = false;
+        out += '"'; out += wg_json_escape(k); out += "\":\""; out += wg_json_escape(v); out += '"';
+    }
+    out += '}';
+    return out;
+}
 
 template <typename ModelT>
 int effective_prefill_chunk(const ModelT& m) {
@@ -961,6 +1105,15 @@ int main(int argc, char** argv) {
     int dspark_conf_mode = -1;
     int bench_tokens = 128;
     int bench_prefill = 0;
+    std::string bench_jsonl_path;
+    int bench_warmup = 0;
+    int bench_warmup_tokens = 0;
+    int bench_repeats = 1;
+    std::string bench_run_id;
+    std::string bench_variant;
+    std::string bench_case_id;
+    int bench_pair_id = -1;
+    bool bench_trace_diag = false;
     int draft_k = 0;
     std::string draft_model_path;
     bool spec_ngram = false;
@@ -1049,6 +1202,15 @@ int main(int argc, char** argv) {
         else if (a == "--profile") profile_mode = true;
         else if (a == "--bench-tokens" && i + 1 < argc) bench_tokens = std::stoi(argv[++i]);
         else if (a == "--bench-prefill" && i + 1 < argc) bench_prefill = std::stoi(argv[++i]);
+        else if (a == "--bench-jsonl" && i + 1 < argc) bench_jsonl_path = argv[++i];
+        else if (a == "--bench-warmup" && i + 1 < argc) bench_warmup = std::max(0, std::stoi(argv[++i]));
+        else if (a == "--bench-warmup-tokens" && i + 1 < argc) bench_warmup_tokens = std::max(0, std::stoi(argv[++i]));
+        else if (a == "--bench-repeats" && i + 1 < argc) bench_repeats = std::max(1, std::stoi(argv[++i]));
+        else if (a == "--bench-run-id" && i + 1 < argc) bench_run_id = argv[++i];
+        else if (a == "--bench-variant" && i + 1 < argc) bench_variant = argv[++i];
+        else if (a == "--bench-case-id" && i + 1 < argc) bench_case_id = argv[++i];
+        else if (a == "--bench-pair-id" && i + 1 < argc) bench_pair_id = std::stoi(argv[++i]);
+        else if (a == "--bench-trace-diag") bench_trace_diag = true;
         else if (a == "--draft-k" && i + 1 < argc) { draft_k = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DraftK); }
         else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
         else if (a == "--spec-ngram") spec_ngram = true;
@@ -2652,6 +2814,7 @@ int main(int argc, char** argv) {
             int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
+
             if (bench_prefill > 0) {
                 std::vector<int32_t> ptoks(bench_prefill);
                 const int vocab = std::max(2, mgmodel.cfg.vocab_size);
@@ -2839,10 +3002,185 @@ int main(int argc, char** argv) {
 #endif
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
+#if defined(WARPGRID_METAL)
+            const bool use_jsonl_bench = (!bench_jsonl_path.empty() || bench_repeats > 1 ||
+                                          bench_warmup > 0 || bench_warmup_tokens > 0 || bench_trace_diag);
+            auto open_jsonl = [&]() -> std::ofstream {
+                std::ofstream jf;
+                if (!bench_jsonl_path.empty()) {
+                    jf.open(bench_jsonl_path, std::ios::out | std::ios::app);
+                    if (!jf) {
+                        throw std::runtime_error("Cannot open --bench-jsonl for append: " + bench_jsonl_path);
+                    }
+                }
+                return jf;
+            };
+            auto emit_startup_jsonl = [&](std::ofstream& jf, const std::string& run_id_s) {
+                if (!jf.is_open()) return;
+                const auto sd = mgmodel.startup_diagnostics();
+                ink::RuntimeProfile rp;
+                mgmodel.fill_runtime_profile(rp);
+                const bool is_dirty = (std::strstr(WARPGRID_VERSION, "dirty") != nullptr);
+                const std::string os_s = wg_macos_os_string();
+                const std::string model_rev = wg_sha256_file_hex(model_dir + "/config.json");
+                const std::string asst_rev = dflash2_dir.empty() ? "" : wg_sha256_file_hex(dflash2_dir + "/config.json");
+                const uint64_t rss_bytes = wg_peak_rss_bytes();
+                const uint64_t peak_bytes = std::max<uint64_t>(sd.current_allocated_bytes, rss_bytes);
+                jf << "{\"type\":\"startup\""
+                   << ",\"run_id\":\"" << wg_json_escape(run_id_s) << "\""
+                   << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
+                   << ",\"git_sha\":\"" << wg_json_escape(WARPGRID_VERSION) << "\""
+                   << ",\"dirty\":" << (is_dirty ? "true" : "false")
+                   << ",\"os\":\"" << wg_json_escape(os_s) << "\""
+                   << ",\"gpu\":\"" << wg_json_escape(rp.gpu_name) << "\""
+                   << ",\"metal_std\":\"" << (sd.metal4_lib ? "metal4.0" : "metal3.1") << "\""
+                   << ",\"pso_status\":\"" << wg_json_escape(sd.pso_summary) << "\""
+                   << ",\"model_revision\":" << (model_rev.empty() ? "null" : ("\"" + model_rev + "\""))
+                   << ",\"assistant_revision\":" << (asst_rev.empty() ? "null" : ("\"" + asst_rev + "\""))
+                   << ",\"fallback_reason\":\"" << wg_json_escape(sd.fallback_reason) << "\""
+                   << ",\"flags\":{\"linear_multi_m_max\":" << sd.linear_multi_m_max
+                   << ",\"attn_split_kv\":\"" << wg_json_escape(sd.attn_split_kv) << "\""
+                   << ",\"gqa_attn\":\"" << wg_json_escape(sd.gqa_attn) << "\""
+                   << ",\"sg8_verify\":\"" << wg_json_escape(sd.sg8_verify) << "\""
+                   << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
+                   << ",\"prefix_snaps\":\"" << wg_json_escape(sd.prefix_snaps) << "\""
+                   << ",\"resident_bf16\":\"" << wg_json_escape(sd.resident_bf16) << "\""
+                   << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
+                   << ",\"max_seq_len\":" << mgmodel.max_seq_len
+                   << ",\"max_chunk\":" << mgmodel.max_batch_tokens
+                   << ",\"max_slots\":" << mgmodel.max_slots
+                   << ",\"draft_k\":" << mgmodel.draft_k
+                   << ",\"dflash2_loaded\":" << (mgmodel.df2.loaded ? "true" : "false")
+                   << ",\"env\":" << wg_warpgrid_env_json() << "}"
+                   << ",\"load_ms\":" << sd.load_ms
+                   << ",\"weight_bytes\":" << sd.weight_bytes
+                   << ",\"kv_bytes\":" << sd.kv_bytes
+                   << ",\"resident_bf16_bytes\":" << sd.resident_bf16_bytes
+                   << ",\"current_allocated_bytes\":" << sd.current_allocated_bytes
+                   << ",\"rss_max_bytes\":" << rss_bytes
+                   << ",\"peak_bytes\":" << peak_bytes
+                   << ",\"recommended_ws_bytes\":" << sd.recommended_ws_bytes
+                   << "}\n";
+                jf.flush();
+            };
+            auto emit_diag_jsonl = [&](std::ofstream& jf, const std::string& run_id_s, int pair_id_v,
+                                       const std::string& case_id_s, int trial_idx,
+                                       const ink::MuseGlimmerModel::BenchDiagnostics& d,
+                                       int m_val, int kv_len_val) {
+                if (!jf.is_open()) return;
+                const char* dom_kernel = d.attn_gqa_devq64 > 0 ? "gqa_devq64"
+                                       : d.attn_gqa_sram32 > 0 ? "gqa_sram32"
+                                       : d.attn_decode_splitkv > 0 ? "legacy_decode_splitkv"
+                                       : d.attn_prefill_legacy > 0 ? "legacy_prefill"
+                                       : (d.attn_decode_legacy > 0 ? "legacy_decode" : "trace_off");
+                const uint64_t rss_bytes = wg_peak_rss_bytes();
+                const uint64_t peak_bytes = std::max<uint64_t>(d.current_allocated_bytes, rss_bytes);
+                jf << "{\"type\":\"diag\""
+                   << ",\"run_id\":\"" << wg_json_escape(run_id_s) << "\""
+                   << ",\"pair_id\":" << pair_id_v
+                   << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
+                   << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
+                   << ",\"trial_idx\":" << trial_idx
+                   << ",\"layer_kind\":\"mixed_swa_full\""
+                   << ",\"kernel\":\"" << dom_kernel << "\""
+                   << ",\"M\":" << m_val
+                   << ",\"T\":" << m_val
+                   << ",\"kv_len\":" << kv_len_val
+                   << ",\"splits_requested\":" << d.splits_req_max
+                   << ",\"splits_actual\":" << d.splits_act_max
+                   << ",\"dequant_calls\":" << d.dequant_calls
+                   << ",\"dequant_ffn_calls\":" << d.dequant_ffn_calls
+                   << ",\"dequant_qkvg_calls\":" << d.dequant_qkvg_calls
+                   << ",\"dequant_other_calls\":" << d.dequant_other_calls
+                   << ",\"blit_calls\":" << d.blit_calls
+                   << ",\"blit_bytes\":" << d.blit_bytes
+                   << ",\"wait_count\":" << d.wait_count
+                   << ",\"gpu_cb_ms\":" << d.gpu_cb_ms
+                   << ",\"attn_gqa_sram32\":" << d.attn_gqa_sram32
+                   << ",\"attn_gqa_devq64\":" << d.attn_gqa_devq64
+                   << ",\"attn_gqa_splitkv\":" << d.attn_gqa_splitkv
+                   << ",\"attn_decode_legacy\":" << d.attn_decode_legacy
+                   << ",\"attn_decode_splitkv\":" << d.attn_decode_splitkv
+                   << ",\"attn_prefill_legacy\":" << d.attn_prefill_legacy
+                   << ",\"splits_req_min\":" << d.splits_req_min
+                   << ",\"splits_req_max\":" << d.splits_req_max
+                   << ",\"splits_act_min\":" << d.splits_act_min
+                   << ",\"splits_act_max\":" << d.splits_act_max
+                   << ",\"fallback_reason\":\"" << wg_json_escape(d.attn_fallback_summary) << "\""
+                   << ",\"current_allocated_bytes\":" << d.current_allocated_bytes
+                   << ",\"rss_max_bytes\":" << rss_bytes
+                   << ",\"peak_bytes\":" << peak_bytes
+                   << "}\n";
+                jf.flush();
+            };
+            const std::string eff_run_id = bench_run_id.empty() ? "mg-bench" : bench_run_id;
+#endif
+
             if (bench_prefill > 0) {
                 std::vector<int32_t> ptoks(bench_prefill);
                 const int vocab = std::max(2, mgmodel.cfg.vocab_size);
                 for (int i = 0; i < bench_prefill; ++i) ptoks[i] = (1000 + i % 5000) % vocab;
+#if defined(WARPGRID_METAL)
+                if (use_jsonl_bench) {
+                    const std::string case_id_s = bench_case_id.empty()
+                        ? ("prefill_" + std::to_string(bench_prefill))
+                        : bench_case_id;
+                    const std::string prompt_sha = wg_sha256_bytes_hex(
+                        ptoks.data(), ptoks.size() * sizeof(int32_t));
+                    std::ofstream jf = open_jsonl();
+                    emit_startup_jsonl(jf, eff_run_id);
+                    if (bench_warmup_tokens > 0) {
+                        const int wn = std::min(bench_warmup_tokens, bench_prefill);
+                        mgmodel.reset_cache(0);
+                        (void)mgmodel.forward_and_greedy(ptoks.data(), wn, 0, 0);
+                    }
+                    for (int wi = 0; wi < bench_warmup; ++wi) {
+                        mgmodel.reset_cache(0);
+                        (void)mgmodel.forward_and_greedy(ptoks.data(), bench_prefill, 0, 0);
+                    }
+                    for (int ri = 0; ri < bench_repeats; ++ri) {
+                        const int pid = (bench_pair_id >= 0) ? bench_pair_id : ri;
+                        mgmodel.reset_cache(0);
+                        mgmodel.begin_bench_trial(bench_trace_diag);
+                        auto t0 = std::chrono::steady_clock::now();
+                        int32_t out_tok = mgmodel.forward_and_greedy(ptoks.data(), bench_prefill, 0, 0);
+                        auto t1 = std::chrono::steady_clock::now();
+                        const auto diag = mgmodel.end_bench_trial();
+                        const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        const std::string out_sha = wg_sha256_bytes_hex(&out_tok, sizeof(out_tok));
+                        if (jf.is_open()) {
+                            jf << "{\"type\":\"trial\""
+                               << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
+                               << ",\"pair_id\":" << pid
+                               << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
+                               << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
+                               << ",\"trial_idx\":" << ri
+                               << ",\"seed\":0"
+                               << ",\"prompt_tokens\":" << bench_prefill
+                               << ",\"prompt_sha256\":\"" << prompt_sha << "\""
+                               << ",\"output_sha256\":\"" << out_sha << "\""
+                               << ",\"first_token\":" << out_tok
+                               << ",\"cached_tokens\":0"
+                               << ",\"chunk\":" << mgmodel.max_batch_tokens
+                               << ",\"slots\":" << mgmodel.max_slots
+                               << ",\"phase\":\"prefill\""
+                               << ",\"wall_ms\":" << wall_ms
+                               << ",\"ttft_ms\":" << wall_ms
+                               << ",\"decode_ms\":null"
+                               << ",\"emitted\":1"
+                               << ",\"fallback_reason\":\"" << wg_json_escape(diag.fallback_reason) << "\""
+                               << "}\n";
+                            emit_diag_jsonl(jf, eff_run_id, pid, case_id_s, ri, diag,
+                                            std::min(bench_prefill, mgmodel.max_batch_tokens), bench_prefill);
+                        }
+                        printf("Prefill %d tokens (chunk=%d, trial=%d/%d): %.3f s -> %.1f tok/s, KV %.1f MB, first_tok=%d\n",
+                               bench_prefill, mgmodel.max_batch_tokens, ri + 1, bench_repeats,
+                               wall_ms / 1e3, bench_prefill / std::max(wall_ms / 1e3, 1e-9),
+                               mgmodel.kv_bytes_allocated() / 1e6, out_tok);
+                    }
+                    return 0;
+                }
+#endif
                 mgmodel.reset_cache(0);
                 if (profile_mode) {
                     mgmodel.reset_profile();
@@ -2881,6 +3219,168 @@ int main(int argc, char** argv) {
                 eff_v.str = "low";
                 req.obj["reasoning_effort"] = std::move(eff_v);
                 auto prompt_ids = tok.encode_chat(req);
+#if defined(WARPGRID_METAL)
+                if (use_jsonl_bench) {
+                    const std::string case_id_s = bench_case_id.empty()
+                        ? (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0
+                               ? ("decode_df2_k" + std::to_string(mgmodel.effective_batch_draft_k(1, mgmodel.draft_k)))
+                               : "decode_nonspec")
+                        : bench_case_id;
+                    const std::string prompt_sha = wg_sha256_bytes_hex(
+                        prompt_ids.data(), prompt_ids.size() * sizeof(int32_t));
+                    std::ofstream jf = open_jsonl();
+                    emit_startup_jsonl(jf, eff_run_id);
+                    auto run_one_gen = [&](bool log_trial, int trial_idx, int pid) {
+                        mgmodel.reset_cache(0);
+                        mgmodel.spec_seed_history(0, nullptr, 0, true);
+                        if (log_trial) mgmodel.begin_bench_trial(bench_trace_diag);
+                        auto tp0 = std::chrono::steady_clock::now();
+                        int32_t next_tok = mgmodel.forward_and_greedy(prompt_ids.data(), (int)prompt_ids.size(), 0, 0);
+                        auto tp1 = std::chrono::steady_clock::now();
+                        int pos = (int)prompt_ids.size();
+                        std::vector<int32_t> gen_ids;
+                        gen_ids.push_back(next_tok);
+                        auto td0 = std::chrono::steady_clock::now();
+                        int gen_steps = 0;
+                        int spec_rounds = 0;
+                        int spec_accepted = 0;
+                        std::string stop_reason = "length";
+                        struct RoundRec { int draft_k, verify_k, accepted, committed, emitted; double round_ms; std::string stop_r; };
+                        std::vector<RoundRec> rounds;
+                        if (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0) {
+                            mgmodel.commit_dspark_context((int)prompt_ids.size(), 0, 0, 0);
+                            const int k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
+                            std::vector<int32_t> drafts((size_t)k);
+                            std::vector<int32_t> vin((size_t)(k + 1));
+                            std::vector<int32_t> vout((size_t)(k + 1));
+                            while (gen_steps + 1 < bench_tokens) {
+                                if (tok.is_stop_token(next_tok)) { stop_reason = "eos"; break; }
+                                auto tr0 = std::chrono::steady_clock::now();
+                                int nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
+                                if (nd <= 0) {
+                                    next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                                    mgmodel.commit_dspark_context(1, pos, 0, 0);
+                                    pos += 1;
+                                    gen_ids.push_back(next_tok);
+                                    ++gen_steps;
+                                    continue;
+                                }
+                                vin[0] = next_tok;
+                                for (int i = 0; i < nd; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                                mgmodel.forward_verify_greedy(vin.data(), nd + 1, pos, vout.data(), 0);
+                                int acc = 0;
+                                while (acc < nd && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
+                                int emitted_kv = acc + 1;
+                                mgmodel.rollback_conv_states(emitted_kv, 0);
+                                mgmodel.commit_dspark_context(emitted_kv, pos, 0, 0);
+                                ++spec_rounds;
+                                spec_accepted += acc;
+                                int kept = 0;
+                                std::string rstop = "none";
+                                for (int i = 0; i < acc && gen_steps + 1 < bench_tokens; ++i) {
+                                    int32_t dt = drafts[(size_t)i];
+                                    gen_ids.push_back(dt);
+                                    ++gen_steps;
+                                    ++kept;
+                                    if (tok.is_stop_token(dt)) { next_tok = dt; rstop = "eos"; stop_reason = "eos"; break; }
+                                }
+                                if (tok.is_stop_token(next_tok)) {
+                                    pos += emitted_kv;
+                                    auto tr1 = std::chrono::steady_clock::now();
+                                    if (log_trial) rounds.push_back({k, nd + 1, acc, emitted_kv, kept, std::chrono::duration<double, std::milli>(tr1 - tr0).count(), rstop});
+                                    break;
+                                }
+                                next_tok = vout[(size_t)acc];
+                                if (gen_steps + 1 < bench_tokens) {
+                                    gen_ids.push_back(next_tok);
+                                    ++gen_steps;
+                                    ++kept;
+                                }
+                                pos += emitted_kv;
+                                auto tr1 = std::chrono::steady_clock::now();
+                                if (log_trial) rounds.push_back({k, nd + 1, acc, emitted_kv, kept, std::chrono::duration<double, std::milli>(tr1 - tr0).count(), rstop});
+                            }
+                        } else {
+                            for (int step = 1; step < bench_tokens; ++step) {
+                                if (tok.is_stop_token(next_tok)) { stop_reason = "eos"; break; }
+                                next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos++, 0);
+                                gen_ids.push_back(next_tok);
+                                ++gen_steps;
+                            }
+                        }
+                        auto td1 = std::chrono::steady_clock::now();
+                        if (!log_trial) return;
+                        const auto diag = mgmodel.end_bench_trial();
+                        const double p_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+                        const double d_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+                        const double w_ms = p_ms + d_ms;
+                        const std::string out_sha = wg_sha256_bytes_hex(
+                            gen_ids.data(), gen_ids.size() * sizeof(int32_t));
+                        if (jf.is_open()) {
+                            jf << "{\"type\":\"trial\""
+                               << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
+                               << ",\"pair_id\":" << pid
+                               << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
+                               << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
+                               << ",\"trial_idx\":" << trial_idx
+                               << ",\"seed\":0"
+                               << ",\"prompt_tokens\":" << prompt_ids.size()
+                               << ",\"prompt_sha256\":\"" << prompt_sha << "\""
+                               << ",\"output_sha256\":\"" << out_sha << "\""
+                               << ",\"cached_tokens\":0"
+                               << ",\"chunk\":" << mgmodel.max_batch_tokens
+                               << ",\"slots\":" << mgmodel.max_slots
+                               << ",\"phase\":\"gen\""
+                               << ",\"wall_ms\":" << w_ms
+                               << ",\"ttft_ms\":" << p_ms
+                               << ",\"decode_ms\":" << d_ms
+                               << ",\"emitted\":" << gen_steps
+                               << ",\"spec_rounds\":" << spec_rounds
+                               << ",\"mean_accepted\":" << (spec_rounds > 0 ? (double)spec_accepted / (double)spec_rounds : 0.0)
+                               << ",\"stop_reason\":\"" << stop_reason << "\""
+                               << ",\"fallback_reason\":\"" << wg_json_escape(diag.fallback_reason) << "\""
+                               << "}\n";
+                            emit_diag_jsonl(jf, eff_run_id, pid, case_id_s, trial_idx, diag,
+                                            (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0)
+                                                ? (mgmodel.effective_batch_draft_k(1, mgmodel.draft_k) + 1)
+                                                : 1,
+                                            pos);
+                            for (const auto& rr : rounds) {
+                                jf << "{\"type\":\"spec_round\""
+                                   << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
+                                   << ",\"pair_id\":" << pid
+                                   << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
+                                   << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
+                                   << ",\"trial_idx\":" << trial_idx
+                                   << ",\"draft_k\":" << rr.draft_k
+                                   << ",\"verify_k\":" << rr.verify_k
+                                   << ",\"accepted\":" << rr.accepted
+                                   << ",\"committed_inputs\":" << rr.committed
+                                   << ",\"emitted\":" << rr.emitted
+                                   << ",\"round_ms\":" << rr.round_ms
+                                   << ",\"stop_reason\":\"" << rr.stop_r << "\""
+                                   << "}\n";
+                            }
+                            jf.flush();
+                        }
+                        printf("Trial %d/%d Prompt (%zu tok): %.1f ms (%.1f tok/s) | Decode (%d tok): %.1f ms (%.1f tok/s%s)\n",
+                               trial_idx + 1, bench_repeats, prompt_ids.size(), p_ms,
+                               prompt_ids.size() / std::max(p_ms / 1e3, 1e-9),
+                               gen_steps, d_ms, gen_steps / std::max(d_ms / 1e3, 1e-9),
+                               spec_rounds > 0 ? ", spec" : "");
+                    };
+                    if (bench_warmup_tokens > 0) {
+                        const int wn = std::min(bench_warmup_tokens, (int)prompt_ids.size());
+                        mgmodel.reset_cache(0);
+                        (void)mgmodel.forward_and_greedy(prompt_ids.data(), wn, 0, 0);
+                    }
+                    for (int wi = 0; wi < bench_warmup; ++wi) run_one_gen(false, -1, -1);
+                    for (int ri = 0; ri < bench_repeats; ++ri) {
+                        run_one_gen(true, ri, (bench_pair_id >= 0) ? bench_pair_id : ri);
+                    }
+                    return 0;
+                }
+#endif
                 mgmodel.reset_cache(0);
                 auto tp0 = std::chrono::steady_clock::now();
                 int32_t next_tok = mgmodel.forward_and_greedy(prompt_ids.data(), (int)prompt_ids.size(), 0, 0);

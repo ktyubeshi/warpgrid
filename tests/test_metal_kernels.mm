@@ -50,6 +50,42 @@ void begin_silent_trace(MuseGlimmerModel& m);
 DispatchSnapshot read_trace(const MuseGlimmerModel& m);
 void set_e5_pso_enabled(MuseGlimmerModel& m, uint32_t slot_idx, bool enabled);
 void set_e6_pso_enabled(MuseGlimmerModel& m, uint32_t slot_idx, bool enabled);
+struct E7TraceSnapshot {
+    uint64_t attn_prefill_legacy = 0;
+    uint32_t splits_req_min = 0;
+    uint32_t splits_req_max = 0;
+    uint32_t splits_act_min = 0;
+    uint32_t splits_act_max = 0;
+    uint64_t dequant_calls = 0;
+    uint64_t dequant_ffn_calls = 0;
+    uint64_t dequant_qkvg_calls = 0;
+    uint64_t dequant_other_calls = 0;
+    uint64_t blit_calls = 0;
+    uint64_t blit_bytes = 0;
+    uint64_t wait_count = 0;
+    double gpu_cb_ms = 0.0;
+    uint64_t attn_fallback_counts[16] = {};
+};
+struct RuntimeStateSnapshot {
+    bool metal4_lib = false;
+    bool has_decode_splitkv = false;
+    bool has_decode_reduce = false;
+    bool has_qk_gqa = false;
+    bool has_gqa_sram32 = false;
+    bool has_gqa_devq64 = false;
+    bool has_gqa_reduce = false;
+    size_t d_attn_part_ml_bytes = 0;
+    size_t d_attn_part_o_bytes = 0;
+    size_t d_q_gqa_bytes = 0;
+    size_t d_w_deq_cap = 0;
+    uint64_t current_allocated_bytes = 0;
+    double load_ms = 0.0;
+    int attn_split_kv_mode = -1;
+    int gqa_attn_mode = -1;
+};
+E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m);
+RuntimeStateSnapshot inspect_runtime_state(const MuseGlimmerModel& m);
+void fill_attn_scratch_nan(MuseGlimmerModel& m);
 int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
                      const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
                      float gscale, uint16_t* h_y, uint32_t guard_elems,
@@ -16212,6 +16248,239 @@ int main() {
                     EXPECT_TRUE(s_ev.attn_gqa_devq64 == 0u && s_ev.attn_gqa_sram32 == 0u);
                 } else if (have_m4) {
                     EXPECT_TRUE(s_ev.attn_gqa_devq64 == 1u && s_ev.attn_gqa_splitkv == 1u);
+                }
+            }
+        });
+
+        run_test("muse_glimmer_metal_e7_split_kv_unification", []() {
+            namespace fs = std::filesystem;
+            const fs::path base = fs::temp_directory_path() / "wg_test_mg_e7_splitkv";
+            struct Cleanup {
+                fs::path p;
+                ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+            } cl{base};
+            std::error_code ec;
+            fs::remove_all(base, ec);
+            fs::create_directories(base);
+
+            struct EnvGuard {
+                const char* key;
+                std::string old_val;
+                bool had_old = false;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* o = std::getenv(k)) { had_old = true; old_val = o; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() {
+                    if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key);
+                }
+            };
+            struct PsoDisableGuardE6 {
+                ink::MuseGlimmerModel& m;
+                std::vector<uint32_t> slots;
+                PsoDisableGuardE6(ink::MuseGlimmerModel& model, std::vector<uint32_t> s)
+                    : m(model), slots(std::move(s)) {
+                    for (uint32_t idx : slots) ink::mg_test_internal::set_e6_pso_enabled(m, idx, false);
+                }
+                ~PsoDisableGuardE6() {
+                    for (uint32_t idx : slots) ink::mg_test_internal::set_e6_pso_enabled(m, idx, true);
+                }
+            };
+
+            // Real target G=16 (Hq=32, Hkv=2, HD=128) with 1 sliding + 1 full layer
+            const int V = 256, D = 128, I = 256, Hq = 32, Hkv = 2, HD = 128;
+            const int Qdim = Hq * HD, KVdim = Hkv * HD;
+            {
+                std::ofstream cf(base / "config.json");
+                cf << R"({"model_type":"muse_glimmer_text","vocab_size":)" << V
+                   << R"(,"hidden_size":)" << D
+                   << R"(,"intermediate_size":)" << I
+                   << R"(,"num_hidden_layers":2,"num_attention_heads":)" << Hq
+                   << R"(,"num_key_value_heads":)" << Hkv
+                   << R"(,"head_dim":)" << HD
+                   << R"(,"sliding_window":128,"max_position_embeddings":2560,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})";
+            }
+            std::mt19937 rng(20261221u);
+            std::uniform_int_distribution<int> tdist(0, V - 1);
+            std::uniform_int_distribution<int> bdist(0, 255);
+            std::vector<uint8_t> pay;
+            std::string hdr = "{";
+            bool first = true;
+            auto add_tensor = [&](const std::string& name, const std::string& dtype,
+                                  const std::vector<int>& shape, const void* ptr, size_t nbytes) {
+                while (pay.size() & 15u) pay.push_back(0u);
+                size_t start = pay.size();
+                const uint8_t* src = static_cast<const uint8_t*>(ptr);
+                pay.insert(pay.end(), src, src + nbytes);
+                if (!first) hdr += ',';
+                first = false;
+                hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+                for (size_t i = 0; i < shape.size(); ++i) {
+                    if (i) hdr += ',';
+                    hdr += std::to_string(shape[i]);
+                }
+                hdr += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(start + nbytes) + "]}";
+            };
+            auto add_bf16 = [&](const std::string& name, int n) {
+                std::vector<uint16_t> w((size_t)n, 0x3C00u);
+                for (int i = 0; i < n; ++i) {
+                    float val = 0.05f * std::sin((float)(i + 1) * 0.13f) + ((name.find("norm") != std::string::npos) ? 1.0f : 0.0f);
+                    uint32_t u; std::memcpy(&u, &val, 4);
+                    w[(size_t)i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                }
+                add_tensor(name, "BF16", {n}, w.data(), w.size() * 2u);
+            };
+            auto add_nvfp4 = [&](const std::string& pref, int N, int K) {
+                std::vector<uint8_t> fp4((size_t)N * (size_t)(K / 2));
+                std::vector<uint8_t> sc((size_t)N * (size_t)(K / 16), 0x38u);
+                for (auto& b : fp4) b = (uint8_t)bdist(rng);
+                for (auto& b : sc) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                float gs = 0.05f;
+                add_tensor(pref + ".weight", "U8", {N, K / 2}, fp4.data(), fp4.size());
+                add_tensor(pref + ".weight_scale", "F8_E4M3", {N, K / 16}, sc.data(), sc.size());
+                add_tensor(pref + ".weight_scale_2", "F32", {1}, &gs, 4u);
+            };
+            add_nvfp4("model.language_model.embed_tokens", V, D);
+            add_nvfp4("lm_head", V, D);
+            add_bf16("model.language_model.norm.weight", D);
+            for (int l = 0; l < 2; ++l) {
+                std::string lp = "model.language_model.layers." + std::to_string(l);
+                add_bf16(lp + ".input_layernorm.weight", D);
+                add_bf16(lp + ".post_attention_layernorm.weight", D);
+                add_bf16(lp + ".pre_feedforward_layernorm.weight", D);
+                add_bf16(lp + ".post_feedforward_layernorm.weight", D);
+                add_nvfp4(lp + ".self_attn.q_proj", Qdim, D);
+                add_nvfp4(lp + ".self_attn.k_proj", KVdim, D);
+                add_nvfp4(lp + ".self_attn.v_proj", KVdim, D);
+                add_nvfp4(lp + ".self_attn.gate_proj", Qdim, D);
+                add_nvfp4(lp + ".self_attn.o_proj", D, Qdim);
+                add_nvfp4(lp + ".mlp.gate_proj", I, D);
+                add_nvfp4(lp + ".mlp.up_proj", I, D);
+                add_nvfp4(lp + ".mlp.down_proj", D, I);
+            }
+            hdr += "}";
+            while (hdr.size() & 7u) hdr.push_back(' ');
+            {
+                std::ofstream sf(base / "model.safetensors", std::ios::binary);
+                uint64_t hlen = (uint64_t)hdr.size();
+                sf.write((const char*)&hlen, sizeof(hlen));
+                sf.write(hdr.data(), (std::streamsize)hdr.size());
+                sf.write((const char*)pay.data(), (std::streamsize)pay.size());
+            }
+
+            auto rel_l2 = [&](const std::vector<float>& ref, const std::vector<float>& got) {
+                double diff2 = 0.0, ref2 = 0.0;
+                for (int i = 0; i < V; ++i) {
+                    if (!std::isfinite(ref[(size_t)i]) || !std::isfinite(got[(size_t)i])) return 1e9;
+                    double d = (double)got[(size_t)i] - (double)ref[(size_t)i];
+                    diff2 += d * d;
+                    ref2 += (double)ref[(size_t)i] * (double)ref[(size_t)i];
+                }
+                return std::sqrt(diff2 / std::max(ref2, 1e-30));
+            };
+
+            // Reference: GQA=off, Split=off
+            std::vector<int32_t> pfx512(512u);
+            for (auto& t : pfx512) t = tdist(rng);
+            std::vector<int32_t> tok_map[6];
+            const int Ts[6] = {1, 8, 16, 37, 167, 300};
+            for (int ti = 0; ti < 6; ++ti) {
+                tok_map[ti].resize((size_t)Ts[ti]);
+                for (auto& t : tok_map[ti]) t = tdist(rng);
+            }
+            std::vector<float> ref_logits[6];
+            bool have_m4 = false;
+            {
+                EnvGuard eg("WARPGRID_MG_GQA_ATTN", "off");
+                EnvGuard es("WARPGRID_MG_ATTN_SPLIT_KV", "off");
+                ink::MuseGlimmerModel m_ref;
+                m_ref.enable_prefix_snapshots = false;
+                m_ref.load(base.string(), 2560, 2048, 1);
+                auto rs = ink::mg_test_internal::inspect_runtime_state(m_ref);
+                have_m4 = rs.metal4_lib;
+                EXPECT_TRUE(!rs.has_decode_splitkv && !rs.has_decode_reduce && !rs.has_gqa_reduce);
+                EXPECT_TRUE(rs.d_attn_part_ml_bytes == 0u && rs.d_attn_part_o_bytes == 0u);
+                std::vector<float> tmp;
+                m_ref.forward_logits(pfx512.data(), 512, 0, tmp, 0);
+                for (int ti = 0; ti < 6; ++ti) {
+                    m_ref.forward_logits(tok_map[ti].data(), Ts[ti], 512, ref_logits[ti], 0);
+                }
+            }
+
+            // Matrix: GQA={off,auto,on} x Split={off,1,2,auto,64}
+            for (const char* gqa_v : {"off", "auto", "on"}) {
+                for (const char* sp_v : {"off", "1", "2", "auto", "64"}) {
+                    const bool sp_off = (std::strcmp(sp_v, "off") == 0 || std::strcmp(sp_v, "1") == 0);
+                    const bool gqa_off = (std::strcmp(gqa_v, "off") == 0);
+                    EnvGuard eg("WARPGRID_MG_GQA_ATTN", gqa_v);
+                    EnvGuard es("WARPGRID_MG_ATTN_SPLIT_KV", sp_v);
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2560, 2048, 1);
+                    auto rs = ink::mg_test_internal::inspect_runtime_state(m);
+                    if (sp_off) {
+                        EXPECT_TRUE(!rs.has_decode_splitkv && !rs.has_decode_reduce && !rs.has_gqa_reduce);
+                        EXPECT_TRUE(rs.d_attn_part_ml_bytes == 0u && rs.d_attn_part_o_bytes == 0u);
+                    } else if (have_m4) {
+                        EXPECT_TRUE(rs.d_attn_part_ml_bytes > 0u && rs.d_attn_part_o_bytes > 0u);
+                    }
+                    std::vector<float> tmp;
+                    m.forward_logits(pfx512.data(), 512, 0, tmp, 0);
+                    for (int ti = 0; ti < 6; ++ti) {
+                        std::vector<float> lo;
+                        ink::mg_test_internal::begin_silent_trace(m);
+                        m.forward_logits(tok_map[ti].data(), Ts[ti], 512, lo, 0);
+                        auto s = ink::mg_test_internal::read_trace(m);
+                        auto e7 = ink::mg_test_internal::read_e7_trace(m);
+                        EXPECT_TRUE(rel_l2(ref_logits[ti], lo) < 1.5e-2);
+                        if (sp_off) {
+                            EXPECT_TRUE(s.attn_gqa_splitkv == 0u && s.attn_decode_splitkv == 0u);
+                            EXPECT_TRUE(e7.splits_act_max == 1u);
+                        }
+                        if (gqa_off) {
+                            EXPECT_TRUE(s.attn_gqa_sram32 == 0u && s.attn_gqa_devq64 == 0u);
+                        } else if (have_m4 && Ts[ti] == 8) {
+                            // T=8, start_pos=512, Global (layer 1), G=16
+                            EXPECT_TRUE(s.attn_gqa_sram32 == 1u);
+                            if (sp_off) {
+                                EXPECT_TRUE(s.attn_gqa_splitkv == 0u && e7.splits_act_max == 1u);
+                            } else {
+                                EXPECT_TRUE(s.attn_gqa_splitkv == 1u);
+                            }
+                        } else if (have_m4 && Ts[ti] == 37 && sp_off) {
+                            EXPECT_TRUE(s.attn_gqa_devq64 == 1u && s.attn_gqa_splitkv == 0u);
+                        }
+                    }
+                }
+            }
+
+            // Missing Reduce PSO with NaN-filled scratch buffers: must never read uninitialized memory
+            if (have_m4) {
+                EnvGuard eg("WARPGRID_MG_GQA_ATTN", "auto");
+                EnvGuard es("WARPGRID_MG_ATTN_SPLIT_KV", "auto");
+                ink::MuseGlimmerModel m;
+                m.enable_prefix_snapshots = false;
+                m.load(base.string(), 2560, 2048, 1);
+                std::vector<float> tmp;
+                m.forward_logits(pfx512.data(), 512, 0, tmp, 0);
+                {
+                    PsoDisableGuardE6 dg(m, {3u}); // disable p_attn_gqa_reduce
+                    ink::mg_test_internal::fill_attn_scratch_nan(m);
+                    std::vector<float> lo;
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    m.forward_logits(tok_map[3].data(), 37, 512, lo, 0);
+                    auto s = ink::mg_test_internal::read_trace(m);
+                    EXPECT_TRUE(s.attn_gqa_devq64 == 1u && s.attn_gqa_splitkv == 0u);
+                    EXPECT_TRUE(rel_l2(ref_logits[3], lo) < 1.5e-2);
+                }
+
+                // Same-instance reload hygiene: auto -> off clears reduce PSOs & scratch
+                {
+                    EnvGuard es_off("WARPGRID_MG_ATTN_SPLIT_KV", "off");
+                    m.load(base.string(), 2560, 2048, 1);
+                    auto rs_after = ink::mg_test_internal::inspect_runtime_state(m);
+                    EXPECT_TRUE(!rs_after.has_decode_splitkv && !rs_after.has_decode_reduce && !rs_after.has_gqa_reduce);
+                    EXPECT_TRUE(rs_after.d_attn_part_ml_bytes == 0u && rs_after.d_attn_part_o_bytes == 0u);
                 }
             }
         });

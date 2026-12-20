@@ -36,11 +36,52 @@ public:
         int window = 2048;
     } df2;
 
+    struct BenchDiagnostics {
+        double load_ms = 0.0;
+        uint64_t current_allocated_bytes = 0;
+        uint64_t recommended_ws_bytes = 0;
+        uint64_t weight_bytes = 0;
+        uint64_t kv_bytes = 0;
+        uint64_t resident_bf16_bytes = 0;
+        bool metal4_lib = false;
+        uint32_t linear_multi_m_max = 3u;
+        std::string attn_split_kv;
+        std::string gqa_attn;
+        std::string sg8_verify;
+        std::string prefill_gemm;
+        std::string prefix_snaps;
+        std::string resident_bf16;
+        std::string pso_summary;
+        std::string fallback_reason;
+        uint64_t dequant_calls = 0;
+        uint64_t dequant_ffn_calls = 0;
+        uint64_t dequant_qkvg_calls = 0;
+        uint64_t dequant_other_calls = 0;
+        uint64_t blit_calls = 0;
+        uint64_t blit_bytes = 0;
+        uint64_t wait_count = 0;
+        double gpu_cb_ms = 0.0;
+        uint64_t attn_gqa_sram32 = 0;
+        uint64_t attn_gqa_devq64 = 0;
+        uint64_t attn_gqa_splitkv = 0;
+        uint64_t attn_decode_legacy = 0;
+        uint64_t attn_decode_splitkv = 0;
+        uint64_t attn_prefill_legacy = 0;
+        uint32_t splits_req_min = 0;
+        uint32_t splits_req_max = 0;
+        uint32_t splits_act_min = 0;
+        uint32_t splits_act_max = 0;
+        std::string attn_fallback_summary;
+    };
+
     MuseGlimmerModel();
     ~MuseGlimmerModel();
 
     void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 512, int n_slots = 4);
     void reset_cache(int slot_id = 0);
+    void begin_bench_trial(bool count_dispatches);
+    BenchDiagnostics end_bench_trial();
+    BenchDiagnostics startup_diagnostics() const;
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
     size_t kv_bytes_allocated() const;
     void fill_runtime_profile(RuntimeProfile& p) const;

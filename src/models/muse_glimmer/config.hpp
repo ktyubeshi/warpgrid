@@ -1,7 +1,12 @@
 #pragma once
 #include "json.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -223,6 +228,395 @@ inline void muse_glimmer_logit_softcap_cpu(float* logits, int vocab, float outpu
             logits[i] *= output_multiplier;
         }
     }
+}
+
+constexpr uint32_t kMgMaxAttnDecodeT = 16u;
+constexpr uint32_t kMgMaxAttnSplits = 64u;
+
+constexpr size_t mg_attn_scratch_records_per_head(
+    uint32_t max_decode_t = kMgMaxAttnDecodeT,
+    uint32_t max_splits = kMgMaxAttnSplits) {
+    return (size_t)max_decode_t * (size_t)max_splits;
+}
+
+struct MgEnvParseResult {
+    int mode = -1;
+    bool valid = true;
+    bool clamped = false;
+};
+
+inline MgEnvParseResult muse_glimmer_parse_attn_split_kv_env(const char* ev) {
+    MgEnvParseResult r{-1, true, false};
+    if (!ev || ev[0] == '\0') return r;
+    if (std::strcmp(ev, "auto") == 0) {
+        r.mode = -1;
+        return r;
+    }
+    if (std::strcmp(ev, "off") == 0) {
+        r.mode = 0;
+        return r;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const bool bad_prefix = (std::isspace((unsigned char)ev[0]) != 0);
+    const long v = bad_prefix ? -1L : std::strtol(ev, &end, 10);
+    if (bad_prefix || end == ev || *end != '\0' || errno != 0 || v < 0L) {
+        r.mode = -1;
+        r.valid = false;
+        return r;
+    }
+    if (v <= 1L) {
+        r.mode = 0;
+    } else if (v > (long)kMgMaxAttnSplits) {
+        r.mode = (int)kMgMaxAttnSplits;
+        r.clamped = true;
+    } else {
+        r.mode = (int)v;
+    }
+    return r;
+}
+
+inline MgEnvParseResult muse_glimmer_parse_gqa_attn_env(const char* ev) {
+    MgEnvParseResult r{-1, true, false};
+    if (!ev || ev[0] == '\0') return r;
+    if (std::strcmp(ev, "auto") == 0) {
+        r.mode = -1;
+    } else if (std::strcmp(ev, "0") == 0 || std::strcmp(ev, "off") == 0 ||
+               std::strcmp(ev, "false") == 0) {
+        r.mode = 0;
+    } else if (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "on") == 0 ||
+               std::strcmp(ev, "true") == 0) {
+        r.mode = 1;
+    } else {
+        r.mode = -1;
+        r.valid = false;
+    }
+    return r;
+}
+
+enum class MgAttnKernel : uint8_t {
+    LegacyDecode = 0,
+    LegacyPrefill = 1,
+    GqaSram32 = 2,
+    GqaDevq64 = 3
+};
+
+enum class MgAttnFallback : uint8_t {
+    None = 0,
+    SplitDisabled = 1,
+    GqaDisabled = 2,
+    NonMetal4 = 3,
+    SingleToken = 4,
+    UnsupportedGeometry = 5,
+    BelowKvThreshold = 6,
+    MissingGqaPso = 7,
+    MissingGqaReduceToSplitDecode = 8,
+    MissingReducePsoUnsplit = 9,
+    MissingScratchUnsplit = 10,
+    ClampedByMaxSplits = 11,
+    ClampedByKvTiles = 12,
+    ClampedByScratch = 13,
+    Count = 14
+};
+
+inline const char* mg_attn_kernel_name(MgAttnKernel k) {
+    switch (k) {
+        case MgAttnKernel::LegacyDecode: return "legacy_decode";
+        case MgAttnKernel::LegacyPrefill: return "legacy_prefill";
+        case MgAttnKernel::GqaSram32: return "gqa_sram32";
+        case MgAttnKernel::GqaDevq64: return "gqa_devq64";
+    }
+    return "unknown";
+}
+
+inline const char* mg_attn_fallback_name(MgAttnFallback f) {
+    switch (f) {
+        case MgAttnFallback::None: return "none";
+        case MgAttnFallback::SplitDisabled: return "split_disabled";
+        case MgAttnFallback::GqaDisabled: return "gqa_disabled";
+        case MgAttnFallback::NonMetal4: return "non_metal4";
+        case MgAttnFallback::SingleToken: return "single_token";
+        case MgAttnFallback::UnsupportedGeometry: return "unsupported_geometry";
+        case MgAttnFallback::BelowKvThreshold: return "below_kv_threshold";
+        case MgAttnFallback::MissingGqaPso: return "missing_gqa_pso";
+        case MgAttnFallback::MissingGqaReduceToSplitDecode: return "missing_gqa_reduce_to_split_decode";
+        case MgAttnFallback::MissingReducePsoUnsplit: return "missing_reduce_pso_unsplit";
+        case MgAttnFallback::MissingScratchUnsplit: return "missing_scratch_unsplit";
+        case MgAttnFallback::ClampedByMaxSplits: return "clamped_by_max_splits";
+        case MgAttnFallback::ClampedByKvTiles: return "clamped_by_kv_tiles";
+        case MgAttnFallback::ClampedByScratch: return "clamped_by_scratch";
+        case MgAttnFallback::Count: break;
+    }
+    return "unknown";
+}
+
+struct MgAttnPlanInput {
+    bool is_sliding = false;
+    uint32_t T = 0u;
+    uint32_t start_pos = 0u;
+    uint32_t sliding_window = 0u;
+    uint32_t Hq = 0u;
+    uint32_t Hkv = 0u;
+    uint32_t HD = 0u;
+    uint32_t kv_cap = 0u;
+    bool metal4_lib = false;
+    int gqa_mode = -1;       // -1=auto, 0=off, 1=on
+    int split_kv_mode = -1;  // -1=auto, 0=off (0/1/"off"), 2..64=explicit splits
+    bool has_decode_splitkv = false;
+    bool has_decode_reduce = false;
+    bool has_qk_gqa = false;
+    bool has_gqa_sram32 = false;
+    bool has_gqa_devq64 = false;
+    bool has_gqa_reduce = false;
+    size_t q_gqa_cap_tokens = 0u;
+    size_t scratch_records_per_head = 0u;
+};
+
+struct MgAttnPlan {
+    MgAttnKernel kernel = MgAttnKernel::LegacyDecode;
+    uint32_t eff_kv = 0u;
+    uint32_t n_kv_tiles = 1u;
+    uint32_t splits_requested = 1u;
+    uint32_t splits_actual = 1u;
+    bool uses_reduce = false;
+    MgAttnFallback fallback_reason = MgAttnFallback::None;
+};
+
+inline MgAttnPlan muse_glimmer_resolve_attention_plan(const MgAttnPlanInput& in) {
+    MgAttnPlan plan;
+    const uint32_t sw = in.is_sliding ? in.sliding_window : 0u;
+    const uint32_t max_pos = in.start_pos + (in.T > 0u ? in.T - 1u : 0u);
+    const uint32_t eff_kv = (sw > 0u && max_pos >= sw) ? sw : (max_pos + 1u);
+    const uint32_t k_begin = (sw > 0u && in.start_pos >= sw) ? (in.start_pos - sw + 1u) : 0u;
+    const uint32_t k_span = (max_pos + 1u > k_begin) ? (max_pos + 1u - k_begin) : 1u;
+    const uint32_t n_kv_tiles = (k_span + 63u) >> 6u;
+    plan.eff_kv = eff_kv;
+    plan.n_kv_tiles = std::max(1u, n_kv_tiles);
+
+    auto resolve_legacy = [&](MgAttnFallback initial_reason) {
+        plan.fallback_reason = initial_reason;
+        if (in.T >= kMgMaxAttnDecodeT && in.HD == 128u) {
+            plan.kernel = MgAttnKernel::LegacyPrefill;
+            plan.splits_requested = (in.split_kv_mode >= 2) ? (uint32_t)in.split_kv_mode : 1u;
+            plan.splits_actual = 1u;
+            plan.uses_reduce = false;
+            if (in.split_kv_mode == 0 && plan.fallback_reason == MgAttnFallback::None) {
+                plan.fallback_reason = MgAttnFallback::SplitDisabled;
+            }
+            return plan;
+        }
+        plan.kernel = MgAttnKernel::LegacyDecode;
+        if (in.split_kv_mode == 0) {
+            plan.splits_requested = 1u;
+            plan.splits_actual = 1u;
+            plan.uses_reduce = false;
+            if (plan.fallback_reason == MgAttnFallback::None) {
+                plan.fallback_reason = MgAttnFallback::SplitDisabled;
+            }
+            return plan;
+        }
+        uint32_t auto_dec_sp = 1u;
+        if (eff_kv >= 128u) {
+            if (in.T == 1u) {
+                auto_dec_sp = (eff_kv < 256u) ? 8u
+                            : (eff_kv < 1024u) ? 16u
+                            : (eff_kv < 4096u) ? 32u : 64u;
+            } else {
+                auto_dec_sp = (eff_kv < 400u) ? 8u
+                            : (eff_kv < 4096u) ? 16u
+                            : (eff_kv < 16384u) ? 32u : 64u;
+            }
+        }
+        const uint32_t want_sp = (in.split_kv_mode >= 2) ? (uint32_t)in.split_kv_mode : auto_dec_sp;
+        plan.splits_requested = want_sp;
+        if (want_sp <= 1u || in.T == 0u || in.T >= kMgMaxAttnDecodeT || in.Hq == 0u || in.HD != 128u) {
+            plan.splits_actual = 1u;
+            plan.uses_reduce = false;
+            return plan;
+        }
+        if (!in.has_decode_splitkv || !in.has_decode_reduce) {
+            plan.splits_actual = 1u;
+            plan.uses_reduce = false;
+            if (plan.fallback_reason == MgAttnFallback::None) {
+                plan.fallback_reason = MgAttnFallback::MissingReducePsoUnsplit;
+            }
+            return plan;
+        }
+        if (in.scratch_records_per_head < (size_t)in.T * 2u) {
+            plan.splits_actual = 1u;
+            plan.uses_reduce = false;
+            if (plan.fallback_reason == MgAttnFallback::None) {
+                plan.fallback_reason = (in.scratch_records_per_head == 0u)
+                    ? MgAttnFallback::MissingScratchUnsplit
+                    : MgAttnFallback::ClampedByScratch;
+            }
+            return plan;
+        }
+        uint32_t sp = want_sp;
+        if (sp > kMgMaxAttnSplits) {
+            sp = kMgMaxAttnSplits;
+            if (plan.fallback_reason == MgAttnFallback::None) {
+                plan.fallback_reason = MgAttnFallback::ClampedByMaxSplits;
+            }
+        }
+        const uint32_t max_sp_mem = (uint32_t)(in.scratch_records_per_head / (size_t)in.T);
+        if (sp > max_sp_mem) {
+            sp = max_sp_mem;
+            if (plan.fallback_reason == MgAttnFallback::None) {
+                plan.fallback_reason = MgAttnFallback::ClampedByScratch;
+            }
+        }
+        plan.splits_actual = std::max(1u, sp);
+        plan.uses_reduce = (plan.splits_actual > 1u);
+        return plan;
+    };
+
+    MgAttnFallback gqa_skip_reason = MgAttnFallback::None;
+    if (in.gqa_mode == 0) {
+        return resolve_legacy(MgAttnFallback::GqaDisabled);
+    }
+    if (!in.metal4_lib) {
+        return resolve_legacy(MgAttnFallback::NonMetal4);
+    }
+    if (in.T < 2u) {
+        return resolve_legacy(MgAttnFallback::SingleToken);
+    }
+    if (in.HD != 128u || in.Hkv == 0u || in.Hq < in.Hkv || (in.Hq % in.Hkv) != 0u || in.kv_cap == 0u) {
+        return resolve_legacy(MgAttnFallback::UnsupportedGeometry);
+    }
+
+    const uint32_t G = in.Hq / in.Hkv;
+    const bool sram32_geom = (G >= 2u && G <= 32u && (32u % G) == 0u);
+    const bool devq64_geom = (G >= 2u && G <= 64u && (64u % G) == 0u);
+    const bool can_sram32 = sram32_geom && in.has_gqa_sram32;
+    const bool can_devq64 = devq64_geom && in.has_qk_gqa && in.has_gqa_devq64 &&
+                            in.q_gqa_cap_tokens >= (size_t)in.T;
+    if (!can_sram32 && !can_devq64) {
+        return resolve_legacy((sram32_geom || devq64_geom)
+                                  ? MgAttnFallback::MissingGqaPso
+                                  : MgAttnFallback::UnsupportedGeometry);
+    }
+
+    bool has_cand = false;
+    MgAttnKernel cand_kernel = MgAttnKernel::GqaSram32;
+    uint32_t auto_want_sp = 1u;
+    if (in.T <= 15u) {
+        const uint32_t min_kv = (in.T < 6u) ? 1024u : 512u;
+        if (eff_kv >= min_kv) {
+            has_cand = true;
+            if (eff_kv >= 12288u && in.T >= 6u && can_devq64) {
+                cand_kernel = MgAttnKernel::GqaDevq64;
+                auto_want_sp = 32u;
+            } else if (can_sram32) {
+                cand_kernel = MgAttnKernel::GqaSram32;
+                auto_want_sp = (eff_kv < 1024u) ? 8u : ((eff_kv < 4096u || in.T > 4u) ? 16u : 32u);
+            } else {
+                cand_kernel = MgAttnKernel::GqaDevq64;
+                auto_want_sp = (eff_kv < 1024u) ? 8u : ((eff_kv < 4096u || in.T > 4u) ? 16u : 32u);
+            }
+        } else {
+            gqa_skip_reason = MgAttnFallback::BelowKvThreshold;
+        }
+    } else if (in.T <= 32u) {
+        if (eff_kv >= 1024u && can_devq64) {
+            has_cand = true;
+            cand_kernel = MgAttnKernel::GqaDevq64;
+            auto_want_sp = (eff_kv < 4096u || (in.T == 16u && eff_kv < 32768u)) ? 16u : 32u;
+        } else if (can_sram32) {
+            has_cand = true;
+            cand_kernel = MgAttnKernel::GqaSram32;
+            auto_want_sp = (eff_kv < 512u) ? 4u : 8u;
+        } else {
+            gqa_skip_reason = MgAttnFallback::BelowKvThreshold;
+        }
+    } else if (in.T <= 128u) {
+        if (eff_kv >= 256u && can_devq64) {
+            has_cand = true;
+            cand_kernel = MgAttnKernel::GqaDevq64;
+            auto_want_sp = (eff_kv < 2048u) ? 4u : 16u;
+        } else {
+            gqa_skip_reason = MgAttnFallback::BelowKvThreshold;
+        }
+    } else if (in.T <= 256u) {
+        if (eff_kv >= 512u && can_devq64) {
+            has_cand = true;
+            cand_kernel = MgAttnKernel::GqaDevq64;
+            auto_want_sp = 4u;
+        } else {
+            gqa_skip_reason = MgAttnFallback::BelowKvThreshold;
+        }
+    } else {
+        if (eff_kv >= 2048u && can_devq64) {
+            has_cand = true;
+            cand_kernel = MgAttnKernel::GqaDevq64;
+            auto_want_sp = 1u;
+        } else {
+            gqa_skip_reason = MgAttnFallback::BelowKvThreshold;
+        }
+    }
+
+    if (!has_cand) {
+        return resolve_legacy(gqa_skip_reason);
+    }
+
+    plan.kernel = cand_kernel;
+    if (in.split_kv_mode == 0) {
+        plan.splits_requested = 1u;
+        plan.splits_actual = 1u;
+        plan.uses_reduce = false;
+        plan.fallback_reason = MgAttnFallback::SplitDisabled;
+        return plan;
+    }
+
+    const uint32_t want_sp = (in.split_kv_mode >= 2) ? (uint32_t)in.split_kv_mode : auto_want_sp;
+    plan.splits_requested = want_sp;
+    if (want_sp <= 1u) {
+        plan.splits_actual = 1u;
+        plan.uses_reduce = false;
+        return plan;
+    }
+
+    const uint32_t gqa_max_sp_mem = (in.T > 0u && in.scratch_records_per_head >= (size_t)in.T)
+        ? (uint32_t)(in.scratch_records_per_head / (size_t)in.T)
+        : 0u;
+    if (!in.has_gqa_reduce || in.scratch_records_per_head == 0u) {
+        if (in.T < kMgMaxAttnDecodeT && in.has_decode_splitkv && in.has_decode_reduce &&
+            in.scratch_records_per_head >= (size_t)in.T * 2u) {
+            return resolve_legacy(MgAttnFallback::MissingGqaReduceToSplitDecode);
+        }
+        plan.splits_actual = 1u;
+        plan.uses_reduce = false;
+        plan.fallback_reason = !in.has_gqa_reduce
+            ? MgAttnFallback::MissingReducePsoUnsplit
+            : MgAttnFallback::MissingScratchUnsplit;
+        return plan;
+    }
+    if (gqa_max_sp_mem < 2u) {
+        plan.splits_actual = 1u;
+        plan.uses_reduce = false;
+        plan.fallback_reason = MgAttnFallback::ClampedByScratch;
+        return plan;
+    }
+
+    uint32_t sp = want_sp;
+    if (sp > kMgMaxAttnSplits) {
+        sp = kMgMaxAttnSplits;
+        plan.fallback_reason = MgAttnFallback::ClampedByMaxSplits;
+    }
+    if (sp > plan.n_kv_tiles) {
+        sp = plan.n_kv_tiles;
+        plan.fallback_reason = MgAttnFallback::ClampedByKvTiles;
+    }
+    if (sp > gqa_max_sp_mem) {
+        sp = gqa_max_sp_mem;
+        plan.fallback_reason = MgAttnFallback::ClampedByScratch;
+    }
+    if (in.split_kv_mode == -1 && in.T <= 15u && sp < 2u) {
+        return resolve_legacy(MgAttnFallback::BelowKvThreshold);
+    }
+    plan.splits_actual = std::max(1u, sp);
+    plan.uses_reduce = (plan.splits_actual > 1u);
+    return plan;
 }
 
 }

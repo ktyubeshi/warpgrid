@@ -27130,6 +27130,178 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::find_system_boundary_checkpoint(toks, EOT, ink::muse_glimmer_leading_system_message_count(r2)), 192);
         EXPECT_EQ(ink::find_system_boundary_checkpoint(toks, EOT, ink::muse_glimmer_leading_system_message_count(r3)), 0);
     });
+    run_test("muse_glimmer_e7_attention_plan_and_env", []() {
+        // Shared scratch capacity formula
+        EXPECT_EQ(ink::mg_attn_scratch_records_per_head(), 1024u);
+        EXPECT_EQ(ink::mg_attn_scratch_records_per_head(16u, 64u), 1024u);
+
+        // Env parser: WARPGRID_MG_ATTN_SPLIT_KV
+        {
+            auto r_null = ink::muse_glimmer_parse_attn_split_kv_env(nullptr);
+            EXPECT_TRUE(r_null.valid && !r_null.clamped && r_null.mode == -1);
+            auto r_empty = ink::muse_glimmer_parse_attn_split_kv_env("");
+            EXPECT_TRUE(r_empty.valid && r_empty.mode == -1);
+            auto r_auto = ink::muse_glimmer_parse_attn_split_kv_env("auto");
+            EXPECT_TRUE(r_auto.valid && r_auto.mode == -1);
+            for (const char* s : {"off", "0", "1"}) {
+                auto r = ink::muse_glimmer_parse_attn_split_kv_env(s);
+                EXPECT_TRUE(r.valid && !r.clamped && r.mode == 0);
+            }
+            auto r2 = ink::muse_glimmer_parse_attn_split_kv_env("2");
+            EXPECT_TRUE(r2.valid && !r2.clamped && r2.mode == 2);
+            auto r64 = ink::muse_glimmer_parse_attn_split_kv_env("64");
+            EXPECT_TRUE(r64.valid && !r64.clamped && r64.mode == 64);
+            auto r65 = ink::muse_glimmer_parse_attn_split_kv_env("65");
+            EXPECT_TRUE(r65.valid && r65.clamped && r65.mode == 64);
+            for (const char* bad : {"-1", " 2", "invalid", "false"}) {
+                auto r = ink::muse_glimmer_parse_attn_split_kv_env(bad);
+                EXPECT_TRUE(!r.valid && r.mode == -1);
+            }
+        }
+        // Env parser: WARPGRID_MG_GQA_ATTN
+        {
+            for (const char* s : {"", "auto"}) {
+                auto r = ink::muse_glimmer_parse_gqa_attn_env(s);
+                EXPECT_TRUE(r.valid && r.mode == -1);
+            }
+            for (const char* s : {"0", "off", "false"}) {
+                auto r = ink::muse_glimmer_parse_gqa_attn_env(s);
+                EXPECT_TRUE(r.valid && r.mode == 0);
+            }
+            for (const char* s : {"1", "on", "true"}) {
+                auto r = ink::muse_glimmer_parse_gqa_attn_env(s);
+                EXPECT_TRUE(r.valid && r.mode == 1);
+            }
+            for (const char* bad : {" auto", "invalid", "2"}) {
+                auto r = ink::muse_glimmer_parse_gqa_attn_env(bad);
+                EXPECT_TRUE(!r.valid && r.mode == -1);
+            }
+        }
+
+        auto make_in = [](bool sliding, uint32_t T, uint32_t start_pos, uint32_t Hq, uint32_t Hkv,
+                          int gqa_mode, int split_mode, bool m4 = true) {
+            ink::MgAttnPlanInput in;
+            in.is_sliding = sliding;
+            in.T = T;
+            in.start_pos = start_pos;
+            in.sliding_window = 2048u;
+            in.Hq = Hq;
+            in.Hkv = Hkv;
+            in.HD = 128u;
+            in.kv_cap = sliding ? 4096u : 65536u;
+            in.metal4_lib = m4;
+            in.gqa_mode = gqa_mode;
+            in.split_kv_mode = split_mode;
+            in.has_decode_splitkv = (split_mode != 0);
+            in.has_decode_reduce = (split_mode != 0);
+            in.has_qk_gqa = true;
+            in.has_gqa_sram32 = true;
+            in.has_gqa_devq64 = true;
+            in.has_gqa_reduce = (split_mode != 0);
+            in.q_gqa_cap_tokens = 2048u;
+            in.scratch_records_per_head = (split_mode != 0) ? ink::mg_attn_scratch_records_per_head() : 0u;
+            return in;
+        };
+
+        // Exhaustive matrix: GQA={off,auto,on} x Split={off,2,auto,64} x T={1,8,16,37,167,300,1024,2048} x {Local,Global}
+        for (int gqa_m : {0, -1, 1}) {
+            for (int sp_m : {0, 2, -1, 64}) {
+                for (uint32_t T : {1u, 8u, 16u, 37u, 167u, 300u, 1024u, 2048u}) {
+                    for (bool sliding : {false, true}) {
+                        auto in = make_in(sliding, T, 512u, 32u, 2u, gqa_m, sp_m);
+                        auto p = ink::muse_glimmer_resolve_attention_plan(in);
+                        if (sp_m == 0) {
+                            EXPECT_EQ(p.splits_actual, 1u);
+                            EXPECT_TRUE(!p.uses_reduce);
+                        }
+                        if (gqa_m == 0) {
+                            EXPECT_TRUE(p.kernel == ink::MgAttnKernel::LegacyDecode ||
+                                        p.kernel == ink::MgAttnKernel::LegacyPrefill);
+                        }
+                        if (p.kernel == ink::MgAttnKernel::GqaSram32 || p.kernel == ink::MgAttnKernel::GqaDevq64) {
+                            if (sp_m != 0 && p.splits_actual > 1u) {
+                                EXPECT_TRUE((size_t)T * (size_t)p.splits_actual <= ink::mg_attn_scratch_records_per_head());
+                                EXPECT_TRUE(p.splits_actual <= p.n_kv_tiles);
+                                EXPECT_TRUE(p.splits_actual <= ink::kMgMaxAttnSplits);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Key contract: T=8, start_pos=512, Global, G=16
+        {
+            auto p_off = ink::muse_glimmer_resolve_attention_plan(make_in(false, 8u, 512u, 32u, 2u, -1, 0));
+            EXPECT_EQ((int)p_off.kernel, (int)ink::MgAttnKernel::GqaSram32);
+            EXPECT_EQ(p_off.splits_requested, 1u);
+            EXPECT_EQ(p_off.splits_actual, 1u);
+            EXPECT_TRUE(!p_off.uses_reduce);
+            EXPECT_EQ((int)p_off.fallback_reason, (int)ink::MgAttnFallback::SplitDisabled);
+
+            auto p_auto = ink::muse_glimmer_resolve_attention_plan(make_in(false, 8u, 512u, 32u, 2u, -1, -1));
+            EXPECT_EQ((int)p_auto.kernel, (int)ink::MgAttnKernel::GqaSram32);
+            EXPECT_EQ(p_auto.splits_requested, 8u);
+            EXPECT_EQ(p_auto.splits_actual, 8u);
+            EXPECT_TRUE(p_auto.uses_reduce);
+
+            auto p_64 = ink::muse_glimmer_resolve_attention_plan(make_in(false, 8u, 512u, 32u, 2u, -1, 64));
+            EXPECT_EQ((int)p_64.kernel, (int)ink::MgAttnKernel::GqaSram32);
+            EXPECT_EQ(p_64.splits_requested, 64u);
+            EXPECT_EQ(p_64.splits_actual, 9u); // n_kv_tiles for [0..519]
+            EXPECT_EQ((int)p_64.fallback_reason, (int)ink::MgAttnFallback::ClampedByKvTiles);
+        }
+
+        // Scratch clamp at T=37, start_pos=4096, Split=64 -> floor(1024/37) = 27
+        {
+            auto p = ink::muse_glimmer_resolve_attention_plan(make_in(false, 37u, 4096u, 32u, 2u, 1, 64));
+            EXPECT_EQ((int)p.kernel, (int)ink::MgAttnKernel::GqaDevq64);
+            EXPECT_EQ(p.splits_requested, 64u);
+            EXPECT_EQ(p.splits_actual, 27u);
+            EXPECT_EQ((int)p.fallback_reason, (int)ink::MgAttnFallback::ClampedByScratch);
+        }
+
+        // Legacy Decode preserves token-unit Split=2 (even when n_kv_tiles == 1)
+        {
+            auto p = ink::muse_glimmer_resolve_attention_plan(make_in(false, 1u, 32u, 32u, 2u, -1, 2));
+            EXPECT_EQ((int)p.kernel, (int)ink::MgAttnKernel::LegacyDecode);
+            EXPECT_EQ(p.splits_requested, 2u);
+            EXPECT_EQ(p.splits_actual, 2u);
+            EXPECT_TRUE(p.uses_reduce);
+        }
+
+        // Missing GQA reduce PSO -> T=8 falls back to LegacyDecode splitkv if available, else unsplit
+        {
+            auto in = make_in(false, 8u, 512u, 32u, 2u, -1, -1);
+            in.has_gqa_reduce = false;
+            auto p = ink::muse_glimmer_resolve_attention_plan(in);
+            EXPECT_EQ((int)p.kernel, (int)ink::MgAttnKernel::LegacyDecode);
+            EXPECT_TRUE(p.uses_reduce);
+            EXPECT_EQ((int)p.fallback_reason, (int)ink::MgAttnFallback::MissingGqaReduceToSplitDecode);
+
+            in.has_decode_reduce = false;
+            auto p2 = ink::muse_glimmer_resolve_attention_plan(in);
+            EXPECT_EQ((int)p2.kernel, (int)ink::MgAttnKernel::GqaSram32);
+            EXPECT_EQ(p2.splits_actual, 1u);
+            EXPECT_TRUE(!p2.uses_reduce);
+            EXPECT_EQ((int)p2.fallback_reason, (int)ink::MgAttnFallback::MissingReducePsoUnsplit);
+        }
+
+        // Unaligned G=3, Metal 3.1, and G=4 checks
+        {
+            auto p_g3 = ink::muse_glimmer_resolve_attention_plan(make_in(false, 37u, 512u, 9u, 3u, 1, -1));
+            EXPECT_EQ((int)p_g3.kernel, (int)ink::MgAttnKernel::LegacyPrefill);
+            EXPECT_EQ((int)p_g3.fallback_reason, (int)ink::MgAttnFallback::UnsupportedGeometry);
+
+            auto p_m31 = ink::muse_glimmer_resolve_attention_plan(make_in(false, 37u, 512u, 32u, 2u, 1, -1, false));
+            EXPECT_EQ((int)p_m31.kernel, (int)ink::MgAttnKernel::LegacyPrefill);
+            EXPECT_EQ((int)p_m31.fallback_reason, (int)ink::MgAttnFallback::NonMetal4);
+
+            auto p_g4 = ink::muse_glimmer_resolve_attention_plan(make_in(false, 8u, 512u, 8u, 2u, 1, 0));
+            EXPECT_EQ((int)p_g4.kernel, (int)ink::MgAttnKernel::GqaSram32);
+            EXPECT_EQ(p_g4.splits_actual, 1u);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
