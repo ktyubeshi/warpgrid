@@ -2833,6 +2833,7 @@ int main(int argc, char** argv) {
             }
 #if defined(WARPGRID_METAL)
             int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
+            mgmodel.enable_prefix_snapshots = !(bench_mode || bench_prefill > 0);
 #else
             int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
 #endif

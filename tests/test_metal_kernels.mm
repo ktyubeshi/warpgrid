@@ -14623,12 +14623,164 @@ int main() {
                 const int32_t bt_oob[3] = {2, 5, 99999};
                 model.set_slot_block_table(0, bt_oob, 3);
                 EXPECT_TRUE(!model.restore_boundary_snapshot(0, 1));
+
+                // Unaligned save rejection: slot 0 is at 209 (192 + 17) after suf2
+                model.set_slot_block_table(0, bt_res0, 4);
+                model.save_boundary_snapshot(0, 2);
+                EXPECT_TRUE(!model.restore_boundary_snapshot(1, 2));
+
+                // Partial block overwrite (start_pos=140 inside block 2 [128..192)) + re-save + cross-slot restore
+                std::vector<int32_t> branch(52);
+                for (auto& t : branch) t = tdist(rng);
+                const int32_t bt_branch[3] = {2, 5, 12};
+                model.reset_cache(0);
+                model.set_slot_block_table(0, bt_save, 3);
+                (void)model.forward_and_greedy(prefix.data(), (int)prefix.size(), 0, 0);
+                model.save_boundary_snapshot(0, 1);
+                model.set_slot_block_table(0, bt_branch, 3);
+                (void)model.forward_and_greedy(branch.data(), (int)branch.size(), 140, 0);
+                model.save_boundary_snapshot(0, 2);
+
+                std::vector<float> ref_branch, got_branch;
+                model.reset_cache(1);
+                (void)model.forward_and_greedy(prefix.data(), (int)prefix.size(), 0, 1);
+                (void)model.forward_and_greedy(branch.data(), (int)branch.size(), 140, 1);
+                model.forward_logits(suf1.data(), (int)suf1.size(), 192, ref_branch, 1);
+
+                model.reset_cache(1);
+                const int32_t bt_res2[4] = {2, 5, 12, 15};
+                model.set_slot_block_table(1, bt_res2, 4);
+                EXPECT_TRUE(model.restore_boundary_snapshot(1, 2));
+                model.forward_logits(suf1.data(), (int)suf1.size(), 192, got_branch, 1);
+                float max_abs_branch = 0.0f;
+                for (int i = 0; i < V; ++i) {
+                    EXPECT_TRUE(std::isfinite(got_branch[(size_t)i]));
+                    max_abs_branch = std::max(max_abs_branch, std::fabs(got_branch[(size_t)i] - ref_branch[(size_t)i]));
+                }
+                EXPECT_TRUE(max_abs_branch == 0.0f);
+            }
+            // DFlash-2 cross-slot snapshot save & restore
+            {
+                const fs::path df2_dir = base / "df2";
+                fs::create_directories(df2_dir);
+                {
+                    std::ofstream cf(df2_dir / "config.json");
+                    cf << R"({"num_hidden_layers":1,"hidden_size":128,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":128,"intermediate_size":256,"rms_norm_eps":1e-5,"sliding_window":64,"rope_theta":500000.0,"dflash_config":{"block_size":8,"mask_token_id":250,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1,3]}})";
+                }
+                std::string dhdr = "{";
+                std::vector<uint8_t> dpay;
+                bool dfirst = true;
+                auto dadd_tensor = [&](const std::string& name, const std::string& dtype,
+                                       const std::vector<size_t>& shape, const void* data, size_t nbytes) {
+                    size_t start = dpay.size();
+                    dpay.insert(dpay.end(), (const uint8_t*)data, (const uint8_t*)data + nbytes);
+                    size_t end = dpay.size();
+                    if (!dfirst) dhdr += ",";
+                    dfirst = false;
+                    dhdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+                    for (size_t i = 0; i < shape.size(); ++i) {
+                        if (i > 0) dhdr += ",";
+                        dhdr += std::to_string(shape[i]);
+                    }
+                    dhdr += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(end) + "]}";
+                };
+                auto dadd_bf16 = [&](const std::string& name, const std::vector<size_t>& shape) {
+                    size_t n = 1;
+                    for (size_t d : shape) n *= d;
+                    std::vector<uint16_t> v(n);
+                    for (auto& x : v) x = f32_to_bf16(fdist(rng));
+                    dadd_tensor(name, "BF16", shape, v.data(), v.size() * 2u);
+                };
+                auto dadd_nvfp4 = [&](const std::string& prefix, size_t N, size_t K) {
+                    std::vector<uint8_t> w(N * (K / 2u)), sc(N * (K / 16u));
+                    for (auto& b : w) b = (uint8_t)byte_dist(rng);
+                    for (auto& s : sc) s = (uint8_t)sc_dist(rng);
+                    float gs = 0.0625f;
+                    dadd_tensor(prefix + ".weight", "U8", {N, K / 2u}, w.data(), w.size());
+                    dadd_tensor(prefix + ".weight_scale", "U8", {N, K / 16u}, sc.data(), sc.size());
+                    dadd_tensor(prefix + ".weight_scale_2", "F32", {1}, &gs, sizeof(gs));
+                };
+                dadd_nvfp4("fc", 128u, 256u);
+                dadd_bf16("hidden_norm.weight", {128u});
+                dadd_bf16("norm.weight", {128u});
+                dadd_bf16("candidate_selector.hidden_projection.weight", {16u, 128u});
+                dadd_bf16("candidate_selector.predecessor_codebook", {256u, 16u});
+                dadd_bf16("candidate_selector.successor_codebook", {256u, 16u});
+                dadd_bf16("layers.0.input_layernorm.weight", {128u});
+                dadd_bf16("layers.0.post_attention_layernorm.weight", {128u});
+                dadd_bf16("layers.0.self_attn.q_norm.weight", {128u});
+                dadd_bf16("layers.0.self_attn.k_norm.weight", {128u});
+                dadd_bf16("layers.0.attention_conv.base_kernel", {512u});
+                dadd_bf16("layers.0.attention_conv.kernel_projection.weight", {32u, 128u});
+                dadd_bf16("layers.0.mlp_conv.base_kernel", {512u});
+                dadd_bf16("layers.0.mlp_conv.kernel_projection.weight", {32u, 128u});
+                dadd_nvfp4("layers.0.self_attn.q_proj", 256u, 128u);
+                dadd_nvfp4("layers.0.self_attn.k_proj", 128u, 128u);
+                dadd_nvfp4("layers.0.self_attn.v_proj", 128u, 128u);
+                dadd_nvfp4("layers.0.self_attn.o_proj", 128u, 256u);
+                dadd_nvfp4("layers.0.mlp.gate_proj", 256u, 128u);
+                dadd_nvfp4("layers.0.mlp.up_proj", 256u, 128u);
+                dadd_nvfp4("layers.0.mlp.down_proj", 128u, 256u);
+                dhdr += "}";
+                {
+                    std::ofstream sf(df2_dir / "model.safetensors", std::ios::binary);
+                    uint64_t hlen = (uint64_t)dhdr.size();
+                    sf.write((const char*)&hlen, sizeof(hlen));
+                    sf.write(dhdr.data(), (std::streamsize)dhdr.size());
+                    sf.write((const char*)dpay.data(), (std::streamsize)dpay.size());
+                }
+
+                EnvGuard eg("WARPGRID_MG_PREFIX_SNAPS", "4");
+                ink::MuseGlimmerModel df2_model;
+                df2_model.dflash2_dir = df2_dir.string();
+                df2_model.draft_k = 5;
+                df2_model.load(base.string(), 512, 128, 2);
+                EXPECT_TRUE(df2_model.snapshots_include_dspark());
+                EXPECT_TRUE(df2_model.dspark_kv_cap() >= 64);
+
+                std::vector<int32_t> pfx(192), ov(90);
+                std::uniform_int_distribution<int32_t> tdist2(0, V - 1);
+                for (auto& t : pfx) t = tdist2(rng);
+                for (auto& t : ov) t = tdist2(rng);
+
+                const int32_t bt_d0[3] = {1, 3, 7};
+                df2_model.reset_cache(0);
+                df2_model.set_slot_block_table(0, bt_d0, 3);
+                int32_t anchor0 = df2_model.forward_and_greedy(pfx.data(), 192, 0, 0);
+                df2_model.commit_dspark_context(192, 0, 0, 0);
+                df2_model.save_boundary_snapshot(0, 0);
+                (void)df2_model.forward_and_greedy(ov.data(), 90, 192, 0);
+                df2_model.commit_dspark_context(90, 192, 0, 0);
+
+                df2_model.reset_cache(1);
+                int32_t anchor_ref = df2_model.forward_and_greedy(pfx.data(), 192, 0, 1);
+                df2_model.commit_dspark_context(192, 0, 1, 0);
+                int32_t drafts_ref[5] = {};
+                df2_model.draft_tokens(anchor_ref, 192, 5, drafts_ref, 1);
+                EXPECT_TRUE(anchor0 == anchor_ref);
+
+                const int32_t bt_d1[4] = {1, 3, 7, 10};
+                df2_model.reset_cache(1);
+                df2_model.set_slot_block_table(1, bt_d1, 4);
+                EXPECT_TRUE(df2_model.restore_boundary_snapshot(1, 0));
+                int32_t drafts_got[5] = {};
+                df2_model.draft_tokens(anchor_ref, 192, 5, drafts_got, 1);
+                for (int i = 0; i < 5; ++i) {
+                    EXPECT_TRUE(drafts_got[i] == drafts_ref[i]);
+                }
             }
             {
                 EnvGuard eg0("WARPGRID_MG_PREFIX_SNAPS", "0");
                 ink::MuseGlimmerModel model0;
                 model0.load(base.string(), 512, 128, 2);
                 EXPECT_TRUE(model0.num_snapshots == 0);
+            }
+            {
+                EnvGuard ega("WARPGRID_MG_PREFIX_SNAPS", "auto");
+                ink::MuseGlimmerModel model_cli;
+                model_cli.enable_prefix_snapshots = false;
+                model_cli.load(base.string(), 512, 128, 2);
+                EXPECT_TRUE(model_cli.num_snapshots == 0);
             }
             fs::remove_all(base, ec);
         });

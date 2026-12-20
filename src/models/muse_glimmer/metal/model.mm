@@ -2130,25 +2130,27 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             int req_snaps = 0;
             int chosen_blocks = min_blocks;
             if (impl_->prefix_snaps_mode < 0) {
-                const size_t prefix_budget = free_ws / 2u;
-                const size_t min_pool_bytes = (size_t)min_blocks * one_block_bytes;
-                if (prefix_budget >= min_pool_bytes + one_snap_bytes) {
-                    const size_t snap_budget = (prefix_budget - min_pool_bytes) / 2u;
-                    req_snaps = (one_snap_bytes > 0)
-                        ? (int)std::min<size_t>((size_t)Impl::kAutoPrefixSnapshots,
-                                                std::max<size_t>(1u, snap_budget / one_snap_bytes))
-                        : Impl::kAutoPrefixSnapshots;
-                    if ((size_t)req_snaps * one_snap_bytes + min_pool_bytes > prefix_budget) {
+                if (enable_prefix_snapshots) {
+                    const size_t prefix_budget = free_ws / 2u;
+                    const size_t min_pool_bytes = (size_t)min_blocks * one_block_bytes;
+                    if (prefix_budget >= min_pool_bytes + one_snap_bytes) {
+                        const size_t snap_budget = (prefix_budget - min_pool_bytes) / 2u;
                         req_snaps = (one_snap_bytes > 0)
-                            ? (int)((prefix_budget - min_pool_bytes) / one_snap_bytes) : 0;
-                    }
-                    if (req_snaps > 0) {
-                        const size_t rem_pool = std::min<size_t>(
-                            12ULL << 30, prefix_budget - (size_t)req_snaps * one_snap_bytes);
-                        const int desired_blocks = std::max(max_slots + 4, 8) * blocks_per_seq;
-                        const int cap_blocks = (one_block_bytes > 0)
-                            ? (int)(rem_pool / one_block_bytes) : desired_blocks;
-                        chosen_blocks = std::max(min_blocks, std::min(desired_blocks, cap_blocks));
+                            ? (int)std::min<size_t>((size_t)Impl::kAutoPrefixSnapshots,
+                                                    std::max<size_t>(1u, snap_budget / one_snap_bytes))
+                            : Impl::kAutoPrefixSnapshots;
+                        if ((size_t)req_snaps * one_snap_bytes + min_pool_bytes > prefix_budget) {
+                            req_snaps = (one_snap_bytes > 0)
+                                ? (int)((prefix_budget - min_pool_bytes) / one_snap_bytes) : 0;
+                        }
+                        if (req_snaps > 0) {
+                            const size_t rem_pool = std::min<size_t>(
+                                12ULL << 30, prefix_budget - (size_t)req_snaps * one_snap_bytes);
+                            const int desired_blocks = std::max(max_slots + 4, 8) * blocks_per_seq;
+                            const int cap_blocks = (one_block_bytes > 0)
+                                ? (int)(rem_pool / one_block_bytes) : desired_blocks;
+                            chosen_blocks = std::max(min_blocks, std::min(desired_blocks, cap_blocks));
+                        }
                     }
                 }
             } else {
@@ -2163,49 +2165,66 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             }
 
             if (req_snaps > 0) {
-                num_snapshots = req_snaps;
-                num_kv_blocks = chosen_blocks;
-                size_t prefix_bytes = 0;
-                const size_t n_full = impl_->full_layer_ids.size();
-                impl_->kv_pool_k.resize(n_full);
-                impl_->kv_pool_v.resize(n_full);
-                const size_t pool_layer_bytes = (size_t)num_kv_blocks * blk_kv_bytes;
-                for (size_t fi = 0; fi < n_full; ++fi) {
-                    impl_->kv_pool_k[fi] = impl_->alloc_private(pool_layer_bytes);
-                    impl_->kv_pool_v[fi] = impl_->alloc_private(pool_layer_bytes);
-                    prefix_bytes += pool_layer_bytes * 2u;
-                }
-                const size_t n_swa = impl_->swa_layer_ids.size();
-                impl_->snapshots.resize((size_t)num_snapshots);
-                for (int s = 0; s < num_snapshots; ++s) {
-                    auto& sn = impl_->snapshots[(size_t)s];
-                    sn.pos = 0;
-                    sn.valid = false;
-                    sn.df2_valid = false;
-                    sn.swa_k.resize(n_swa);
-                    sn.swa_v.resize(n_swa);
-                    for (size_t si = 0; si < n_swa; ++si) {
-                        const auto& lw = impl_->layers[(size_t)impl_->swa_layer_ids[si]];
-                        const size_t swa_bytes = (size_t)lw.slot_stride * 2u;
-                        sn.swa_k[si] = impl_->alloc_private(swa_bytes);
-                        sn.swa_v[si] = impl_->alloc_private(swa_bytes);
-                        prefix_bytes += swa_bytes * 2u;
+                const size_t prev_kv_bytes = impl_->kv_bytes_total;
+                try {
+                    num_snapshots = req_snaps;
+                    num_kv_blocks = chosen_blocks;
+                    size_t prefix_bytes = 0;
+                    const size_t n_full = impl_->full_layer_ids.size();
+                    impl_->kv_pool_k.resize(n_full);
+                    impl_->kv_pool_v.resize(n_full);
+                    const size_t pool_layer_bytes = (size_t)num_kv_blocks * blk_kv_bytes;
+                    for (size_t fi = 0; fi < n_full; ++fi) {
+                        impl_->kv_pool_k[fi] = impl_->alloc_private(pool_layer_bytes);
+                        impl_->kv_pool_v[fi] = impl_->alloc_private(pool_layer_bytes);
+                        prefix_bytes += pool_layer_bytes * 2u;
                     }
-                    if (impl_->df2_loaded) {
-                        sn.df2_k.resize((size_t)impl_->df2_num_layers);
-                        sn.df2_v.resize((size_t)impl_->df2_num_layers);
-                        for (int l = 0; l < impl_->df2_num_layers; ++l) {
-                            sn.df2_k[(size_t)l] = impl_->alloc_private(df2_kv_slice_bytes);
-                            sn.df2_v[(size_t)l] = impl_->alloc_private(df2_kv_slice_bytes);
-                            prefix_bytes += df2_kv_slice_bytes * 2u;
+                    const size_t n_swa = impl_->swa_layer_ids.size();
+                    impl_->snapshots.resize((size_t)num_snapshots);
+                    for (int s = 0; s < num_snapshots; ++s) {
+                        auto& sn = impl_->snapshots[(size_t)s];
+                        sn.pos = 0;
+                        sn.valid = false;
+                        sn.df2_valid = false;
+                        sn.swa_k.resize(n_swa);
+                        sn.swa_v.resize(n_swa);
+                        for (size_t si = 0; si < n_swa; ++si) {
+                            const auto& lw = impl_->layers[(size_t)impl_->swa_layer_ids[si]];
+                            const size_t swa_bytes = (size_t)lw.slot_stride * 2u;
+                            sn.swa_k[si] = impl_->alloc_private(swa_bytes);
+                            sn.swa_v[si] = impl_->alloc_private(swa_bytes);
+                            prefix_bytes += swa_bytes * 2u;
+                        }
+                        if (impl_->df2_loaded) {
+                            sn.df2_k.resize((size_t)impl_->df2_num_layers);
+                            sn.df2_v.resize((size_t)impl_->df2_num_layers);
+                            for (int l = 0; l < impl_->df2_num_layers; ++l) {
+                                sn.df2_k[(size_t)l] = impl_->alloc_private(df2_kv_slice_bytes);
+                                sn.df2_v[(size_t)l] = impl_->alloc_private(df2_kv_slice_bytes);
+                                prefix_bytes += df2_kv_slice_bytes * 2u;
+                            }
                         }
                     }
+                    impl_->kv_bytes_total += prefix_bytes;
+                    fprintf(stderr,
+                            "[warpgrid] MuseGlimmer RadixPrefixCache: snapshots=%d, kv_blocks=%d (%d tok, %.2f GiB)\n",
+                            num_snapshots, num_kv_blocks, num_kv_blocks * kKvBlockSize,
+                            (double)prefix_bytes / (1024.0 * 1024.0 * 1024.0));
+                } catch (const std::exception& e) {
+                    if (impl_->prefix_snaps_mode < 0) {
+                        impl_->kv_pool_k.clear();
+                        impl_->kv_pool_v.clear();
+                        impl_->snapshots.clear();
+                        impl_->kv_bytes_total = prev_kv_bytes;
+                        num_snapshots = 0;
+                        num_kv_blocks = min_blocks;
+                        fprintf(stderr,
+                                "[warpgrid] Warning: MuseGlimmer RadixPrefixCache auto-allocation failed (%s); falling back to prefix_snaps=off\n",
+                                e.what());
+                    } else {
+                        throw;
+                    }
                 }
-                impl_->kv_bytes_total += prefix_bytes;
-                fprintf(stderr,
-                        "[warpgrid] MuseGlimmer RadixPrefixCache: snapshots=%d, kv_blocks=%d (%d tok, %.2f GiB)\n",
-                        num_snapshots, num_kv_blocks, num_kv_blocks * kKvBlockSize,
-                        (double)prefix_bytes / (1024.0 * 1024.0 * 1024.0));
             }
         }
     }
@@ -2286,7 +2305,7 @@ void MuseGlimmerModel::set_slot_block_table(int slot_id, const int32_t* blocks, 
 }
 
 void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || impl_->kv_pool_k.empty()) return;
+    if (num_snapshots <= 0 || (!impl_->full_layer_ids.empty() && impl_->kv_pool_k.empty())) return;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
     if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return;
 
@@ -2296,8 +2315,10 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
     sn.pos = 0;
 
     const auto& blk_tbl = impl_->slot_block_table[(size_t)slot_id];
-    const int n_blocks = std::min(impl_->slot_prefilled_pos[(size_t)slot_id] / kKvBlockSize, (int)blk_tbl.size());
-    if (n_blocks <= 0) return;
+    const int prefilled = impl_->slot_prefilled_pos[(size_t)slot_id];
+    if (prefilled <= 0 || (prefilled % kKvBlockSize) != 0) return;
+    const int n_blocks = prefilled / kKvBlockSize;
+    if (!impl_->full_layer_ids.empty() && (int)blk_tbl.size() < n_blocks) return;
 
     const size_t KVdim = (size_t)(cfg.num_key_value_heads * cfg.head_dim);
     const size_t blk_kv_bytes = (size_t)kKvBlockSize * KVdim * 2u;
@@ -2305,21 +2326,23 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
     const size_t n_swa = impl_->swa_layer_ids.size();
     const int start_blk = std::max(0, impl_->slot_saved_blocks[(size_t)slot_id]);
 
-    for (int b = start_blk; b < n_blocks; ++b) {
-        const int32_t phys = blk_tbl[(size_t)b];
-        if (phys < 0 || phys >= num_kv_blocks) return;
-        for (size_t fi = 0; fi < n_full; ++fi) {
-            const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
-            const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
-            const size_t slot_off = (size_t)slot_id * slot_bytes;
-            const size_t blk_off = (size_t)b * blk_kv_bytes;
-            const size_t pool_off = (size_t)phys * blk_kv_bytes;
-            if (blk_off + blk_kv_bytes > slot_bytes ||
-                slot_off + blk_off + blk_kv_bytes > lw.k_cache.length ||
-                slot_off + blk_off + blk_kv_bytes > lw.v_cache.length ||
-                pool_off + blk_kv_bytes > impl_->kv_pool_k[fi].length ||
-                pool_off + blk_kv_bytes > impl_->kv_pool_v[fi].length) {
-                return;
+    if (n_full > 0) {
+        for (int b = start_blk; b < n_blocks; ++b) {
+            const int32_t phys = blk_tbl[(size_t)b];
+            if (phys < 0 || phys >= num_kv_blocks) return;
+            for (size_t fi = 0; fi < n_full; ++fi) {
+                const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
+                const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
+                const size_t slot_off = (size_t)slot_id * slot_bytes;
+                const size_t blk_off = (size_t)b * blk_kv_bytes;
+                const size_t pool_off = (size_t)phys * blk_kv_bytes;
+                if (blk_off + blk_kv_bytes > slot_bytes ||
+                    slot_off + blk_off + blk_kv_bytes > lw.k_cache.length ||
+                    slot_off + blk_off + blk_kv_bytes > lw.v_cache.length ||
+                    pool_off + blk_kv_bytes > impl_->kv_pool_k[fi].length ||
+                    pool_off + blk_kv_bytes > impl_->kv_pool_v[fi].length) {
+                    return;
+                }
             }
         }
     }
@@ -2352,20 +2375,28 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        if (!cb) {
+            throw std::runtime_error("MuseGlimmer save_boundary_snapshot: failed to create Metal command buffer");
+        }
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        for (int b = start_blk; b < n_blocks; ++b) {
-            const int32_t phys = blk_tbl[(size_t)b];
-            const size_t blk_off = (size_t)b * blk_kv_bytes;
-            const size_t pool_off = (size_t)phys * blk_kv_bytes;
-            for (size_t fi = 0; fi < n_full; ++fi) {
-                const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
-                const size_t slot_off = (size_t)slot_id * (size_t)lw.slot_stride * 2u;
-                [blit copyFromBuffer:lw.k_cache sourceOffset:slot_off + blk_off
-                            toBuffer:impl_->kv_pool_k[fi] destinationOffset:pool_off
-                                size:blk_kv_bytes];
-                [blit copyFromBuffer:lw.v_cache sourceOffset:slot_off + blk_off
-                            toBuffer:impl_->kv_pool_v[fi] destinationOffset:pool_off
-                                size:blk_kv_bytes];
+        if (!blit) {
+            throw std::runtime_error("MuseGlimmer save_boundary_snapshot: failed to create Metal blit encoder");
+        }
+        if (n_full > 0) {
+            for (int b = start_blk; b < n_blocks; ++b) {
+                const int32_t phys = blk_tbl[(size_t)b];
+                const size_t blk_off = (size_t)b * blk_kv_bytes;
+                const size_t pool_off = (size_t)phys * blk_kv_bytes;
+                for (size_t fi = 0; fi < n_full; ++fi) {
+                    const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
+                    const size_t slot_off = (size_t)slot_id * (size_t)lw.slot_stride * 2u;
+                    [blit copyFromBuffer:lw.k_cache sourceOffset:slot_off + blk_off
+                                toBuffer:impl_->kv_pool_k[fi] destinationOffset:pool_off
+                                    size:blk_kv_bytes];
+                    [blit copyFromBuffer:lw.v_cache sourceOffset:slot_off + blk_off
+                                toBuffer:impl_->kv_pool_v[fi] destinationOffset:pool_off
+                                    size:blk_kv_bytes];
+                }
             }
         }
         for (size_t si = 0; si < n_swa; ++si) {
@@ -2405,7 +2436,7 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
 }
 
 bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || impl_->kv_pool_k.empty()) return false;
+    if (num_snapshots <= 0 || (!impl_->full_layer_ids.empty() && impl_->kv_pool_k.empty())) return false;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return false;
     if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return false;
 
@@ -2413,28 +2444,30 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
     if (!sn.valid || sn.pos <= 0 || (sn.pos % kKvBlockSize) != 0) return false;
     const auto& blk_tbl = impl_->slot_block_table[(size_t)slot_id];
     const int n_blocks = sn.pos / kKvBlockSize;
-    if (n_blocks <= 0 || n_blocks > (int)blk_tbl.size()) return false;
+    if (n_blocks <= 0 || (!impl_->full_layer_ids.empty() && n_blocks > (int)blk_tbl.size())) return false;
 
     const size_t KVdim = (size_t)(cfg.num_key_value_heads * cfg.head_dim);
     const size_t blk_kv_bytes = (size_t)kKvBlockSize * KVdim * 2u;
     const size_t n_full = impl_->full_layer_ids.size();
     const size_t n_swa = impl_->swa_layer_ids.size();
 
-    for (int b = 0; b < n_blocks; ++b) {
-        const int32_t phys = blk_tbl[(size_t)b];
-        if (phys < 0 || phys >= num_kv_blocks) return false;
-        for (size_t fi = 0; fi < n_full; ++fi) {
-            const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
-            const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
-            const size_t slot_off = (size_t)slot_id * slot_bytes;
-            const size_t blk_off = (size_t)b * blk_kv_bytes;
-            const size_t pool_off = (size_t)phys * blk_kv_bytes;
-            if (blk_off + blk_kv_bytes > slot_bytes ||
-                slot_off + blk_off + blk_kv_bytes > lw.k_cache.length ||
-                slot_off + blk_off + blk_kv_bytes > lw.v_cache.length ||
-                pool_off + blk_kv_bytes > impl_->kv_pool_k[fi].length ||
-                pool_off + blk_kv_bytes > impl_->kv_pool_v[fi].length) {
-                return false;
+    if (n_full > 0) {
+        for (int b = 0; b < n_blocks; ++b) {
+            const int32_t phys = blk_tbl[(size_t)b];
+            if (phys < 0 || phys >= num_kv_blocks) return false;
+            for (size_t fi = 0; fi < n_full; ++fi) {
+                const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
+                const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
+                const size_t slot_off = (size_t)slot_id * slot_bytes;
+                const size_t blk_off = (size_t)b * blk_kv_bytes;
+                const size_t pool_off = (size_t)phys * blk_kv_bytes;
+                if (blk_off + blk_kv_bytes > slot_bytes ||
+                    slot_off + blk_off + blk_kv_bytes > lw.k_cache.length ||
+                    slot_off + blk_off + blk_kv_bytes > lw.v_cache.length ||
+                    pool_off + blk_kv_bytes > impl_->kv_pool_k[fi].length ||
+                    pool_off + blk_kv_bytes > impl_->kv_pool_v[fi].length) {
+                    return false;
+                }
             }
         }
     }
@@ -2467,20 +2500,24 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
 
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        if (!cb) return false;
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        for (int b = 0; b < n_blocks; ++b) {
-            const int32_t phys = blk_tbl[(size_t)b];
-            const size_t blk_off = (size_t)b * blk_kv_bytes;
-            const size_t pool_off = (size_t)phys * blk_kv_bytes;
-            for (size_t fi = 0; fi < n_full; ++fi) {
-                const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
-                const size_t slot_off = (size_t)slot_id * (size_t)lw.slot_stride * 2u;
-                [blit copyFromBuffer:impl_->kv_pool_k[fi] sourceOffset:pool_off
-                            toBuffer:lw.k_cache destinationOffset:slot_off + blk_off
-                                size:blk_kv_bytes];
-                [blit copyFromBuffer:impl_->kv_pool_v[fi] sourceOffset:pool_off
-                            toBuffer:lw.v_cache destinationOffset:slot_off + blk_off
-                                size:blk_kv_bytes];
+        if (!blit) return false;
+        if (n_full > 0) {
+            for (int b = 0; b < n_blocks; ++b) {
+                const int32_t phys = blk_tbl[(size_t)b];
+                const size_t blk_off = (size_t)b * blk_kv_bytes;
+                const size_t pool_off = (size_t)phys * blk_kv_bytes;
+                for (size_t fi = 0; fi < n_full; ++fi) {
+                    const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
+                    const size_t slot_off = (size_t)slot_id * (size_t)lw.slot_stride * 2u;
+                    [blit copyFromBuffer:impl_->kv_pool_k[fi] sourceOffset:pool_off
+                                toBuffer:lw.k_cache destinationOffset:slot_off + blk_off
+                                    size:blk_kv_bytes];
+                    [blit copyFromBuffer:impl_->kv_pool_v[fi] sourceOffset:pool_off
+                                toBuffer:lw.v_cache destinationOffset:slot_off + blk_off
+                                    size:blk_kv_bytes];
+                }
             }
         }
         for (size_t si = 0; si < n_swa; ++si) {

@@ -27,6 +27,7 @@ public:
     int draft_k = 0;
     bool spec_ngram = false;
     bool profile_stages = false;
+    bool enable_prefix_snapshots = true;
     std::string dflash2_dir;
 
     struct DFlash2Info {
