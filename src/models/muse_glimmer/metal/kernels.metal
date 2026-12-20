@@ -127,6 +127,20 @@ struct MgAttnParams {
     uint64_t slot_stride;
 };
 
+struct MgAttnSplitKvParams {
+    uint64_t slot_stride;
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t kv_cap;
+    uint32_t sliding_window;
+    uint32_t slot_id;
+    uint32_t num_splits;
+    uint32_t pad0;
+};
+
 struct MgLmHeadParams {
     uint32_t M;
     uint32_t V;
@@ -1692,6 +1706,98 @@ kernel void mg_attn_gated_decode(
         q + q_off, gate + q_off, k_cache + base_slot, v_cache + base_slot, out + q_off,
         sh_m, sh_l, sh_o,
         pos, kv_head, p.Hkv, p.HD, p.kv_cap, p.sliding_window, tid, sg_id, lane, tpg2.x);
+}
+
+kernel void mg_attn_gated_decode_splitkv(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* k_cache     [[buffer(1)]],
+    device const bfloat* v_cache     [[buffer(2)]],
+    device float2* part_ml           [[buffer(3)]],
+    device float* part_o             [[buffer(4)]],
+    constant MgAttnSplitKvParams& p  [[buffer(5)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x * 4u + sg_id;
+    uint t = tgid.y;
+    uint sp = tgid.z;
+    if (h >= p.Hq || t >= p.T || sp >= p.num_splits || p.HD != 128u) return;
+
+    uint pos = p.start_pos + t;
+    uint k_start = (p.sliding_window > 0u && pos >= p.sliding_window) ? (pos - p.sliding_window + 1u) : 0u;
+    uint k_end = pos + 1u;
+    uint kv_len = k_end - k_start;
+    uint chunk = (kv_len + p.num_splits - 1u) / p.num_splits;
+    uint ks = k_start + sp * chunk;
+    ulong part_idx = ((ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits)) + ulong(sp);
+    if (ks >= k_end) {
+        if (lane == 0u) part_ml[part_idx] = float2(-FLT_MAX, 0.0f);
+        return;
+    }
+    uint ke = min(k_end, ks + chunk);
+
+    uint kv_head = h / (p.Hq / p.Hkv);
+    ulong q_off = (ulong(t) * ulong(p.Hq) + ulong(h)) * 128ul;
+    ulong base_slot = ulong(p.slot_id) * p.slot_stride;
+    float scale = rsqrt(128.0f);
+    float4 q_reg = float4(reinterpret_cast<device const bfloat4*>(q + q_off)[lane]);
+    float m_w = -FLT_MAX;
+    float l_w = 0.0f;
+    float4 o_reg = float4(0.0f);
+
+    uint slot_k = ks % p.kv_cap;
+    for (uint k = ks; k < ke; ++k) {
+        ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul;
+        float4 kv = float4(reinterpret_cast<device const bfloat4*>(k_cache + off)[lane]);
+        float dot_v = simd_sum(dot(q_reg, kv)) * scale;
+        float m_new = max(m_w, dot_v);
+        float alpha = (l_w > 0.0f) ? exp(m_w - m_new) : 0.0f;
+        float pv = exp(dot_v - m_new);
+        l_w = l_w * alpha + pv;
+        float4 vv = float4(reinterpret_cast<device const bfloat4*>(v_cache + off)[lane]);
+        o_reg = fma(float4(pv), vv, o_reg * alpha);
+        m_w = m_new;
+        if (++slot_k == p.kv_cap) slot_k = 0u;
+    }
+    if (lane == 0u) part_ml[part_idx] = float2(m_w, l_w);
+    reinterpret_cast<device float4*>(part_o + part_idx * 128ul)[lane] = o_reg;
+}
+
+kernel void mg_attn_gated_decode_reduce(
+    device const float2* part_ml     [[buffer(0)]],
+    device const float* part_o       [[buffer(1)]],
+    device const bfloat* gate        [[buffer(2)]],
+    device bfloat* out               [[buffer(3)]],
+    constant MgAttnSplitKvParams& p  [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x * 4u + sg_id;
+    uint t = tgid.y;
+    if (h >= p.Hq || t >= p.T || p.HD != 128u) return;
+
+    ulong base = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits);
+    float m_all = -FLT_MAX;
+    float l_all = 0.0f;
+    float4 o_all = float4(0.0f);
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        float2 ml = part_ml[base + ulong(sp)];
+        if (ml.y <= 0.0f) continue;
+        float m_new = max(m_all, ml.x);
+        float c1 = (l_all > 0.0f) ? exp(m_all - m_new) : 0.0f;
+        float c2 = exp(ml.x - m_new);
+        float4 po = reinterpret_cast<device const float4*>(part_o + (base + ulong(sp)) * 128ul)[lane];
+        l_all = l_all * c1 + ml.y * c2;
+        o_all = fma(float4(c2), po, o_all * c1);
+        m_all = m_new;
+    }
+    float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    ulong q_off = (ulong(t) * ulong(p.Hq) + ulong(h)) * 128ul;
+    float4 gv = float4(reinterpret_cast<device const bfloat4*>(gate + q_off)[lane]);
+    float4 sig = 1.0f / (1.0f + exp(-gv));
+    reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4((o_all * inv_l) * sig);
 }
 
 kernel void mg_attn_gated_batch(

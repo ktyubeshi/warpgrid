@@ -12698,6 +12698,133 @@ int main() {
                 }
             }
         });
+        run_test("muse_glimmer_metal_attn_split_kv", []() {
+            auto p_attn_d = g_ctx.pso("mg_attn_gated_decode");
+            auto p_skv = g_ctx.pso("mg_attn_gated_decode_splitkv");
+            auto p_red = g_ctx.pso("mg_attn_gated_decode_reduce");
+            EXPECT_TRUE(p_attn_d != nil && p_skv != nil && p_red != nil);
+
+            struct MgAttnParams {
+                uint32_t T, start_pos, Hq, Hkv, HD, kv_cap, sliding_window, slot_id;
+                uint64_t slot_stride;
+            };
+            struct MgAttnSplitKvParams {
+                uint64_t slot_stride;
+                uint32_t T, start_pos, Hq, Hkv, HD, kv_cap, sliding_window, slot_id, num_splits, pad0;
+            };
+            static_assert(sizeof(MgAttnSplitKvParams) == 48, "MgAttnSplitKvParams layout");
+
+            std::mt19937 rng(20261220u);
+            std::uniform_real_distribution<float> fdist(-0.6f, 0.6f);
+            std::uniform_real_distribution<float> gdist(-1.5f, 1.5f);
+
+            const uint32_t HD = 128u, Hkv = 2u;
+            const uint32_t hq_cases[] = {32u, 6u};
+            const uint32_t t_cases[] = {1u, 2u, 7u, 8u, 15u};
+            const uint32_t sp_cases[] = {2u, 4u, 8u, 16u, 32u, 64u};
+
+            struct PosCase { uint32_t start_pos; uint32_t sw; uint32_t kv_cap; };
+            const PosCase pos_cases[] = {
+                {0u,    2048u, 2064u},
+                {15u,   2048u, 2064u},
+                {167u,  2048u, 2064u},
+                {511u,  2048u, 2064u},
+                {2047u, 2048u, 2064u},
+                {2048u, 2048u, 2064u},
+                {2075u, 2048u, 2064u},
+                {0u,       0u, 8500u},
+                {511u,     0u, 8500u},
+                {8311u,    0u, 8500u},
+            };
+
+            const uint32_t max_cap = 8500u;
+            std::vector<uint16_t> h_k((size_t)max_cap * Hkv * HD);
+            std::vector<uint16_t> h_v((size_t)max_cap * Hkv * HD);
+            for (size_t i = 0; i < h_k.size(); ++i) {
+                h_k[i] = f32_to_bf16(fdist(rng));
+                h_v[i] = f32_to_bf16(fdist(rng));
+            }
+            auto bk = g_ctx.buf(h_k.size() * 2u, h_k.data());
+            auto bv = g_ctx.buf(h_v.size() * 2u, h_v.data());
+
+            const uint32_t max_T = 15u, max_Hq = 32u, max_splits = 64u;
+            std::vector<uint16_t> h_q((size_t)max_T * max_Hq * HD);
+            std::vector<uint16_t> h_g((size_t)max_T * max_Hq * HD);
+            for (size_t i = 0; i < h_q.size(); ++i) {
+                h_q[i] = f32_to_bf16(fdist(rng));
+                h_g[i] = f32_to_bf16(gdist(rng));
+            }
+            auto bq = g_ctx.buf(h_q.size() * 2u, h_q.data());
+            auto bg = g_ctx.buf(h_g.size() * 2u, h_g.data());
+            auto bo_ref = g_ctx.buf(h_q.size() * 2u);
+            auto bo_got = g_ctx.buf(h_q.size() * 2u);
+            auto bpml = g_ctx.buf((size_t)max_T * max_Hq * max_splits * sizeof(float) * 2u);
+            auto bpo = g_ctx.buf((size_t)max_T * max_Hq * max_splits * HD * sizeof(float));
+
+            for (uint32_t Hq : hq_cases) {
+                for (const auto& pc : pos_cases) {
+                    const uint64_t slot_stride = (uint64_t)pc.kv_cap * Hkv * HD;
+                    for (uint32_t T : t_cases) {
+                        if (pc.start_pos + T > pc.kv_cap && pc.sw == 0u) continue;
+                        // Reference legacy decode attention
+                        MgAttnParams ap{T, pc.start_pos, Hq, Hkv, HD, pc.kv_cap, pc.sw, 0u, slot_stride};
+                        {
+                            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:p_attn_d];
+                            [enc setBuffer:bq offset:0 atIndex:0];
+                            [enc setBuffer:bg offset:0 atIndex:1];
+                            [enc setBuffer:bk offset:0 atIndex:2];
+                            [enc setBuffer:bv offset:0 atIndex:3];
+                            [enc setBuffer:bo_ref offset:0 atIndex:4];
+                            [enc setBytes:&ap length:sizeof(ap) atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            [enc endEncoding];
+                            EXPECT_TRUE(g_ctx.run_cb(cb));
+                        }
+                        const size_t n_out = (size_t)T * Hq * HD;
+                        const uint16_t* ref_u = (const uint16_t*)bo_ref.contents;
+                        for (uint32_t sp : sp_cases) {
+                            MgAttnSplitKvParams spkp{
+                                slot_stride, T, pc.start_pos, Hq, Hkv, HD, pc.kv_cap, pc.sw, 0u, sp, 0u
+                            };
+                            const uint32_t hg = (Hq + 3u) / 4u;
+                            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:p_skv];
+                            [enc setBuffer:bq offset:0 atIndex:0];
+                            [enc setBuffer:bk offset:0 atIndex:1];
+                            [enc setBuffer:bv offset:0 atIndex:2];
+                            [enc setBuffer:bpml offset:0 atIndex:3];
+                            [enc setBuffer:bpo offset:0 atIndex:4];
+                            [enc setBytes:&spkp length:sizeof(spkp) atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake(hg, T, sp)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            [enc setComputePipelineState:p_red];
+                            [enc setBuffer:bpml offset:0 atIndex:0];
+                            [enc setBuffer:bpo offset:0 atIndex:1];
+                            [enc setBuffer:bg offset:0 atIndex:2];
+                            [enc setBuffer:bo_got offset:0 atIndex:3];
+                            [enc setBytes:&spkp length:sizeof(spkp) atIndex:4];
+                            [enc dispatchThreadgroups:MTLSizeMake(hg, T, 1)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            [enc endEncoding];
+                            EXPECT_TRUE(g_ctx.run_cb(cb));
+                            const uint16_t* got_u = (const uint16_t*)bo_got.contents;
+                            float max_abs = 0.0f;
+                            for (size_t i = 0; i < n_out; ++i) {
+                                float r = bf16_to_f32(ref_u[i]);
+                                float g = bf16_to_f32(got_u[i]);
+                                EXPECT_TRUE(std::isfinite(r) && std::isfinite(g));
+                                max_abs = std::max(max_abs, std::fabs(g - r));
+                            }
+                            EXPECT_TRUE(max_abs < 2e-3f);
+                        }
+                    }
+                }
+            }
+        });
         run_test("nemochonk_wide_residual_parity", []() {
             auto p_emb = g_ctx.pso("nc_embed_broadcast");
             auto p_wr = g_ctx.pso("nc_wide_residual_write");

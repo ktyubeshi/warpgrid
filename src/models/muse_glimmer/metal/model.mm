@@ -125,6 +125,21 @@ struct MgAttnParams {
     uint64_t slot_stride;
 };
 
+struct MgAttnSplitKvParams {
+    uint64_t slot_stride;
+    uint32_t T;
+    uint32_t start_pos;
+    uint32_t Hq;
+    uint32_t Hkv;
+    uint32_t HD;
+    uint32_t kv_cap;
+    uint32_t sliding_window;
+    uint32_t slot_id;
+    uint32_t num_splits;
+    uint32_t pad0;
+};
+static_assert(sizeof(MgAttnSplitKvParams) == 48, "MgAttnSplitKvParams layout");
+
 struct MgLmHeadParams {
     uint32_t M;
     uint32_t V;
@@ -221,6 +236,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_qk = nil;
     id<MTLComputePipelineState> p_qk_b = nil;
     id<MTLComputePipelineState> p_attn_d = nil;
+    id<MTLComputePipelineState> p_attn_d_splitkv = nil;
+    id<MTLComputePipelineState> p_attn_d_reduce = nil;
     id<MTLComputePipelineState> p_attn_b = nil;
     id<MTLComputePipelineState> p_attn_p = nil;
     id<MTLComputePipelineState> p_lm1 = nil;
@@ -252,6 +269,8 @@ struct MuseGlimmerModel::Impl {
     size_t d_w_deq_cap = 0;
     id<MTLBuffer> d_splitk_buf = nil;
     size_t d_splitk_cap = 0;
+    id<MTLBuffer> d_attn_part_ml = nil;
+    id<MTLBuffer> d_attn_part_o = nil;
     id<MTLBuffer> d_slots = nil;
     id<MTLBuffer> d_positions = nil;
     id<MTLBuffer> d_hidden = nil;
@@ -371,12 +390,19 @@ struct MuseGlimmerModel::Impl {
         Count = 7
     };
     static constexpr size_t kMBucketCount = 14u;
+    static constexpr uint32_t kMaxAttnDecodeT = 16u;
+    static constexpr uint32_t kMaxAttnSplits = 64u;
     uint32_t linear_multi_m_max = 3u;
+    int attn_split_kv_mode = -1;
     bool trace_dispatch = false;
     bool trace_printed = false;
     uint64_t linear_path_m[(size_t)LinearPath::Count][kMBucketCount] = {};
     uint64_t linear_caller_path[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
     uint64_t linear_caller_m8[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
+    uint64_t attn_decode_legacy_calls = 0;
+    uint64_t attn_decode_splitkv_calls = 0;
+    uint32_t attn_decode_splits_min = 0;
+    uint32_t attn_decode_splits_max = 0;
     uint64_t verify_calls = 0;
     uint64_t verify_L_hist[18] = {};
     double verify_wall_ms = 0.0;
@@ -395,6 +421,10 @@ struct MuseGlimmerModel::Impl {
         std::memset(linear_path_m, 0, sizeof(linear_path_m));
         std::memset(linear_caller_path, 0, sizeof(linear_caller_path));
         std::memset(linear_caller_m8, 0, sizeof(linear_caller_m8));
+        attn_decode_legacy_calls = 0;
+        attn_decode_splitkv_calls = 0;
+        attn_decode_splits_min = 0;
+        attn_decode_splits_max = 0;
         verify_calls = 0;
         std::memset(verify_L_hist, 0, sizeof(verify_L_hist));
         verify_wall_ms = 0.0;
@@ -465,6 +495,12 @@ struct MuseGlimmerModel::Impl {
                 }
             }
             fprintf(stderr, "\n");
+        }
+        if (attn_decode_legacy_calls > 0 || attn_decode_splitkv_calls > 0) {
+            fprintf(stderr, "[mg-trace] attn_decode: legacy=%llu splitkv=%llu splits_range=[%u..%u]\n",
+                    (unsigned long long)attn_decode_legacy_calls,
+                    (unsigned long long)attn_decode_splitkv_calls,
+                    attn_decode_splits_min, attn_decode_splits_max);
         }
     }
 
@@ -850,6 +886,79 @@ struct MuseGlimmerModel::Impl {
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
+    uint32_t choose_attn_splits(uint32_t eff_kv, uint32_t T, uint32_t Hq, uint32_t HD) const {
+        if (attn_split_kv_mode == 0 || T == 0u || T >= kMaxAttnDecodeT || Hq == 0u || HD != 128u ||
+            p_attn_d_splitkv == nil || p_attn_d_reduce == nil ||
+            d_attn_part_ml == nil || d_attn_part_o == nil) {
+            return 1u;
+        }
+        if (attn_split_kv_mode >= 2) {
+            return (uint32_t)std::min<int>(attn_split_kv_mode, (int)kMaxAttnSplits);
+        }
+        // Calibrated on M3 Ultra (Apple9, 80 GPU cores; Suite C microbenchmark)
+        if (eff_kv < 128u) return 1u;
+        if (T == 1u) {
+            if (eff_kv < 256u) return 8u;
+            if (eff_kv < 1024u) return 16u;
+            if (eff_kv < 4096u) return 32u;
+            return 64u;
+        } else {
+            if (eff_kv < 400u) return 8u;
+            if (eff_kv < 4096u) return 16u;
+            if (eff_kv < 16384u) return 32u;
+            return 64u;
+        }
+    }
+
+    void encode_decode_attn(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights& lw,
+                            const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
+                            uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD) {
+        const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
+        const uint32_t max_pos = start_pos + (T > 0u ? T - 1u : 0u);
+        const uint32_t eff_kv = (sw > 0u && max_pos >= sw) ? sw : (max_pos + 1u);
+        const uint32_t splits = choose_attn_splits(eff_kv, T, Hq, HD);
+        if (splits > 1u) {
+            if (trace_dispatch) {
+                attn_decode_splitkv_calls++;
+                if (attn_decode_splits_min == 0u || splits < attn_decode_splits_min) attn_decode_splits_min = splits;
+                if (splits > attn_decode_splits_max) attn_decode_splits_max = splits;
+            }
+            MgAttnSplitKvParams spkp{
+                lw.slot_stride, T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, splits, 0u
+            };
+            const uint32_t hg = (Hq + 3u) / 4u;
+            [enc setComputePipelineState:p_attn_d_splitkv];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:lw.k_cache offset:0 atIndex:1];
+            [enc setBuffer:lw.v_cache offset:0 atIndex:2];
+            [enc setBuffer:d_attn_part_ml offset:0 atIndex:3];
+            [enc setBuffer:d_attn_part_o offset:0 atIndex:4];
+            [enc setBytes:&spkp length:sizeof(spkp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(hg, T, splits)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [enc setComputePipelineState:p_attn_d_reduce];
+            [enc setBuffer:d_attn_part_ml offset:0 atIndex:0];
+            [enc setBuffer:d_attn_part_o offset:0 atIndex:1];
+            [enc setBuffer:d_gate offset:0 atIndex:2];
+            [enc setBuffer:d_attn_out offset:0 atIndex:3];
+            [enc setBytes:&spkp length:sizeof(spkp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(hg, T, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            if (trace_dispatch) attn_decode_legacy_calls++;
+            MgAttnParams attnp{T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, lw.slot_stride};
+            [enc setComputePipelineState:p_attn_d];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:d_gate offset:0 atIndex:1];
+            [enc setBuffer:lw.k_cache offset:0 atIndex:2];
+            [enc setBuffer:lw.v_cache offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    }
+
     void run_forward_single_slot(const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                  uint32_t slot_id, bool all_logits, bool do_argmax, bool do_prof,
                                  uint32_t aux_row_offset = 0u) {
@@ -901,12 +1010,12 @@ struct MuseGlimmerModel::Impl {
                     [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
                     [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                    MgAttnParams attnp{
-                        T, start_pos, Hq, Hkv, HD, lw.kv_cap,
-                        lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u,
-                        slot_id, lw.slot_stride
-                    };
                     if (T >= 16u && HD == 128u) {
+                        MgAttnParams attnp{
+                            T, start_pos, Hq, Hkv, HD, lw.kv_cap,
+                            lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u,
+                            slot_id, lw.slot_stride
+                        };
                         [enc setComputePipelineState:p_attn_p];
                         [enc setBuffer:d_q offset:0 atIndex:0];
                         [enc setBuffer:d_gate offset:0 atIndex:1];
@@ -917,15 +1026,7 @@ struct MuseGlimmerModel::Impl {
                         [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1)
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                     } else {
-                        [enc setComputePipelineState:p_attn_d];
-                        [enc setBuffer:d_q offset:0 atIndex:0];
-                        [enc setBuffer:d_gate offset:0 atIndex:1];
-                        [enc setBuffer:lw.k_cache offset:0 atIndex:2];
-                        [enc setBuffer:lw.v_cache offset:0 atIndex:3];
-                        [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                        [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
-                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        encode_decode_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
                     }
 
                     encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj);
@@ -1068,12 +1169,12 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
-                MgAttnParams attnp{
-                    T, start_pos, Hq, Hkv, HD, lw.kv_cap,
-                    lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u,
-                    slot_id, lw.slot_stride
-                };
                 if (T >= 16u && HD == 128u) {
+                    MgAttnParams attnp{
+                        T, start_pos, Hq, Hkv, HD, lw.kv_cap,
+                        lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u,
+                        slot_id, lw.slot_stride
+                    };
                     [enc setComputePipelineState:p_attn_p];
                     [enc setBuffer:d_q offset:0 atIndex:0];
                     [enc setBuffer:d_gate offset:0 atIndex:1];
@@ -1084,15 +1185,7 @@ struct MuseGlimmerModel::Impl {
                     [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 } else {
-                    [enc setComputePipelineState:p_attn_d];
-                    [enc setBuffer:d_q offset:0 atIndex:0];
-                    [enc setBuffer:d_gate offset:0 atIndex:1];
-                    [enc setBuffer:lw.k_cache offset:0 atIndex:2];
-                    [enc setBuffer:lw.v_cache offset:0 atIndex:3];
-                    [enc setBuffer:d_attn_out offset:0 atIndex:4];
-                    [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1)
-                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    encode_decode_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
                 }
             });
             run_timed(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc) {
@@ -1344,6 +1437,33 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             impl_->linear_multi_m_max = (uint32_t)v;
         }
     }
+    impl_->attn_split_kv_mode = -1;
+    if (const char* aev = std::getenv("WARPGRID_MG_ATTN_SPLIT_KV"); aev && aev[0] != '\0') {
+        if (std::strcmp(aev, "auto") == 0) {
+            impl_->attn_split_kv_mode = -1;
+        } else if (std::strcmp(aev, "off") == 0) {
+            impl_->attn_split_kv_mode = 0;
+        } else {
+            errno = 0;
+            char* end = nullptr;
+            const bool bad_prefix = (std::isspace((unsigned char)aev[0]) != 0);
+            long v = bad_prefix ? -1L : std::strtol(aev, &end, 10);
+            if (bad_prefix || end == aev || *end != '\0' || errno != 0 || v < 0L) {
+                fprintf(stderr,
+                        "[warpgrid] Warning: invalid WARPGRID_MG_ATTN_SPLIT_KV='%s'; keeping default auto\n",
+                        aev);
+            } else if (v <= 1L) {
+                impl_->attn_split_kv_mode = 0;
+            } else if (v > (long)Impl::kMaxAttnSplits) {
+                fprintf(stderr,
+                        "[warpgrid] Warning: WARPGRID_MG_ATTN_SPLIT_KV=%ld > %u; clamping to %u\n",
+                        v, Impl::kMaxAttnSplits, Impl::kMaxAttnSplits);
+                impl_->attn_split_kv_mode = (int)Impl::kMaxAttnSplits;
+            } else {
+                impl_->attn_split_kv_mode = (int)v;
+            }
+        }
+    }
     if (const char* tev = std::getenv("WARPGRID_MG_TRACE_DISPATCH")) {
         impl_->trace_dispatch = (std::strcmp(tev, "1") == 0);
     } else {
@@ -1410,6 +1530,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_qk = impl_->make_pso("mg_qk_norm_rope_kv_write");
     impl_->p_qk_b = impl_->make_pso("mg_qk_norm_rope_kv_write_batch");
     impl_->p_attn_d = impl_->make_pso("mg_attn_gated_decode");
+    impl_->p_attn_d_splitkv = impl_->make_pso("mg_attn_gated_decode_splitkv");
+    impl_->p_attn_d_reduce = impl_->make_pso("mg_attn_gated_decode_reduce");
     impl_->p_attn_b = impl_->make_pso("mg_attn_gated_batch");
     impl_->p_attn_p = impl_->make_pso("mg_attn_gated_prefill");
     impl_->p_lm_mpp32 = impl_->make_pso("mg_nvfp4_lm_head_mpp32");
@@ -1435,9 +1557,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 opt_summary += ')';
             }
         }
+        std::string splitkv_str = (impl_->attn_split_kv_mode == -1) ? "auto"
+                                : (impl_->attn_split_kv_mode == 0) ? "off"
+                                : std::to_string(impl_->attn_split_kv_mode);
         fprintf(stderr,
-                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u trace=%d optional=[%s]\n",
-                precompiled, impl_->linear_multi_m_max, impl_->trace_dispatch ? 1 : 0, opt_summary.c_str());
+                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s trace=%d optional=[%s]\n",
+                precompiled, impl_->linear_multi_m_max, splitkv_str.c_str(),
+                impl_->trace_dispatch ? 1 : 0, opt_summary.c_str());
     }
 
     st.open(model_dir);
@@ -1507,6 +1633,12 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->d_mlp_up = impl_->alloc_private(max_T * (size_t)I * 2u);
     impl_->d_mlp_act = impl_->alloc_private(max_T * (size_t)I * 2u);
     impl_->d_logits_f32 = impl_->alloc_shared(max_L * (size_t)cfg.vocab_size * sizeof(float));
+    if (cfg.head_dim == 128 && cfg.num_attention_heads > 0) {
+        const size_t n_ml = (size_t)Impl::kMaxAttnDecodeT * (size_t)cfg.num_attention_heads *
+                            (size_t)Impl::kMaxAttnSplits;
+        impl_->d_attn_part_ml = impl_->alloc_private(n_ml * sizeof(float) * 2u);
+        impl_->d_attn_part_o = impl_->alloc_private(n_ml * 128u * sizeof(float));
+    }
 
     impl_->slot_ngram_hist.assign((size_t)max_slots, {});
     impl_->slot_ngram_gate.assign((size_t)max_slots, {});
