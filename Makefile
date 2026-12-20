@@ -79,8 +79,8 @@ $(TARGET): src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/mo
 tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
-tests/test_metal_kernels: tests/test_metal_kernels.mm src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
-	$(CXX) $(OBJCXXFLAGS) tests/test_metal_kernels.mm -o tests/test_metal_kernels $(LDFLAGS)
+tests/test_metal_kernels: tests/test_metal_kernels.mm src/models/muse_glimmer/metal/model.o src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
+	$(CXX) $(OBJCXXFLAGS) tests/test_metal_kernels.mm src/models/muse_glimmer/metal/model.o -o tests/test_metal_kernels $(LDFLAGS)
 
 test: tests/test_host tests/test_metal_kernels
 	./tests/test_host

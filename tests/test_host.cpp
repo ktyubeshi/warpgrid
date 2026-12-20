@@ -27086,6 +27086,50 @@ int main(int argc, char** argv) {
 
         fs::remove_all(base, ec);
     });
+    run_test("muse_glimmer_system_boundary_checkpoint", []() {
+        auto make_msg = [](const std::string& role, const std::string& content) {
+            json::Value m;
+            m.type = json::Value::Object;
+            m["role"] = json::Value{json::Value::String, false, 0, role};
+            m["content"] = json::Value{json::Value::String, false, 0, content};
+            return m;
+        };
+        auto make_req = [&](std::vector<json::Value> msgs, bool with_tools) {
+            json::Value req;
+            req.type = json::Value::Object;
+            req["messages"] = json::Value{json::Value::Array, false, 0, ""};
+            req["messages"].arr = std::move(msgs);
+            if (with_tools) {
+                json::Value tool = json::parse(
+                    R"({"type":"function","function":{"name":"read","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}})");
+                req["tools"] = json::Value{json::Value::Array, false, 0, ""};
+                req["tools"].arr.push_back(std::move(tool));
+            }
+            return req;
+        };
+        // Single system + tools -> opening block emits 1 <|eot|>
+        auto r1 = make_req({make_msg("system", "sys"), make_msg("user", "hi")}, true);
+        EXPECT_EQ(ink::muse_glimmer_leading_system_message_count(r1), 1);
+        // System + developer + user -> opening block + 1 developer <|eot|> = 2
+        auto r2 = make_req({make_msg("system", "sys"), make_msg("developer", "dev"), make_msg("user", "hi")}, true);
+        EXPECT_EQ(ink::muse_glimmer_leading_system_message_count(r2), 2);
+        // System + two consecutive developer messages -> render_muse_glimmer_segments emits <|eot|> for each = 3
+        auto r3 = make_req({make_msg("system", "sys"), make_msg("developer", "d1"), make_msg("developer", "d2"), make_msg("user", "hi")}, false);
+        EXPECT_EQ(ink::muse_glimmer_leading_system_message_count(r3), 3);
+        // User-only + tools -> opening system/tools block = 1
+        auto r4 = make_req({make_msg("user", "hi")}, true);
+        EXPECT_EQ(ink::muse_glimmer_leading_system_message_count(r4), 1);
+
+        // Verify find_system_boundary_checkpoint selects exact block-aligned <|eot|> boundary
+        const int32_t EOT = 200008;
+        std::vector<int32_t> toks(320, 7);
+        toks[139] = EOT;  // end of opening system+tools (140 tokens -> aligned 128)
+        toks[219] = EOT;  // end of developer AGENTS.md (220 tokens -> aligned 192)
+        toks[310] = EOT;  // end of user message
+        EXPECT_EQ(ink::find_system_boundary_checkpoint(toks, EOT, ink::muse_glimmer_leading_system_message_count(r1)), 128);
+        EXPECT_EQ(ink::find_system_boundary_checkpoint(toks, EOT, ink::muse_glimmer_leading_system_message_count(r2)), 192);
+        EXPECT_EQ(ink::find_system_boundary_checkpoint(toks, EOT, ink::muse_glimmer_leading_system_message_count(r3)), 0);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

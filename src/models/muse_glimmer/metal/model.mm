@@ -441,11 +441,33 @@ struct MuseGlimmerModel::Impl {
     static constexpr size_t kMBucketCount = 14u;
     static constexpr uint32_t kMaxAttnDecodeT = 16u;
     static constexpr uint32_t kMaxAttnSplits = 64u;
+    static constexpr int kMaxPrefixSnapshots = 64;
+    static constexpr int kAutoPrefixSnapshots = 16;
     uint32_t linear_multi_m_max = 3u;
     int attn_split_kv_mode = -1;
     int sg8_mode = -1;
+    int prefix_snaps_mode = -1;
     bool trace_dispatch = false;
     bool trace_printed = false;
+    std::vector<int> full_layer_ids;
+    std::vector<int> swa_layer_ids;
+    std::vector<id<MTLBuffer>> kv_pool_k;
+    std::vector<id<MTLBuffer>> kv_pool_v;
+    struct BoundarySnapshot {
+        int pos = 0;
+        bool valid = false;
+        bool df2_valid = false;
+        std::vector<id<MTLBuffer>> swa_k;
+        std::vector<id<MTLBuffer>> swa_v;
+        std::vector<id<MTLBuffer>> df2_k;
+        std::vector<id<MTLBuffer>> df2_v;
+    };
+    std::vector<BoundarySnapshot> snapshots;
+    std::vector<std::vector<int32_t>> slot_block_table;
+    std::vector<int> slot_prefilled_pos;
+    std::vector<int> slot_saved_blocks;
+    uint64_t snapshot_save_calls = 0;
+    uint64_t snapshot_restore_calls = 0;
     uint64_t linear_path_m[(size_t)LinearPath::Count][kMBucketCount] = {};
     uint64_t linear_caller_path[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
     uint64_t linear_caller_m8[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
@@ -484,6 +506,8 @@ struct MuseGlimmerModel::Impl {
         verify_calls = 0;
         std::memset(verify_L_hist, 0, sizeof(verify_L_hist));
         verify_wall_ms = 0.0;
+        snapshot_save_calls = 0;
+        snapshot_restore_calls = 0;
     }
 
     void record_linear_trace(LinearCaller caller, LinearPath path, uint32_t M) {
@@ -500,7 +524,7 @@ struct MuseGlimmerModel::Impl {
         for (size_t p = 0; p < (size_t)LinearPath::Count; ++p) {
             for (size_t b = 0; b < kMBucketCount; ++b) total_linear += linear_path_m[p][b];
         }
-        if (total_linear == 0 && verify_calls == 0) return;
+        if (total_linear == 0 && verify_calls == 0 && (snapshot_save_calls + snapshot_restore_calls) == 0) return;
         trace_printed = true;
         static const char* kPathNames[(size_t)LinearPath::Count] = {
             "Gemv1", "MultiM", "Mpp16", "Mpp16SplitK", "Mpp32", "DeqBf16Mpp128", "Mpp128", "Sg8", "Sg8SplitK"
@@ -563,6 +587,11 @@ struct MuseGlimmerModel::Impl {
                     (unsigned long long)qkvg_sg8_calls,
                     (unsigned long long)gate_up_sg8_calls,
                     (unsigned long long)lm_head_sg8_calls);
+        }
+        if (snapshot_save_calls > 0 || snapshot_restore_calls > 0) {
+            fprintf(stderr, "[mg-trace] prefix_snapshots saves=%llu restores=%llu\n",
+                    (unsigned long long)snapshot_save_calls,
+                    (unsigned long long)snapshot_restore_calls);
         }
     }
 
@@ -1693,6 +1722,33 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             }
         }
     }
+    impl_->prefix_snaps_mode = -1;
+    if (const char* pev = std::getenv("WARPGRID_MG_PREFIX_SNAPS"); pev && pev[0] != '\0') {
+        if (std::strcmp(pev, "auto") == 0) {
+            impl_->prefix_snaps_mode = -1;
+        } else if (std::strcmp(pev, "off") == 0) {
+            impl_->prefix_snaps_mode = 0;
+        } else {
+            errno = 0;
+            char* end = nullptr;
+            const bool bad_prefix = (std::isspace((unsigned char)pev[0]) != 0);
+            long v = bad_prefix ? -1L : std::strtol(pev, &end, 10);
+            if (bad_prefix || end == pev || *end != '\0' || errno != 0 || v < 0L) {
+                fprintf(stderr,
+                        "[warpgrid] Warning: invalid WARPGRID_MG_PREFIX_SNAPS='%s'; keeping default auto\n",
+                        pev);
+            } else if (v == 0L) {
+                impl_->prefix_snaps_mode = 0;
+            } else if (v > (long)Impl::kMaxPrefixSnapshots) {
+                fprintf(stderr,
+                        "[warpgrid] Warning: WARPGRID_MG_PREFIX_SNAPS=%ld > %d; clamping to %d\n",
+                        v, Impl::kMaxPrefixSnapshots, Impl::kMaxPrefixSnapshots);
+                impl_->prefix_snaps_mode = Impl::kMaxPrefixSnapshots;
+            } else {
+                impl_->prefix_snaps_mode = (int)v;
+            }
+        }
+    }
     if (const char* tev = std::getenv("WARPGRID_MG_TRACE_DISPATCH")) {
         impl_->trace_dispatch = (std::strcmp(tev, "1") == 0);
     } else {
@@ -1808,10 +1864,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         std::string sg8_str = (impl_->sg8_mode == -1) ? "auto"
                             : (impl_->sg8_mode == 0) ? "off"
                             : std::to_string(impl_->sg8_mode);
+        std::string psnaps_str = (impl_->prefix_snaps_mode == -1) ? "auto"
+                               : (impl_->prefix_snaps_mode == 0) ? "off"
+                               : std::to_string(impl_->prefix_snaps_mode);
         fprintf(stderr,
-                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s sg8_verify=%s trace=%d optional=[%s]\n",
+                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s sg8_verify=%s trace=%d prefix_snaps=%s optional=[%s]\n",
                 precompiled, impl_->linear_multi_m_max, splitkv_str.c_str(), sg8_str.c_str(),
-                impl_->trace_dispatch ? 1 : 0, opt_summary.c_str());
+                impl_->trace_dispatch ? 1 : 0, psnaps_str.c_str(), opt_summary.c_str());
     }
 
     st.open(model_dir);
@@ -1830,10 +1889,14 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->final_norm = impl_->load_bf16(st, lm_prefix + ".norm.weight");
 
     impl_->layers.resize((size_t)cfg.num_hidden_layers);
+    impl_->full_layer_ids.clear();
+    impl_->swa_layer_ids.clear();
     impl_->kv_bytes_total = 0;
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         auto& lw = impl_->layers[(size_t)l];
         lw.is_sliding = cfg.is_sliding(l);
+        if (lw.is_sliding) impl_->swa_layer_ids.push_back(l);
+        else impl_->full_layer_ids.push_back(l);
         lw.rope_theta = cfg.rope_theta_for_layer(l);
         lw.kv_cap = lw.is_sliding
                         ? (uint32_t)std::min(max_seq_len, cfg.sliding_window + std::max(max_batch_tokens, 16))
@@ -1894,6 +1957,12 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->slot_ngram_gate.assign((size_t)max_slots, {});
     impl_->slot_ngram_pre_verify_len.assign((size_t)max_slots, 0);
     impl_->df2_precommitted_len.assign((size_t)max_slots, 0);
+    impl_->slot_block_table.assign((size_t)max_slots, {});
+    impl_->slot_prefilled_pos.assign((size_t)max_slots, 0);
+    impl_->slot_saved_blocks.assign((size_t)max_slots, 0);
+    impl_->kv_pool_k.clear();
+    impl_->kv_pool_v.clear();
+    impl_->snapshots.clear();
 
     if (!dflash2_dir.empty()) {
         std::ifstream cf(dflash2_dir + "/config.json");
@@ -2032,6 +2101,115 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 impl_->df2_num_layers, impl_->df2_block, impl_->df2_mask_id, n_taps, impl_->df2_window, draft_k);
     }
 
+    {
+        const int blocks_per_seq = std::max(1, (max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
+        const int min_blocks = max_slots * blocks_per_seq;
+        num_snapshots = 0;
+        num_kv_blocks = min_blocks;
+        if (impl_->prefix_snaps_mode != 0) {
+            size_t swa_snap_bytes = 0;
+            for (int l : impl_->swa_layer_ids) {
+                swa_snap_bytes += 2u * (size_t)impl_->layers[(size_t)l].slot_stride * 2u;
+            }
+            const size_t df2_kv_slice_bytes = impl_->df2_loaded
+                ? (size_t)impl_->df2_kv_cap * (size_t)(impl_->df2_kv_heads * impl_->df2_head_dim) * 2u
+                : 0u;
+            const size_t df2_snap_bytes = impl_->df2_loaded
+                ? (size_t)impl_->df2_num_layers * 2u * df2_kv_slice_bytes
+                : 0u;
+            const size_t one_snap_bytes = swa_snap_bytes + df2_snap_bytes;
+            const size_t blk_kv_bytes = (size_t)kKvBlockSize * (size_t)KVdim * 2u;
+            const size_t one_block_bytes = impl_->full_layer_ids.size() * 2u * blk_kv_bytes;
+
+            const size_t rec_ws = (size_t)[impl_->dev recommendedMaxWorkingSetSize];
+            const size_t base_used = impl_->weight_bytes_total + impl_->kv_bytes_total;
+            const size_t safety_reserve = 2ULL << 30;
+            const size_t free_ws = (rec_ws > base_used + safety_reserve)
+                ? (rec_ws - base_used - safety_reserve) : 0u;
+
+            int req_snaps = 0;
+            int chosen_blocks = min_blocks;
+            if (impl_->prefix_snaps_mode < 0) {
+                const size_t prefix_budget = free_ws / 2u;
+                const size_t min_pool_bytes = (size_t)min_blocks * one_block_bytes;
+                if (prefix_budget >= min_pool_bytes + one_snap_bytes) {
+                    const size_t snap_budget = (prefix_budget - min_pool_bytes) / 2u;
+                    req_snaps = (one_snap_bytes > 0)
+                        ? (int)std::min<size_t>((size_t)Impl::kAutoPrefixSnapshots,
+                                                std::max<size_t>(1u, snap_budget / one_snap_bytes))
+                        : Impl::kAutoPrefixSnapshots;
+                    if ((size_t)req_snaps * one_snap_bytes + min_pool_bytes > prefix_budget) {
+                        req_snaps = (one_snap_bytes > 0)
+                            ? (int)((prefix_budget - min_pool_bytes) / one_snap_bytes) : 0;
+                    }
+                    if (req_snaps > 0) {
+                        const size_t rem_pool = std::min<size_t>(
+                            12ULL << 30, prefix_budget - (size_t)req_snaps * one_snap_bytes);
+                        const int desired_blocks = std::max(max_slots + 4, 8) * blocks_per_seq;
+                        const int cap_blocks = (one_block_bytes > 0)
+                            ? (int)(rem_pool / one_block_bytes) : desired_blocks;
+                        chosen_blocks = std::max(min_blocks, std::min(desired_blocks, cap_blocks));
+                    }
+                }
+            } else {
+                req_snaps = impl_->prefix_snaps_mode;
+                const int desired_blocks = std::max(max_slots + 4, 8) * blocks_per_seq;
+                const size_t snap_total = (size_t)req_snaps * one_snap_bytes;
+                const size_t rem_ws = (free_ws > snap_total)
+                    ? std::min<size_t>(12ULL << 30, (free_ws - snap_total) / 2u) : 0u;
+                const int cap_blocks = (one_block_bytes > 0 && rem_ws > 0)
+                    ? (int)(rem_ws / one_block_bytes) : min_blocks;
+                chosen_blocks = std::max(min_blocks, std::min(desired_blocks, cap_blocks));
+            }
+
+            if (req_snaps > 0) {
+                num_snapshots = req_snaps;
+                num_kv_blocks = chosen_blocks;
+                size_t prefix_bytes = 0;
+                const size_t n_full = impl_->full_layer_ids.size();
+                impl_->kv_pool_k.resize(n_full);
+                impl_->kv_pool_v.resize(n_full);
+                const size_t pool_layer_bytes = (size_t)num_kv_blocks * blk_kv_bytes;
+                for (size_t fi = 0; fi < n_full; ++fi) {
+                    impl_->kv_pool_k[fi] = impl_->alloc_private(pool_layer_bytes);
+                    impl_->kv_pool_v[fi] = impl_->alloc_private(pool_layer_bytes);
+                    prefix_bytes += pool_layer_bytes * 2u;
+                }
+                const size_t n_swa = impl_->swa_layer_ids.size();
+                impl_->snapshots.resize((size_t)num_snapshots);
+                for (int s = 0; s < num_snapshots; ++s) {
+                    auto& sn = impl_->snapshots[(size_t)s];
+                    sn.pos = 0;
+                    sn.valid = false;
+                    sn.df2_valid = false;
+                    sn.swa_k.resize(n_swa);
+                    sn.swa_v.resize(n_swa);
+                    for (size_t si = 0; si < n_swa; ++si) {
+                        const auto& lw = impl_->layers[(size_t)impl_->swa_layer_ids[si]];
+                        const size_t swa_bytes = (size_t)lw.slot_stride * 2u;
+                        sn.swa_k[si] = impl_->alloc_private(swa_bytes);
+                        sn.swa_v[si] = impl_->alloc_private(swa_bytes);
+                        prefix_bytes += swa_bytes * 2u;
+                    }
+                    if (impl_->df2_loaded) {
+                        sn.df2_k.resize((size_t)impl_->df2_num_layers);
+                        sn.df2_v.resize((size_t)impl_->df2_num_layers);
+                        for (int l = 0; l < impl_->df2_num_layers; ++l) {
+                            sn.df2_k[(size_t)l] = impl_->alloc_private(df2_kv_slice_bytes);
+                            sn.df2_v[(size_t)l] = impl_->alloc_private(df2_kv_slice_bytes);
+                            prefix_bytes += df2_kv_slice_bytes * 2u;
+                        }
+                    }
+                }
+                impl_->kv_bytes_total += prefix_bytes;
+                fprintf(stderr,
+                        "[warpgrid] MuseGlimmer RadixPrefixCache: snapshots=%d, kv_blocks=%d (%d tok, %.2f GiB)\n",
+                        num_snapshots, num_kv_blocks, num_kv_blocks * kKvBlockSize,
+                        (double)prefix_bytes / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+    }
+
     impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
             "[warpgrid] MuseGlimmer Metal 4.0 loaded on %s: %d layers (%d sliding/%d full), D=%u, I=%u, "
@@ -2064,7 +2242,12 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots) return;
     impl_->slot_ngram_hist[(size_t)slot_id].clear();
     impl_->slot_ngram_gate[(size_t)slot_id] = NgramGateState{};
+    impl_->slot_ngram_pre_verify_len[(size_t)slot_id] = 0;
     impl_->df2_precommitted_len[(size_t)slot_id] = 0;
+    if ((size_t)slot_id < impl_->slot_prefilled_pos.size()) {
+        impl_->slot_prefilled_pos[(size_t)slot_id] = 0;
+        impl_->slot_saved_blocks[(size_t)slot_id] = 0;
+    }
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
@@ -2088,8 +2271,268 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
     }
 }
 
+int MuseGlimmerModel::dspark_kv_cap() const {
+    return impl_->df2_loaded ? impl_->df2_kv_cap : 0;
+}
+
+void MuseGlimmerModel::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
+    if (slot_id < 0 || slot_id >= max_slots) return;
+    if ((size_t)slot_id >= impl_->slot_block_table.size()) return;
+    if (blocks && num_blocks > 0) {
+        impl_->slot_block_table[(size_t)slot_id].assign(blocks, blocks + num_blocks);
+    } else {
+        impl_->slot_block_table[(size_t)slot_id].clear();
+    }
+}
+
+void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || impl_->kv_pool_k.empty()) return;
+    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
+    if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return;
+
+    auto& sn = impl_->snapshots[(size_t)snap_id];
+    sn.valid = false;
+    sn.df2_valid = false;
+    sn.pos = 0;
+
+    const auto& blk_tbl = impl_->slot_block_table[(size_t)slot_id];
+    const int n_blocks = std::min(impl_->slot_prefilled_pos[(size_t)slot_id] / kKvBlockSize, (int)blk_tbl.size());
+    if (n_blocks <= 0) return;
+
+    const size_t KVdim = (size_t)(cfg.num_key_value_heads * cfg.head_dim);
+    const size_t blk_kv_bytes = (size_t)kKvBlockSize * KVdim * 2u;
+    const size_t n_full = impl_->full_layer_ids.size();
+    const size_t n_swa = impl_->swa_layer_ids.size();
+    const int start_blk = std::max(0, impl_->slot_saved_blocks[(size_t)slot_id]);
+
+    for (int b = start_blk; b < n_blocks; ++b) {
+        const int32_t phys = blk_tbl[(size_t)b];
+        if (phys < 0 || phys >= num_kv_blocks) return;
+        for (size_t fi = 0; fi < n_full; ++fi) {
+            const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
+            const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
+            const size_t slot_off = (size_t)slot_id * slot_bytes;
+            const size_t blk_off = (size_t)b * blk_kv_bytes;
+            const size_t pool_off = (size_t)phys * blk_kv_bytes;
+            if (blk_off + blk_kv_bytes > slot_bytes ||
+                slot_off + blk_off + blk_kv_bytes > lw.k_cache.length ||
+                slot_off + blk_off + blk_kv_bytes > lw.v_cache.length ||
+                pool_off + blk_kv_bytes > impl_->kv_pool_k[fi].length ||
+                pool_off + blk_kv_bytes > impl_->kv_pool_v[fi].length) {
+                return;
+            }
+        }
+    }
+    for (size_t si = 0; si < n_swa; ++si) {
+        const auto& lw = impl_->layers[(size_t)impl_->swa_layer_ids[si]];
+        const size_t swa_bytes = (size_t)lw.slot_stride * 2u;
+        const size_t slot_off = (size_t)slot_id * swa_bytes;
+        if (slot_off + swa_bytes > lw.k_cache.length ||
+            slot_off + swa_bytes > lw.v_cache.length ||
+            swa_bytes > sn.swa_k[si].length ||
+            swa_bytes > sn.swa_v[si].length) {
+            return;
+        }
+    }
+    const bool has_df2 = impl_->df2_loaded && !sn.df2_k.empty() && !sn.df2_v.empty();
+    const size_t df2_kv_bytes = has_df2
+        ? (size_t)impl_->df2_kv_cap * (size_t)(impl_->df2_kv_heads * impl_->df2_head_dim) * 2u
+        : 0u;
+    const size_t df2_slot_off = (size_t)slot_id * df2_kv_bytes;
+    if (has_df2) {
+        for (int l = 0; l < impl_->df2_num_layers; ++l) {
+            if (df2_slot_off + df2_kv_bytes > impl_->df2_k_cache[(size_t)l].length ||
+                df2_slot_off + df2_kv_bytes > impl_->df2_v_cache[(size_t)l].length ||
+                df2_kv_bytes > sn.df2_k[(size_t)l].length ||
+                df2_kv_bytes > sn.df2_v[(size_t)l].length) {
+                return;
+            }
+        }
+    }
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        for (int b = start_blk; b < n_blocks; ++b) {
+            const int32_t phys = blk_tbl[(size_t)b];
+            const size_t blk_off = (size_t)b * blk_kv_bytes;
+            const size_t pool_off = (size_t)phys * blk_kv_bytes;
+            for (size_t fi = 0; fi < n_full; ++fi) {
+                const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
+                const size_t slot_off = (size_t)slot_id * (size_t)lw.slot_stride * 2u;
+                [blit copyFromBuffer:lw.k_cache sourceOffset:slot_off + blk_off
+                            toBuffer:impl_->kv_pool_k[fi] destinationOffset:pool_off
+                                size:blk_kv_bytes];
+                [blit copyFromBuffer:lw.v_cache sourceOffset:slot_off + blk_off
+                            toBuffer:impl_->kv_pool_v[fi] destinationOffset:pool_off
+                                size:blk_kv_bytes];
+            }
+        }
+        for (size_t si = 0; si < n_swa; ++si) {
+            const auto& lw = impl_->layers[(size_t)impl_->swa_layer_ids[si]];
+            const size_t swa_bytes = (size_t)lw.slot_stride * 2u;
+            const size_t slot_off = (size_t)slot_id * swa_bytes;
+            [blit copyFromBuffer:lw.k_cache sourceOffset:slot_off
+                        toBuffer:sn.swa_k[si] destinationOffset:0
+                            size:swa_bytes];
+            [blit copyFromBuffer:lw.v_cache sourceOffset:slot_off
+                        toBuffer:sn.swa_v[si] destinationOffset:0
+                            size:swa_bytes];
+        }
+        if (has_df2) {
+            for (int l = 0; l < impl_->df2_num_layers; ++l) {
+                [blit copyFromBuffer:impl_->df2_k_cache[(size_t)l] sourceOffset:df2_slot_off
+                            toBuffer:sn.df2_k[(size_t)l] destinationOffset:0
+                                size:df2_kv_bytes];
+                [blit copyFromBuffer:impl_->df2_v_cache[(size_t)l] sourceOffset:df2_slot_off
+                            toBuffer:sn.df2_v[(size_t)l] destinationOffset:0
+                                size:df2_kv_bytes];
+            }
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            throw std::runtime_error(std::string("MuseGlimmer save_boundary_snapshot blit failed: ") +
+                                     (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+        }
+    }
+    impl_->slot_saved_blocks[(size_t)slot_id] = n_blocks;
+    sn.pos = n_blocks * kKvBlockSize;
+    sn.df2_valid = has_df2;
+    sn.valid = true;
+    if (impl_->trace_dispatch) impl_->snapshot_save_calls++;
+}
+
+bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+    if (num_snapshots <= 0 || impl_->kv_pool_k.empty()) return false;
+    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return false;
+
+    const auto& sn = impl_->snapshots[(size_t)snap_id];
+    if (!sn.valid || sn.pos <= 0 || (sn.pos % kKvBlockSize) != 0) return false;
+    const auto& blk_tbl = impl_->slot_block_table[(size_t)slot_id];
+    const int n_blocks = sn.pos / kKvBlockSize;
+    if (n_blocks <= 0 || n_blocks > (int)blk_tbl.size()) return false;
+
+    const size_t KVdim = (size_t)(cfg.num_key_value_heads * cfg.head_dim);
+    const size_t blk_kv_bytes = (size_t)kKvBlockSize * KVdim * 2u;
+    const size_t n_full = impl_->full_layer_ids.size();
+    const size_t n_swa = impl_->swa_layer_ids.size();
+
+    for (int b = 0; b < n_blocks; ++b) {
+        const int32_t phys = blk_tbl[(size_t)b];
+        if (phys < 0 || phys >= num_kv_blocks) return false;
+        for (size_t fi = 0; fi < n_full; ++fi) {
+            const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
+            const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
+            const size_t slot_off = (size_t)slot_id * slot_bytes;
+            const size_t blk_off = (size_t)b * blk_kv_bytes;
+            const size_t pool_off = (size_t)phys * blk_kv_bytes;
+            if (blk_off + blk_kv_bytes > slot_bytes ||
+                slot_off + blk_off + blk_kv_bytes > lw.k_cache.length ||
+                slot_off + blk_off + blk_kv_bytes > lw.v_cache.length ||
+                pool_off + blk_kv_bytes > impl_->kv_pool_k[fi].length ||
+                pool_off + blk_kv_bytes > impl_->kv_pool_v[fi].length) {
+                return false;
+            }
+        }
+    }
+    for (size_t si = 0; si < n_swa; ++si) {
+        const auto& lw = impl_->layers[(size_t)impl_->swa_layer_ids[si]];
+        const size_t swa_bytes = (size_t)lw.slot_stride * 2u;
+        const size_t slot_off = (size_t)slot_id * swa_bytes;
+        if (slot_off + swa_bytes > lw.k_cache.length ||
+            slot_off + swa_bytes > lw.v_cache.length ||
+            swa_bytes > sn.swa_k[si].length ||
+            swa_bytes > sn.swa_v[si].length) {
+            return false;
+        }
+    }
+    const bool restore_df2 = impl_->df2_loaded && sn.df2_valid && !sn.df2_k.empty() && !sn.df2_v.empty();
+    const size_t df2_kv_bytes = restore_df2
+        ? (size_t)impl_->df2_kv_cap * (size_t)(impl_->df2_kv_heads * impl_->df2_head_dim) * 2u
+        : 0u;
+    const size_t df2_slot_off = (size_t)slot_id * df2_kv_bytes;
+    if (restore_df2) {
+        for (int l = 0; l < impl_->df2_num_layers; ++l) {
+            if (df2_slot_off + df2_kv_bytes > impl_->df2_k_cache[(size_t)l].length ||
+                df2_slot_off + df2_kv_bytes > impl_->df2_v_cache[(size_t)l].length ||
+                df2_kv_bytes > sn.df2_k[(size_t)l].length ||
+                df2_kv_bytes > sn.df2_v[(size_t)l].length) {
+                return false;
+            }
+        }
+    }
+
+    @autoreleasepool {
+        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        for (int b = 0; b < n_blocks; ++b) {
+            const int32_t phys = blk_tbl[(size_t)b];
+            const size_t blk_off = (size_t)b * blk_kv_bytes;
+            const size_t pool_off = (size_t)phys * blk_kv_bytes;
+            for (size_t fi = 0; fi < n_full; ++fi) {
+                const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
+                const size_t slot_off = (size_t)slot_id * (size_t)lw.slot_stride * 2u;
+                [blit copyFromBuffer:impl_->kv_pool_k[fi] sourceOffset:pool_off
+                            toBuffer:lw.k_cache destinationOffset:slot_off + blk_off
+                                size:blk_kv_bytes];
+                [blit copyFromBuffer:impl_->kv_pool_v[fi] sourceOffset:pool_off
+                            toBuffer:lw.v_cache destinationOffset:slot_off + blk_off
+                                size:blk_kv_bytes];
+            }
+        }
+        for (size_t si = 0; si < n_swa; ++si) {
+            const auto& lw = impl_->layers[(size_t)impl_->swa_layer_ids[si]];
+            const size_t swa_bytes = (size_t)lw.slot_stride * 2u;
+            const size_t slot_off = (size_t)slot_id * swa_bytes;
+            [blit copyFromBuffer:sn.swa_k[si] sourceOffset:0
+                        toBuffer:lw.k_cache destinationOffset:slot_off
+                            size:swa_bytes];
+            [blit copyFromBuffer:sn.swa_v[si] sourceOffset:0
+                        toBuffer:lw.v_cache destinationOffset:slot_off
+                            size:swa_bytes];
+        }
+        if (restore_df2) {
+            for (int l = 0; l < impl_->df2_num_layers; ++l) {
+                [blit copyFromBuffer:sn.df2_k[(size_t)l] sourceOffset:0
+                            toBuffer:impl_->df2_k_cache[(size_t)l] destinationOffset:df2_slot_off
+                                size:df2_kv_bytes];
+                [blit copyFromBuffer:sn.df2_v[(size_t)l] sourceOffset:0
+                            toBuffer:impl_->df2_v_cache[(size_t)l] destinationOffset:df2_slot_off
+                                size:df2_kv_bytes];
+            }
+        }
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+            return false;
+        }
+    }
+
+    impl_->slot_ngram_hist[(size_t)slot_id].clear();
+    impl_->slot_ngram_gate[(size_t)slot_id] = NgramGateState{};
+    impl_->slot_ngram_pre_verify_len[(size_t)slot_id] = 0;
+    impl_->df2_precommitted_len[(size_t)slot_id] = 0;
+    impl_->slot_prefilled_pos[(size_t)slot_id] = sn.pos;
+    impl_->slot_saved_blocks[(size_t)slot_id] = n_blocks;
+    if (impl_->trace_dispatch) impl_->snapshot_restore_calls++;
+    return true;
+}
+
 int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
     if (T <= 0) return 0;
+    if (slot_id >= 0 && slot_id < max_slots) {
+        if (start_pos == 0) {
+            impl_->slot_prefilled_pos[(size_t)slot_id] = 0;
+            impl_->slot_saved_blocks[(size_t)slot_id] = 0;
+        } else if (start_pos < impl_->slot_prefilled_pos[(size_t)slot_id]) {
+            impl_->slot_saved_blocks[(size_t)slot_id] =
+                std::min(impl_->slot_saved_blocks[(size_t)slot_id], start_pos / kKvBlockSize);
+        }
+    }
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         if (start_pos == 0) {
             impl_->slot_ngram_hist[(size_t)slot_id].clear();
@@ -2116,12 +2559,24 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
         pos += n;
         offset += n;
     }
+    if (slot_id >= 0 && slot_id < max_slots) {
+        impl_->slot_prefilled_pos[(size_t)slot_id] = pos;
+    }
     return reinterpret_cast<const int32_t*>(impl_->d_out_ids.contents)[0];
 }
 
 void MuseGlimmerModel::forward_logits(
     const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
     if (T <= 0) return;
+    if (slot_id >= 0 && slot_id < max_slots) {
+        if (start_pos == 0) {
+            impl_->slot_prefilled_pos[(size_t)slot_id] = 0;
+            impl_->slot_saved_blocks[(size_t)slot_id] = 0;
+        } else if (start_pos < impl_->slot_prefilled_pos[(size_t)slot_id]) {
+            impl_->slot_saved_blocks[(size_t)slot_id] =
+                std::min(impl_->slot_saved_blocks[(size_t)slot_id], start_pos / kKvBlockSize);
+        }
+    }
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         if (start_pos == 0) {
             impl_->slot_ngram_hist[(size_t)slot_id].clear();
@@ -2147,6 +2602,9 @@ void MuseGlimmerModel::forward_logits(
         }
         pos += n;
         offset += n;
+    }
+    if (slot_id >= 0 && slot_id < max_slots) {
+        impl_->slot_prefilled_pos[(size_t)slot_id] = pos;
     }
     h_logits.resize((size_t)cfg.vocab_size);
     std::memcpy(h_logits.data(), impl_->d_logits_f32.contents, (size_t)cfg.vocab_size * sizeof(float));
@@ -2327,7 +2785,7 @@ void MuseGlimmerModel::commit_dspark_context_batch(
 }
 
 bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset) {
-    if (slot_id < 0 || slot_id >= max_slots) return false;
+    if (impl_->df2_loaded || slot_id < 0 || slot_id >= max_slots) return false;
     auto& h = impl_->slot_ngram_hist[(size_t)slot_id];
     if (reset) {
         h.clear();
@@ -2336,7 +2794,7 @@ bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n
     if (toks && n > 0) {
         h.insert(h.end(), toks, toks + n);
     }
-    return (impl_->df2_loaded || spec_ngram) && draft_k > 0;
+    return !impl_->df2_loaded && spec_ngram && draft_k > 0;
 }
 
 int MuseGlimmerModel::try_draft_tokens(

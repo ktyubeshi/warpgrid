@@ -61,6 +61,27 @@ inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int
     }
 }
 
+inline int muse_glimmer_leading_system_message_count(const json::Value& req) noexcept {
+    int eot_count = 1;  // Opening system + tools block always ends with <|eot|>
+    if (!req.contains("messages") || !req["messages"].is_array() || req["messages"].arr.empty()) {
+        return eot_count;
+    }
+    const auto& msgs = req["messages"].arr;
+    size_t start = 0;
+    if (msgs[0].is_object() && msgs[0].contains("role") && msgs[0]["role"].is_string()) {
+        const std::string& r0 = msgs[0]["role"].str;
+        if (r0 == "system" || r0 == "developer") start = 1;
+    }
+    for (size_t i = start; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        if (!m.is_object() || !m.contains("role") || !m["role"].is_string()) break;
+        const std::string& role = m["role"].str;
+        if (role != "system" && role != "developer") break;
+        ++eot_count;  // render_muse_glimmer_segments emits <|eot|> for each additional sys/dev message
+    }
+    return eot_count;
+}
+
 template <typename ModelT>
 class OpenAIServer : public HttpServerBase {
     ModelT& model_;
@@ -1701,6 +1722,8 @@ class OpenAIServer : public HttpServerBase {
             if (cnt > 0) leading_sys_msgs = cnt;
         } else if (tok_.chat_template == Tokenizer::ChatTemplate::Ergo) {
             leading_sys_msgs = ergo_leading_system_message_count(req);
+        } else if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
+            leading_sys_msgs = muse_glimmer_leading_system_message_count(req);
         }
         st->system_checkpoint_pos = find_system_boundary_checkpoint(
             st->prompt_ids, tok_.end_message_id, leading_sys_msgs);

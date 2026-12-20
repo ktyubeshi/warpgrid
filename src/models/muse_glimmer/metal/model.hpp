@@ -65,16 +65,18 @@ public:
     bool supports_ragged_prefill() const { return false; }
     int max_dspark_slots() const { return ((df2.loaded || spec_ngram) && draft_k > 0) ? max_slots : 0; }
     int dspark_swa_window() const { return df2.loaded ? df2.window : 0; }
+    int dspark_kv_cap() const;
+    bool snapshots_include_dspark() const { return df2.loaded; }
     int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
         if (df2.loaded && requested_k > 0 && batch_size >= 1) {
             return std::min(requested_k, std::max(1, df2.block_size - 1));
         }
         return (spec_ngram && batch_size == 1 && requested_k > 0) ? std::min(requested_k, 7) : 0;
     }
-    void set_slot_block_table(int, const int32_t*, int) {}
+    void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     void set_common_prefix_pages(int) {}
-    void save_boundary_snapshot(int, int) {}
-    void restore_boundary_snapshot(int, int) {}
+    void save_boundary_snapshot(int slot_id, int snap_id);
+    bool restore_boundary_snapshot(int slot_id, int snap_id);
     bool export_prefix_to_ssd(int, const std::vector<int64_t>&, int, const std::vector<int32_t>&, int) { return false; }
     bool import_prefix_from_ssd(const std::vector<int64_t>&, RadixPrefixCache&, PrefixMatch&) { return false; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}
@@ -83,7 +85,7 @@ public:
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
 
-    bool spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset = false);
+    bool spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset = true);
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);
     void draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0,
                       const DFlash2SelectParams* sel_params = nullptr, DraftTokenDist* h_out_q = nullptr);

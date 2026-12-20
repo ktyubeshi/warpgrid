@@ -9,7 +9,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <unistd.h>
@@ -20,6 +22,7 @@
 #include "../src/exl3_format.hpp"
 #include "metal/metal_smallbox.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/metal/model.hpp"
 #include "models/nemochonk/config.hpp"
 #include <random>
 
@@ -14453,6 +14456,181 @@ int main() {
                 max_err = std::max(max_err, std::fabs(bf16_to_f32(yr[i]) - bf16_to_f32(yc[i])));
             }
             EXPECT_TRUE(max_err < 1e-4f);
+        });
+        run_test("muse_glimmer_metal_prefix_snapshot_roundtrip", []() {
+            namespace fs = std::filesystem;
+            struct EnvGuard {
+                std::string name;
+                bool had = false;
+                std::string old;
+                explicit EnvGuard(const char* n, const char* val) : name(n) {
+                    if (const char* cur = std::getenv(n)) { had = true; old = cur; }
+                    if (val) setenv(n, val, 1);
+                    else unsetenv(n);
+                }
+                ~EnvGuard() {
+                    if (had) setenv(name.c_str(), old.c_str(), 1);
+                    else unsetenv(name.c_str());
+                }
+            };
+
+            const fs::path base = fs::temp_directory_path() /
+                ("wg_mg_snap_rt_" + std::to_string((int)getpid()));
+            std::error_code ec;
+            fs::remove_all(base, ec);
+            fs::create_directories(base);
+
+            const int V = 256, D = 128, I = 256, L = 4, Hq = 2, Hkv = 1, HD = 128;
+            const int Qdim = Hq * HD, KVdim = Hkv * HD;
+            {
+                std::ofstream cf(base / "config.json");
+                cf << R"({"model_type":"muse_glimmer","vocab_size":256,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":128,"sliding_window":64,"max_position_embeddings":1024,"layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"],"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0,"rope_theta":500000.0})";
+            }
+
+            std::mt19937 rng(20261220u);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            std::uniform_int_distribution<int> sc_dist(36, 52);
+            std::uniform_real_distribution<float> fdist(-0.1f, 0.1f);
+
+            std::string header = "{";
+            std::vector<uint8_t> payload;
+            bool first_entry = true;
+            auto add_tensor = [&](const std::string& name, const std::string& dtype,
+                                  const std::vector<size_t>& shape, const void* data, size_t nbytes) {
+                size_t start = payload.size();
+                payload.insert(payload.end(), (const uint8_t*)data, (const uint8_t*)data + nbytes);
+                size_t end = payload.size();
+                if (!first_entry) header += ",";
+                first_entry = false;
+                header += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+                for (size_t i = 0; i < shape.size(); ++i) {
+                    if (i > 0) header += ",";
+                    header += std::to_string(shape[i]);
+                }
+                header += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(end) + "]}";
+            };
+            auto add_bf16 = [&](const std::string& name, size_t n) {
+                std::vector<uint16_t> v(n);
+                for (auto& x : v) x = f32_to_bf16(fdist(rng));
+                add_tensor(name, "BF16", {n}, v.data(), v.size() * 2u);
+            };
+            auto add_nvfp4 = [&](const std::string& prefix, size_t N, size_t K) {
+                std::vector<uint8_t> w(N * (K / 2u)), sc(N * (K / 16u));
+                for (auto& b : w) b = (uint8_t)byte_dist(rng);
+                for (auto& s : sc) s = (uint8_t)sc_dist(rng);
+                float gs = 0.0625f;
+                add_tensor(prefix + ".weight", "U8", {N, K / 2u}, w.data(), w.size());
+                add_tensor(prefix + ".weight_scale", "U8", {N, K / 16u}, sc.data(), sc.size());
+                add_tensor(prefix + ".weight_scale_2", "F32", {1}, &gs, sizeof(gs));
+            };
+
+            add_nvfp4("model.embed_tokens", (size_t)V, (size_t)D);
+            add_nvfp4("lm_head", (size_t)V, (size_t)D);
+            add_bf16("model.norm.weight", (size_t)D);
+            for (int l = 0; l < L; ++l) {
+                std::string lp = "model.layers." + std::to_string(l);
+                add_bf16(lp + ".input_layernorm.weight", (size_t)D);
+                add_bf16(lp + ".post_attention_layernorm.weight", (size_t)D);
+                add_bf16(lp + ".pre_feedforward_layernorm.weight", (size_t)D);
+                add_bf16(lp + ".post_feedforward_layernorm.weight", (size_t)D);
+                add_nvfp4(lp + ".self_attn.q_proj", (size_t)Qdim, (size_t)D);
+                add_nvfp4(lp + ".self_attn.k_proj", (size_t)KVdim, (size_t)D);
+                add_nvfp4(lp + ".self_attn.v_proj", (size_t)KVdim, (size_t)D);
+                add_nvfp4(lp + ".self_attn.gate_proj", (size_t)Qdim, (size_t)D);
+                add_nvfp4(lp + ".self_attn.o_proj", (size_t)D, (size_t)Qdim);
+                add_nvfp4(lp + ".mlp.gate_proj", (size_t)I, (size_t)D);
+                add_nvfp4(lp + ".mlp.up_proj", (size_t)I, (size_t)D);
+                add_nvfp4(lp + ".mlp.down_proj", (size_t)D, (size_t)I);
+            }
+            header += "}";
+            {
+                std::ofstream sf(base / "model.safetensors", std::ios::binary);
+                uint64_t hlen = (uint64_t)header.size();
+                sf.write((const char*)&hlen, sizeof(hlen));
+                sf.write(header.data(), (std::streamsize)header.size());
+                sf.write((const char*)payload.data(), (std::streamsize)payload.size());
+            }
+
+            {
+                EnvGuard eg("WARPGRID_MG_PREFIX_SNAPS", "4");
+                ink::MuseGlimmerModel model;
+                model.load(base.string(), 512, 128, 2);
+                EXPECT_TRUE(model.num_snapshots == 4);
+                EXPECT_TRUE(model.num_kv_blocks >= 16);
+
+                std::vector<int32_t> prefix(192), extra(90), suf1(21), suf2(17);
+                std::uniform_int_distribution<int32_t> tdist(0, V - 1);
+                for (auto& t : prefix) t = tdist(rng);
+                for (auto& t : extra) t = tdist(rng);
+                for (auto& t : suf1) t = tdist(rng);
+                for (auto& t : suf2) t = tdist(rng);
+
+                // Prefill 192 tokens (3 blocks, wrapping sliding_window=64 ring) on slot 0 and save snap 1
+                model.reset_cache(0);
+                const int32_t bt_save[3] = {2, 5, 9};
+                model.set_slot_block_table(0, bt_save, 3);
+                (void)model.forward_and_greedy(prefix.data(), (int)prefix.size(), 0, 0);
+                model.save_boundary_snapshot(0, 1);
+
+                // Overwrite slot 0 sliding-window ring and full blocks 3..4
+                const int32_t bt_over[5] = {2, 5, 9, 11, 13};
+                model.set_slot_block_table(0, bt_over, 5);
+                (void)model.forward_and_greedy(extra.data(), (int)extra.size(), 192, 0);
+
+                // Cold reference on slot 1 with identical chunking (192 then 21)
+                std::vector<float> ref1, got1, ref2, got2;
+                model.reset_cache(1);
+                (void)model.forward_and_greedy(prefix.data(), (int)prefix.size(), 0, 1);
+                model.forward_logits(suf1.data(), (int)suf1.size(), 192, ref1, 1);
+
+                // Cross-slot restore snap 1 -> slot 1 and verify bit-exact logits
+                model.reset_cache(1);
+                const int32_t bt_res1[4] = {2, 5, 9, 11};
+                model.set_slot_block_table(1, bt_res1, 4);
+                EXPECT_TRUE(model.restore_boundary_snapshot(1, 1));
+                model.forward_logits(suf1.data(), (int)suf1.size(), 192, got1, 1);
+                EXPECT_TRUE(ref1.size() == (size_t)V && got1.size() == (size_t)V);
+                float max_abs1 = 0.0f;
+                for (int i = 0; i < V; ++i) {
+                    EXPECT_TRUE(std::isfinite(got1[(size_t)i]));
+                    max_abs1 = std::max(max_abs1, std::fabs(got1[(size_t)i] - ref1[(size_t)i]));
+                }
+                EXPECT_TRUE(max_abs1 == 0.0f);
+
+                // Same-slot rewind snap 1 -> slot 0 after ring overwrite with a different suffix
+                model.reset_cache(1);
+                (void)model.forward_and_greedy(prefix.data(), (int)prefix.size(), 0, 1);
+                model.forward_logits(suf2.data(), (int)suf2.size(), 192, ref2, 1);
+
+                const int32_t bt_res0[4] = {2, 5, 9, 14};
+                model.set_slot_block_table(0, bt_res0, 4);
+                EXPECT_TRUE(model.restore_boundary_snapshot(0, 1));
+                model.forward_logits(suf2.data(), (int)suf2.size(), 192, got2, 0);
+                float max_abs2 = 0.0f;
+                for (int i = 0; i < V; ++i) {
+                    EXPECT_TRUE(std::isfinite(got2[(size_t)i]));
+                    max_abs2 = std::max(max_abs2, std::fabs(got2[(size_t)i] - ref2[(size_t)i]));
+                }
+                EXPECT_TRUE(max_abs2 == 0.0f);
+
+                // Invalid snap IDs, uninitialized snap, short block table, and out-of-range physical block
+                EXPECT_TRUE(!model.restore_boundary_snapshot(0, -1));
+                EXPECT_TRUE(!model.restore_boundary_snapshot(0, 4));
+                EXPECT_TRUE(!model.restore_boundary_snapshot(0, 2));
+                const int32_t bt_short[2] = {2, 5};
+                model.set_slot_block_table(0, bt_short, 2);
+                EXPECT_TRUE(!model.restore_boundary_snapshot(0, 1));
+                const int32_t bt_oob[3] = {2, 5, 99999};
+                model.set_slot_block_table(0, bt_oob, 3);
+                EXPECT_TRUE(!model.restore_boundary_snapshot(0, 1));
+            }
+            {
+                EnvGuard eg0("WARPGRID_MG_PREFIX_SNAPS", "0");
+                ink::MuseGlimmerModel model0;
+                model0.load(base.string(), 512, 128, 2);
+                EXPECT_TRUE(model0.num_snapshots == 0);
+            }
+            fs::remove_all(base, ec);
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
