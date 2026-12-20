@@ -12824,6 +12824,123 @@ int main() {
                     }
                 }
             }
+
+            // Double-precision CPU oracle: nonzero slot_id=1 (NaN in slot 0), tiny wrapping ring,
+            // non-power-of-two / empty splits, and trailing NaN guard verification.
+            {
+                const uint32_t Hq = 6u, Hkv_o = 2u, HD_o = 128u;
+                const uint32_t sw = 16u, kv_cap = 20u, start_pos = 45u, T = 8u, slot_id = 1u;
+                const uint64_t slot_stride = (uint64_t)kv_cap * Hkv_o * HD_o;
+                const size_t n_slot = (size_t)slot_stride;
+                const uint16_t kBf16Nan = 0x7FC0u;
+
+                std::vector<uint16_t> k2(2u * n_slot, kBf16Nan);
+                std::vector<uint16_t> v2(2u * n_slot, kBf16Nan);
+                for (size_t i = 0; i < n_slot; ++i) {
+                    k2[n_slot + i] = f32_to_bf16(fdist(rng));
+                    v2[n_slot + i] = f32_to_bf16(fdist(rng));
+                }
+                const size_t n_out = (size_t)T * Hq * HD_o;
+                std::vector<uint16_t> q_slot(n_out), g_slot(n_out);
+                for (size_t i = 0; i < n_out; ++i) {
+                    q_slot[i] = f32_to_bf16(fdist(rng));
+                    g_slot[i] = f32_to_bf16(gdist(rng));
+                }
+
+                std::vector<double> ref_d(n_out, 0.0);
+                const double inv_sqrt_d = 1.0 / std::sqrt((double)HD_o);
+                for (uint32_t t = 0; t < T; ++t) {
+                    const uint32_t pos = start_pos + t;
+                    const uint32_t k_start = (pos >= sw) ? (pos - sw + 1u) : 0u;
+                    const uint32_t n_keys = pos - k_start + 1u;
+                    for (uint32_t h = 0; h < Hq; ++h) {
+                        const uint32_t kh = h / (Hq / Hkv_o);
+                        const size_t q_base = (size_t)(t * Hq + h) * HD_o;
+                        std::vector<double> scores(n_keys, 0.0);
+                        double m = -1e300;
+                        for (uint32_t ki = 0; ki < n_keys; ++ki) {
+                            const uint32_t slot_k = (k_start + ki) % kv_cap;
+                            const size_t kv_base = (size_t)slot_id * n_slot + (size_t)(slot_k * Hkv_o + kh) * HD_o;
+                            double dot = 0.0;
+                            for (uint32_t d = 0; d < HD_o; ++d) {
+                                dot += (double)bf16_to_f32(q_slot[q_base + d]) * (double)bf16_to_f32(k2[kv_base + d]);
+                            }
+                            const double s = dot * inv_sqrt_d;
+                            scores[ki] = s;
+                            if (s > m) m = s;
+                        }
+                        double l = 0.0;
+                        for (uint32_t ki = 0; ki < n_keys; ++ki) {
+                            scores[ki] = std::exp(scores[ki] - m);
+                            l += scores[ki];
+                        }
+                        std::vector<double> ao(HD_o, 0.0);
+                        for (uint32_t ki = 0; ki < n_keys; ++ki) {
+                            const uint32_t slot_k = (k_start + ki) % kv_cap;
+                            const size_t kv_base = (size_t)slot_id * n_slot + (size_t)(slot_k * Hkv_o + kh) * HD_o;
+                            const double w = scores[ki] / l;
+                            for (uint32_t d = 0; d < HD_o; ++d) {
+                                ao[d] += w * (double)bf16_to_f32(v2[kv_base + d]);
+                            }
+                        }
+                        for (uint32_t d = 0; d < HD_o; ++d) {
+                            const double gd = (double)bf16_to_f32(g_slot[q_base + d]);
+                            const double sig = 1.0 / (1.0 + std::exp(-gd));
+                            ref_d[q_base + d] = ao[d] * sig;
+                        }
+                    }
+                }
+
+                const size_t kGuard = 64u;
+                auto bk2 = g_ctx.buf(k2.size() * 2u, k2.data());
+                auto bv2 = g_ctx.buf(v2.size() * 2u, v2.data());
+                auto bq2 = g_ctx.buf(q_slot.size() * 2u, q_slot.data());
+                auto bg2 = g_ctx.buf(g_slot.size() * 2u, g_slot.data());
+                auto bo_slot = g_ctx.buf((n_out + kGuard) * 2u);
+
+                const uint32_t extra_splits[] = {3u, 7u, 19u};
+                for (uint32_t sp : extra_splits) {
+                    uint16_t* out_p = (uint16_t*)bo_slot.contents;
+                    for (size_t i = 0; i < n_out + kGuard; ++i) out_p[i] = kBf16Nan;
+
+                    MgAttnSplitKvParams spkp{
+                        slot_stride, T, start_pos, Hq, Hkv_o, HD_o, kv_cap, sw, slot_id, sp, 0u
+                    };
+                    const uint32_t hg = (Hq + 3u) / 4u;
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:p_skv];
+                    [enc setBuffer:bq2 offset:0 atIndex:0];
+                    [enc setBuffer:bk2 offset:0 atIndex:1];
+                    [enc setBuffer:bv2 offset:0 atIndex:2];
+                    [enc setBuffer:bpml offset:0 atIndex:3];
+                    [enc setBuffer:bpo offset:0 atIndex:4];
+                    [enc setBytes:&spkp length:sizeof(spkp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(hg, T, sp)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc setComputePipelineState:p_red];
+                    [enc setBuffer:bpml offset:0 atIndex:0];
+                    [enc setBuffer:bpo offset:0 atIndex:1];
+                    [enc setBuffer:bg2 offset:0 atIndex:2];
+                    [enc setBuffer:bo_slot offset:0 atIndex:3];
+                    [enc setBytes:&spkp length:sizeof(spkp) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(hg, T, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+
+                    float max_abs = 0.0f;
+                    for (size_t i = 0; i < n_out; ++i) {
+                        const float gv = bf16_to_f32(out_p[i]);
+                        EXPECT_TRUE(std::isfinite(gv));
+                        max_abs = std::max(max_abs, std::fabs(gv - (float)ref_d[i]));
+                    }
+                    EXPECT_TRUE(max_abs < 2e-3f);
+                    for (size_t i = 0; i < kGuard; ++i) {
+                        EXPECT_TRUE(out_p[n_out + i] == kBf16Nan);
+                    }
+                }
+            }
         });
         run_test("nemochonk_wide_residual_parity", []() {
             auto p_emb = g_ctx.pso("nc_embed_broadcast");

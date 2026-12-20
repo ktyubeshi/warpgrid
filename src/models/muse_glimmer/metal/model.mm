@@ -895,7 +895,7 @@ struct MuseGlimmerModel::Impl {
         if (attn_split_kv_mode >= 2) {
             return (uint32_t)std::min<int>(attn_split_kv_mode, (int)kMaxAttnSplits);
         }
-        // Calibrated on M3 Ultra (Apple9, 80 GPU cores; Suite C microbenchmark)
+        // Calibrated on M3 Ultra (Apple9, 80 GPU cores; Suite C microbenchmark). M5 hardware is unverified; set WARPGRID_MG_ATTN_SPLIT_KV=0 (or off) to disable Split-KV PSOs, scratch allocation, and dispatch.
         if (eff_kv < 128u) return 1u;
         if (T == 1u) {
             if (eff_kv < 256u) return 8u;
@@ -1473,6 +1473,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->logit_softcap = cfg.final_logit_softcapping;
     cfg.final_logit_softcapping = 0.0f;
     max_seq_len = std::min(max_seq, cfg.max_position_embeddings);
+    if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.num_hidden_layers <= 0 ||
+        cfg.vocab_size <= 0 || cfg.num_attention_heads <= 0 || cfg.num_key_value_heads <= 0 ||
+        cfg.num_attention_heads < cfg.num_key_value_heads ||
+        (cfg.num_attention_heads % cfg.num_key_value_heads) != 0 ||
+        cfg.head_dim <= 0 || max_seq_len <= 0) {
+        throw std::runtime_error("Invalid MuseGlimmer model geometry or max_seq_len");
+    }
     max_batch_tokens = std::max(1, max_chunk);
     max_slots = std::max(1, n_slots);
     num_snapshots = 0;
@@ -1530,8 +1537,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_qk = impl_->make_pso("mg_qk_norm_rope_kv_write");
     impl_->p_qk_b = impl_->make_pso("mg_qk_norm_rope_kv_write_batch");
     impl_->p_attn_d = impl_->make_pso("mg_attn_gated_decode");
-    impl_->p_attn_d_splitkv = impl_->make_pso("mg_attn_gated_decode_splitkv");
-    impl_->p_attn_d_reduce = impl_->make_pso("mg_attn_gated_decode_reduce");
+    if (impl_->attn_split_kv_mode != 0) {
+        impl_->p_attn_d_splitkv = impl_->make_pso_optional("mg_attn_gated_decode_splitkv");
+        impl_->p_attn_d_reduce = impl_->make_pso_optional("mg_attn_gated_decode_reduce");
+    }
     impl_->p_attn_b = impl_->make_pso("mg_attn_gated_batch");
     impl_->p_attn_p = impl_->make_pso("mg_attn_gated_prefill");
     impl_->p_lm_mpp32 = impl_->make_pso("mg_nvfp4_lm_head_mpp32");
@@ -1633,7 +1642,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->d_mlp_up = impl_->alloc_private(max_T * (size_t)I * 2u);
     impl_->d_mlp_act = impl_->alloc_private(max_T * (size_t)I * 2u);
     impl_->d_logits_f32 = impl_->alloc_shared(max_L * (size_t)cfg.vocab_size * sizeof(float));
-    if (cfg.head_dim == 128 && cfg.num_attention_heads > 0) {
+    if (impl_->attn_split_kv_mode != 0 &&
+        impl_->p_attn_d_splitkv != nil && impl_->p_attn_d_reduce != nil &&
+        cfg.head_dim == 128 && cfg.num_attention_heads > 0) {
         const size_t n_ml = (size_t)Impl::kMaxAttnDecodeT * (size_t)cfg.num_attention_heads *
                             (size_t)Impl::kMaxAttnSplits;
         impl_->d_attn_part_ml = impl_->alloc_private(n_ml * sizeof(float) * 2u);
@@ -1660,6 +1671,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->df2_eps = (float)jc["rms_norm_eps"].as_double(1e-5);
         impl_->df2_window = jc["sliding_window"].as_int(2048);
         impl_->df2_kv_cap = std::max(impl_->df2_window, 2048);
+        if (impl_->df2_num_layers <= 0 || impl_->df2_hidden <= 0 || impl_->df2_inter <= 0 ||
+            impl_->df2_heads <= 0 || impl_->df2_kv_heads <= 0 ||
+            impl_->df2_heads < impl_->df2_kv_heads ||
+            (impl_->df2_heads % impl_->df2_kv_heads) != 0 ||
+            impl_->df2_head_dim <= 0 || impl_->df2_kv_cap <= 0) {
+            throw std::runtime_error("Invalid DFlash2 assistant geometry or kv_cap");
+        }
         if (jc.contains("rope_parameters") && jc["rope_parameters"].is_object()) {
             impl_->df2_rope_theta = (float)jc["rope_parameters"]["rope_theta"].as_double(500000.0);
         } else if (jc.contains("rope_theta")) {
