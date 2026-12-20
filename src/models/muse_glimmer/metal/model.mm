@@ -140,6 +140,48 @@ struct MgAttnSplitKvParams {
 };
 static_assert(sizeof(MgAttnSplitKvParams) == 48, "MgAttnSplitKvParams layout");
 
+struct MgSg8LinearParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    float gscale;
+    uint32_t num_splits;
+    uint32_t split_stride;
+};
+static_assert(sizeof(MgSg8LinearParams) == 24, "MgSg8LinearParams layout");
+
+struct MgSg8QkvgParams {
+    uint32_t M;
+    uint32_t K;
+    uint32_t Nq;
+    uint32_t Nk;
+    uint32_t Nv;
+    uint32_t Ng;
+    float gsq;
+    float gsk;
+    float gsv;
+    float gsg;
+    uint32_t num_splits;
+    uint32_t pad0;
+    uint32_t sq;
+    uint32_t sk;
+    uint32_t sv;
+    uint32_t sg;
+    uint32_t off_q;
+    uint32_t off_k;
+    uint32_t off_v;
+    uint32_t off_g;
+};
+static_assert(sizeof(MgSg8QkvgParams) == 80, "MgSg8QkvgParams layout");
+
+struct MgSplitKReduceParams {
+    uint32_t n;
+    uint32_t split_stride;
+    uint32_t num_splits;
+    uint32_t base_offset;
+};
+static_assert(sizeof(MgSplitKReduceParams) == 16, "MgSplitKReduceParams layout");
+
 struct MgLmHeadParams {
     uint32_t M;
     uint32_t V;
@@ -230,6 +272,11 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_splitk4_reduce = nil;
     id<MTLComputePipelineState> p_qkvg16 = nil;
     id<MTLComputePipelineState> p_gate_up16 = nil;
+    id<MTLComputePipelineState> p_linear_sg8 = nil;
+    id<MTLComputePipelineState> p_gate_up_sg8 = nil;
+    id<MTLComputePipelineState> p_qkvg_sg8 = nil;
+    id<MTLComputePipelineState> p_lm_sg8 = nil;
+    id<MTLComputePipelineState> p_splitk_reduce = nil;
     id<MTLComputePipelineState> p_gemm32 = nil;
     id<MTLComputePipelineState> p_copy_bf16 = nil;
     id<MTLComputePipelineState> p_swiglu = nil;
@@ -387,18 +434,24 @@ struct MuseGlimmerModel::Impl {
         Mpp32 = 4,
         DeqBf16Mpp128 = 5,
         Mpp128 = 6,
-        Count = 7
+        Sg8 = 7,
+        Sg8SplitK = 8,
+        Count = 9
     };
     static constexpr size_t kMBucketCount = 14u;
     static constexpr uint32_t kMaxAttnDecodeT = 16u;
     static constexpr uint32_t kMaxAttnSplits = 64u;
     uint32_t linear_multi_m_max = 3u;
     int attn_split_kv_mode = -1;
+    int sg8_mode = -1;
     bool trace_dispatch = false;
     bool trace_printed = false;
     uint64_t linear_path_m[(size_t)LinearPath::Count][kMBucketCount] = {};
     uint64_t linear_caller_path[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
     uint64_t linear_caller_m8[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
+    uint64_t qkvg_sg8_calls = 0;
+    uint64_t gate_up_sg8_calls = 0;
+    uint64_t lm_head_sg8_calls = 0;
     uint64_t attn_decode_legacy_calls = 0;
     uint64_t attn_decode_splitkv_calls = 0;
     uint32_t attn_decode_splits_min = 0;
@@ -421,6 +474,9 @@ struct MuseGlimmerModel::Impl {
         std::memset(linear_path_m, 0, sizeof(linear_path_m));
         std::memset(linear_caller_path, 0, sizeof(linear_caller_path));
         std::memset(linear_caller_m8, 0, sizeof(linear_caller_m8));
+        qkvg_sg8_calls = 0;
+        gate_up_sg8_calls = 0;
+        lm_head_sg8_calls = 0;
         attn_decode_legacy_calls = 0;
         attn_decode_splitkv_calls = 0;
         attn_decode_splits_min = 0;
@@ -447,7 +503,7 @@ struct MuseGlimmerModel::Impl {
         if (total_linear == 0 && verify_calls == 0) return;
         trace_printed = true;
         static const char* kPathNames[(size_t)LinearPath::Count] = {
-            "Gemv1", "MultiM", "Mpp16", "Mpp16SplitK", "Mpp32", "DeqBf16Mpp128", "Mpp128"
+            "Gemv1", "MultiM", "Mpp16", "Mpp16SplitK", "Mpp32", "DeqBf16Mpp128", "Mpp128", "Sg8", "Sg8SplitK"
         };
         static const char* kCallerNames[(size_t)LinearCaller::Count] = {
             "target_oproj", "target_mlp_dn", "df2_draft", "df2_ctx", "batch_decode", "other"
@@ -501,6 +557,12 @@ struct MuseGlimmerModel::Impl {
                     (unsigned long long)attn_decode_legacy_calls,
                     (unsigned long long)attn_decode_splitkv_calls,
                     attn_decode_splits_min, attn_decode_splits_max);
+        }
+        if (qkvg_sg8_calls > 0 || gate_up_sg8_calls > 0 || lm_head_sg8_calls > 0) {
+            fprintf(stderr, "[mg-trace] sg8_fused: qkvg=%llu gate_up=%llu lm_head=%llu\n",
+                    (unsigned long long)qkvg_sg8_calls,
+                    (unsigned long long)gate_up_sg8_calls,
+                    (unsigned long long)lm_head_sg8_calls);
         }
     }
 
@@ -609,6 +671,34 @@ struct MuseGlimmerModel::Impl {
         return w;
     }
 
+    // Calibrated on M3 Ultra (Apple9, 80 GPU cores; E-M3-Probe / E3-M3 microbenchmarks).
+    // M5 hardware is unverified; set WARPGRID_MG_SG8_VERIFY=0 (or off) to restore MPP16/MPP32.
+    uint32_t choose_sg8_splits(uint32_t tg_n, uint32_t K) const {
+        const uint32_t k_tiles = (K + 63u) >> 6u;
+        if (k_tiles <= 1u) return 1u;
+        if (sg8_mode >= 1) {
+            return std::min<uint32_t>((uint32_t)sg8_mode, std::min<uint32_t>(8u, k_tiles));
+        }
+        uint32_t want = 1u;
+        if (tg_n >= 512u) {
+            want = 1u;
+        } else if (tg_n >= 128u) {
+            want = (K >= 16384u) ? 8u : 4u;
+        } else {
+            want = 8u;
+        }
+        const uint32_t max_auto = std::max(1u, k_tiles / 4u);
+        return std::min(want, max_auto);
+    }
+
+    void ensure_splitk_floats(size_t n_floats) {
+        const size_t need = n_floats * sizeof(float);
+        if (need > d_splitk_cap) {
+            d_splitk_buf = alloc_private(need);
+            d_splitk_cap = need;
+        }
+    }
+
     void encode_linear(id<MTLComputeCommandEncoder> enc, uint32_t M,
                        id<MTLBuffer> A, const MetalNvfp4Weight& W, id<MTLBuffer> C,
                        LinearCaller caller = LinearCaller::Other) {
@@ -633,6 +723,36 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 3u) / 4u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (sg8_mode != 0 && M >= 4u && M <= 8u && W.N > 0u && W.K > 0u &&
+                   (W.K & 15u) == 0u && p_linear_sg8 != nil) {
+            const uint32_t tg_n = (W.N + 31u) / 32u;
+            uint32_t splits = choose_sg8_splits(tg_n, W.K);
+            if (splits > 1u && p_splitk_reduce == nil) splits = 1u;
+            const uint32_t st = (M * W.N + 3u) & ~3u;
+            if (splits > 1u) ensure_splitk_floats((size_t)splits * (size_t)st);
+            if (trace_dispatch) {
+                record_linear_trace(caller, splits > 1u ? LinearPath::Sg8SplitK : LinearPath::Sg8, M);
+            }
+            MgSg8LinearParams sp{M, W.N, W.K, W.gscale, splits, st};
+            [enc setComputePipelineState:p_linear_sg8];
+            [enc setBuffer:A offset:0 atIndex:0];
+            [enc setBuffer:W.fp4 offset:0 atIndex:1];
+            [enc setBuffer:W.sc offset:0 atIndex:2];
+            [enc setBuffer:C offset:0 atIndex:3];
+            [enc setBuffer:(splits > 1u ? d_splitk_buf : C) offset:0 atIndex:4];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(tg_n, 1, splits)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (splits > 1u) {
+                MgSplitKReduceParams rp{M * W.N, st, splits, 0u};
+                uint32_t n4 = (M * W.N + 3u) / 4u;
+                [enc setComputePipelineState:p_splitk_reduce];
+                [enc setBuffer:d_splitk_buf offset:0 atIndex:0];
+                [enc setBuffer:C offset:0 atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         } else if (M <= 32u && p_gemm16 != nil) {
             if (W.K >= 16384u && W.N <= 8192u && p_gemm16_splitk != nil && p_splitk4_reduce != nil) {
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp16SplitK, M);
@@ -740,6 +860,60 @@ struct MuseGlimmerModel::Impl {
             uint32_t tg_x = (M == 1u) ? ((total_N + 7u) / 8u) : ((total_N + 3u) / 4u);
             [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (sg8_mode != 0 && M <= 8u && D > 0u && (D & 15u) == 0u &&
+                   (Qdim + KVdim) > 0u && p_qkvg_sg8 != nil) {
+            const uint32_t tq = (Qdim + 31u) / 32u;
+            const uint32_t tk = (KVdim + 31u) / 32u;
+            const uint32_t tg_total = tq + tk + tk + tq;
+            uint32_t splits = choose_sg8_splits(tg_total, D);
+            if (splits > 1u && p_splitk_reduce == nil) splits = 1u;
+            const uint32_t stq = (M * Qdim + 3u) & ~3u;
+            const uint32_t stk = (M * KVdim + 3u) & ~3u;
+            const uint32_t off_q = 0u;
+            const uint32_t off_k = splits * stq;
+            const uint32_t off_v = off_k + splits * stk;
+            const uint32_t off_g = off_v + splits * stk;
+            if (splits > 1u) ensure_splitk_floats((size_t)off_g + (size_t)splits * (size_t)stq);
+            if (trace_dispatch) qkvg_sg8_calls++;
+            MgSg8QkvgParams qp{
+                M, D, Qdim, KVdim, KVdim, Qdim,
+                lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale,
+                splits, 0u, stq, stk, stk, stq, off_q, off_k, off_v, off_g
+            };
+            [enc setComputePipelineState:p_qkvg_sg8];
+            [enc setBuffer:d_norm offset:0 atIndex:0];
+            [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:1];
+            [enc setBuffer:lw.q_proj.sc offset:0 atIndex:2];
+            [enc setBuffer:lw.k_proj.fp4 offset:0 atIndex:3];
+            [enc setBuffer:lw.k_proj.sc offset:0 atIndex:4];
+            [enc setBuffer:lw.v_proj.fp4 offset:0 atIndex:5];
+            [enc setBuffer:lw.v_proj.sc offset:0 atIndex:6];
+            [enc setBuffer:lw.gate_proj.fp4 offset:0 atIndex:7];
+            [enc setBuffer:lw.gate_proj.sc offset:0 atIndex:8];
+            [enc setBuffer:d_q offset:0 atIndex:9];
+            [enc setBuffer:d_k offset:0 atIndex:10];
+            [enc setBuffer:d_v offset:0 atIndex:11];
+            [enc setBuffer:d_gate offset:0 atIndex:12];
+            [enc setBuffer:(splits > 1u ? d_splitk_buf : d_q) offset:0 atIndex:13];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:14];
+            [enc dispatchThreadgroups:MTLSizeMake(tg_total, 1, splits)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (splits > 1u) {
+                auto encode_red = [&](id<MTLBuffer> dst, uint32_t n_elems, uint32_t stride, uint32_t base_off) {
+                    MgSplitKReduceParams rp{n_elems, stride, splits, base_off};
+                    uint32_t n4 = (n_elems + 3u) / 4u;
+                    [enc setComputePipelineState:p_splitk_reduce];
+                    [enc setBuffer:d_splitk_buf offset:0 atIndex:0];
+                    [enc setBuffer:dst offset:0 atIndex:1];
+                    [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                };
+                encode_red(d_q, M * Qdim, stq, off_q);
+                encode_red(d_k, M * KVdim, stk, off_k);
+                encode_red(d_v, M * KVdim, stk, off_v);
+                encode_red(d_gate, M * Qdim, stq, off_g);
+            }
         } else if (M <= 32u && p_qkvg16 != nil) {
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
@@ -784,6 +958,20 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:d_mlp_act offset:0 atIndex:5];
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 3u) / 4u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (sg8_mode != 0 && M <= 8u && I > 0u && D > 0u && (D & 15u) == 0u &&
+                   p_gate_up_sg8 != nil) {
+            if (trace_dispatch) gate_up_sg8_calls++;
+            MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
+            [enc setComputePipelineState:p_gate_up_sg8];
+            [enc setBuffer:d_norm offset:0 atIndex:0];
+            [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
+            [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
+            [enc setBuffer:lw.mlp_up_proj.fp4 offset:0 atIndex:3];
+            [enc setBuffer:lw.mlp_up_proj.sc offset:0 atIndex:4];
+            [enc setBuffer:d_mlp_act offset:0 atIndex:5];
+            [enc setBytes:&gup length:sizeof(gup) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M <= 32u && p_gate_up16 != nil) {
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
@@ -842,6 +1030,20 @@ struct MuseGlimmerModel::Impl {
         const uint32_t D = (uint32_t)cfg.hidden_size;
         const float om = (out_mult_override >= 0.0f) ? out_mult_override : cfg.output_multiplier;
         const float sc = (softcap_override >= 0.0f) ? softcap_override : logit_softcap;
+        if (sg8_mode != 0 && n_logits >= 4u && n_logits <= 8u && V > 0u && D > 0u &&
+            (D & 15u) == 0u && p_lm_sg8 != nil) {
+            if (trace_dispatch) lm_head_sg8_calls++;
+            MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
+            [enc setComputePipelineState:p_lm_sg8];
+            [enc setBuffer:x_buf offset:0 atIndex:0];
+            [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
+            [enc setBuffer:lm_head.sc offset:0 atIndex:2];
+            [enc setBuffer:logits_buf offset:0 atIndex:3];
+            [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         if (n_logits >= 4u) {
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
             [enc setComputePipelineState:p_lm_mpp32];
@@ -1464,6 +1666,33 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             }
         }
     }
+    impl_->sg8_mode = -1;
+    if (const char* sev = std::getenv("WARPGRID_MG_SG8_VERIFY"); sev && sev[0] != '\0') {
+        if (std::strcmp(sev, "auto") == 0) {
+            impl_->sg8_mode = -1;
+        } else if (std::strcmp(sev, "off") == 0) {
+            impl_->sg8_mode = 0;
+        } else {
+            errno = 0;
+            char* end = nullptr;
+            const bool bad_prefix = (std::isspace((unsigned char)sev[0]) != 0);
+            long v = bad_prefix ? -1L : std::strtol(sev, &end, 10);
+            if (bad_prefix || end == sev || *end != '\0' || errno != 0 || v < 0L) {
+                fprintf(stderr,
+                        "[warpgrid] Warning: invalid WARPGRID_MG_SG8_VERIFY='%s'; keeping default auto\n",
+                        sev);
+            } else if (v == 0L) {
+                impl_->sg8_mode = 0;
+            } else if (v > 8L) {
+                fprintf(stderr,
+                        "[warpgrid] Warning: WARPGRID_MG_SG8_VERIFY=%ld > 8; clamping to 8\n",
+                        v);
+                impl_->sg8_mode = 8;
+            } else {
+                impl_->sg8_mode = (int)v;
+            }
+        }
+    }
     if (const char* tev = std::getenv("WARPGRID_MG_TRACE_DISPATCH")) {
         impl_->trace_dispatch = (std::strcmp(tev, "1") == 0);
     } else {
@@ -1541,6 +1770,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_attn_d_splitkv = impl_->make_pso_optional("mg_attn_gated_decode_splitkv");
         impl_->p_attn_d_reduce = impl_->make_pso_optional("mg_attn_gated_decode_reduce");
     }
+    if (impl_->sg8_mode != 0) {
+        impl_->p_linear_sg8 = impl_->make_pso_optional("mg_nvfp4_linear_sg8");
+        impl_->p_gate_up_sg8 = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8");
+        impl_->p_qkvg_sg8 = impl_->make_pso_optional("mg_nvfp4_qkvg_sg8");
+        impl_->p_lm_sg8 = impl_->make_pso_optional("mg_nvfp4_lm_head_sg8");
+        impl_->p_splitk_reduce = impl_->make_pso_optional("mg_splitk_reduce_bf16");
+    }
     impl_->p_attn_b = impl_->make_pso("mg_attn_gated_batch");
     impl_->p_attn_p = impl_->make_pso("mg_attn_gated_prefill");
     impl_->p_lm_mpp32 = impl_->make_pso("mg_nvfp4_lm_head_mpp32");
@@ -1569,9 +1805,12 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         std::string splitkv_str = (impl_->attn_split_kv_mode == -1) ? "auto"
                                 : (impl_->attn_split_kv_mode == 0) ? "off"
                                 : std::to_string(impl_->attn_split_kv_mode);
+        std::string sg8_str = (impl_->sg8_mode == -1) ? "auto"
+                            : (impl_->sg8_mode == 0) ? "off"
+                            : std::to_string(impl_->sg8_mode);
         fprintf(stderr,
-                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s trace=%d optional=[%s]\n",
-                precompiled, impl_->linear_multi_m_max, splitkv_str.c_str(),
+                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s sg8_verify=%s trace=%d optional=[%s]\n",
+                precompiled, impl_->linear_multi_m_max, splitkv_str.c_str(), sg8_str.c_str(),
                 impl_->trace_dispatch ? 1 : 0, opt_summary.c_str());
     }
 

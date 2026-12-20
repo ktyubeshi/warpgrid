@@ -12942,6 +12942,367 @@ int main() {
                 }
             }
         });
+        run_test("muse_glimmer_metal_sg8_verify_kernels", []() {
+            auto p_lin = g_ctx.pso("mg_nvfp4_linear_sg8");
+            auto p_gu = g_ctx.pso("mg_nvfp4_gate_up_swiglu_sg8");
+            auto p_qkvg = g_ctx.pso("mg_nvfp4_qkvg_sg8");
+            auto p_lm = g_ctx.pso("mg_nvfp4_lm_head_sg8");
+            auto p_red = g_ctx.pso("mg_splitk_reduce_bf16");
+            EXPECT_TRUE(p_lin != nil && p_gu != nil && p_qkvg != nil && p_lm != nil && p_red != nil);
+
+            struct MgSg8LinearParams {
+                uint32_t M, N, K;
+                float gscale;
+                uint32_t num_splits, split_stride;
+            };
+            static_assert(sizeof(MgSg8LinearParams) == 24, "MgSg8LinearParams layout");
+
+            struct MgSg8QkvgParams {
+                uint32_t M, K, Nq, Nk, Nv, Ng;
+                float gsq, gsk, gsv, gsg;
+                uint32_t num_splits, pad0;
+                uint32_t sq, sk, sv, sg;
+                uint32_t off_q, off_k, off_v, off_g;
+            };
+            static_assert(sizeof(MgSg8QkvgParams) == 80, "MgSg8QkvgParams layout");
+
+            struct MgSplitKReduceParams {
+                uint32_t n, split_stride, num_splits, base_offset;
+            };
+            static_assert(sizeof(MgSplitKReduceParams) == 16, "MgSplitKReduceParams layout");
+
+            struct MgNvfp4GateUpParams {
+                uint32_t M, inter, K;
+                float gsg, gsu;
+            };
+            struct MgLmHeadParams {
+                uint32_t M, V, K;
+                float gscale, out_mult, softcap;
+            };
+
+            std::mt19937 rng(20261221u);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            std::uniform_int_distribution<int> sc_dist(32, 56);
+            std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+            const uint16_t kBf16Nan = 0x7FC0u;
+            const uint32_t kF32Nan = 0x7FC00000u;
+            const size_t kGuard = 64u;
+
+            auto dequant_nvfp4 = [](const std::vector<uint8_t>& w, const std::vector<uint8_t>& sc,
+                                    float gscale, uint32_t N, uint32_t K) {
+                static const float e2m1[16] = {
+                    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+                };
+                auto e4m3_to_f32 = [](uint8_t b) -> float {
+                    float sign = (b & 0x80u) ? -1.0f : 1.0f;
+                    int exp = (b >> 3u) & 0xFu;
+                    int man = b & 0x7u;
+                    if (exp == 0) return sign * std::ldexp((float)man, -9);
+                    if (exp == 15 && man == 7) return 0.0f;
+                    return sign * std::ldexp(1.0f + (float)man / 8.0f, exp - 7);
+                };
+                std::vector<double> out((size_t)N * K, 0.0);
+                for (uint32_t n = 0; n < N; ++n) {
+                    for (uint32_t k = 0; k < K; ++k) {
+                        uint8_t pk = w[(size_t)n * (K / 2u) + (k / 2u)];
+                        uint8_t nib = (k & 1u) ? (pk >> 4u) : (pk & 0xFu);
+                        float s = e4m3_to_f32(sc[(size_t)n * (K / 16u) + (k / 16u)]) * gscale;
+                        out[(size_t)n * K + k] = (double)e2m1[nib] * (double)s;
+                    }
+                }
+                return out;
+            };
+
+            auto check_bf16_oracle = [&](id<MTLBuffer> buf, const std::vector<double>& ref,
+                                         double max_abs_lim, double rel_l2_lim) {
+                const uint16_t* got = (const uint16_t*)buf.contents;
+                double max_abs = 0.0, diff2 = 0.0, ref2 = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    float gv = bf16_to_f32(got[i]);
+                    EXPECT_TRUE(std::isfinite(gv));
+                    double d = (double)gv - ref[i];
+                    max_abs = std::max(max_abs, std::fabs(d));
+                    diff2 += d * d;
+                    ref2 += ref[i] * ref[i];
+                }
+                double rel_l2 = (ref2 > 0.0) ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
+                EXPECT_TRUE(max_abs < max_abs_lim);
+                EXPECT_TRUE(rel_l2 < rel_l2_lim);
+                for (size_t i = 0; i < kGuard; ++i) {
+                    EXPECT_TRUE(got[ref.size() + i] == kBf16Nan);
+                }
+            };
+
+            auto check_f32_oracle = [&](id<MTLBuffer> buf, const std::vector<double>& ref,
+                                        double max_abs_lim, double rel_l2_lim) {
+                const float* got = (const float*)buf.contents;
+                const uint32_t* raw = (const uint32_t*)buf.contents;
+                double max_abs = 0.0, diff2 = 0.0, ref2 = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    float gv = got[i];
+                    EXPECT_TRUE(std::isfinite(gv));
+                    double d = (double)gv - ref[i];
+                    max_abs = std::max(max_abs, std::fabs(d));
+                    diff2 += d * d;
+                    ref2 += ref[i] * ref[i];
+                }
+                double rel_l2 = (ref2 > 0.0) ? std::sqrt(diff2 / ref2) : std::sqrt(diff2);
+                EXPECT_TRUE(max_abs < max_abs_lim);
+                EXPECT_TRUE(rel_l2 < rel_l2_lim);
+                for (size_t i = 0; i < kGuard; ++i) {
+                    EXPECT_TRUE(raw[ref.size() + i] == kF32Nan);
+                }
+            };
+
+            auto make_w = [&](uint32_t N, uint32_t K, float gs) {
+                std::vector<uint8_t> hw((size_t)N * (K / 2u)), hsc((size_t)N * (K / 16u));
+                for (auto& b : hw) b = (uint8_t)byte_dist(rng);
+                for (auto& s : hsc) s = (uint8_t)sc_dist(rng);
+                auto dw = dequant_nvfp4(hw, hsc, gs, N, K);
+                return std::make_tuple(g_ctx.buf(hw.size(), hw.data()),
+                                       g_ctx.buf(hsc.size(), hsc.data()),
+                                       std::move(dw));
+            };
+
+            auto cpu_mm = [](const std::vector<double>& dx, const std::vector<double>& dw,
+                             uint32_t M, uint32_t N, uint32_t K) {
+                std::vector<double> ref((size_t)M * N, 0.0);
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0; k < K; ++k) acc += dx[(size_t)m * K + k] * dw[(size_t)n * K + k];
+                        ref[(size_t)m * N + n] = acc;
+                    }
+                }
+                return ref;
+            };
+
+            // 1. mg_nvfp4_linear_sg8 + mg_splitk_reduce_bf16 (prime N=67, partial K=48/96/512, empty splits)
+            {
+                const uint32_t N = 67u;
+                const float gs = 0.125f;
+                const uint32_t ks[] = {48u, 96u, 512u};
+                const uint32_t ms[] = {1u, 4u, 5u, 7u, 8u};
+                const uint32_t sps[] = {1u, 2u, 3u, 4u, 8u};
+                for (uint32_t K : ks) {
+                    auto [bw, bsc, dw] = make_w(N, K, gs);
+                    for (uint32_t M : ms) {
+                        std::vector<uint16_t> hx((size_t)M * K);
+                        std::vector<double> dx((size_t)M * K);
+                        for (size_t i = 0; i < hx.size(); ++i) {
+                            hx[i] = f32_to_bf16(fdist(rng));
+                            dx[i] = (double)bf16_to_f32(hx[i]);
+                        }
+                        auto ref = cpu_mm(dx, dw, M, N, K);
+                        auto bx = g_ctx.buf(hx.size() * 2u, hx.data());
+                        const uint32_t n_out = M * N;
+                        const uint32_t st = (n_out + 3u) & ~3u;
+                        auto by = g_ctx.buf((n_out + kGuard) * 2u);
+                        auto bp = g_ctx.buf(8u * (size_t)st * sizeof(float));
+                        for (uint32_t sp : sps) {
+                            uint16_t* yp = (uint16_t*)by.contents;
+                            for (size_t i = 0; i < n_out + kGuard; ++i) yp[i] = kBf16Nan;
+                            MgSg8LinearParams lp{M, N, K, gs, sp, st};
+                            id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            [enc setComputePipelineState:p_lin];
+                            [enc setBuffer:bx offset:0 atIndex:0];
+                            [enc setBuffer:bw offset:0 atIndex:1];
+                            [enc setBuffer:bsc offset:0 atIndex:2];
+                            [enc setBuffer:by offset:0 atIndex:3];
+                            [enc setBuffer:(sp > 1u ? bp : by) offset:0 atIndex:4];
+                            [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, 1, sp)
+                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                            if (sp > 1u) {
+                                MgSplitKReduceParams rp{n_out, st, sp, 0u};
+                                uint32_t n4 = (n_out + 3u) / 4u;
+                                [enc setComputePipelineState:p_red];
+                                [enc setBuffer:bp offset:0 atIndex:0];
+                                [enc setBuffer:by offset:0 atIndex:1];
+                                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                                [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            }
+                            [enc endEncoding];
+                            EXPECT_TRUE(g_ctx.run_cb(cb));
+                            check_bf16_oracle(by, ref, 0.25, 0.015);
+                        }
+                    }
+                }
+            }
+
+            // 2. mg_nvfp4_gate_up_swiglu_sg8 (inter=67, K=96, M=4/5/8)
+            {
+                const uint32_t inter = 67u, K = 96u;
+                const float gsg = 0.125f, gsu = 0.1f;
+                auto [bwg, bsg, dwg] = make_w(inter, K, gsg);
+                auto [bwu, bsu, dwu] = make_w(inter, K, gsu);
+                for (uint32_t M : {4u, 5u, 8u}) {
+                    std::vector<uint16_t> hx((size_t)M * K);
+                    std::vector<double> dx((size_t)M * K);
+                    for (size_t i = 0; i < hx.size(); ++i) {
+                        hx[i] = f32_to_bf16(fdist(rng));
+                        dx[i] = (double)bf16_to_f32(hx[i]);
+                    }
+                    auto rg = cpu_mm(dx, dwg, M, inter, K);
+                    auto ru = cpu_mm(dx, dwu, M, inter, K);
+                    std::vector<double> ref(rg.size());
+                    for (size_t i = 0; i < rg.size(); ++i) {
+                        ref[i] = (rg[i] / (1.0 + std::exp(-rg[i]))) * ru[i];
+                    }
+                    auto bx = g_ctx.buf(hx.size() * 2u, hx.data());
+                    auto by = g_ctx.buf((ref.size() + kGuard) * 2u);
+                    uint16_t* yp = (uint16_t*)by.contents;
+                    for (size_t i = 0; i < ref.size() + kGuard; ++i) yp[i] = kBf16Nan;
+                    MgNvfp4GateUpParams gup{M, inter, K, gsg, gsu};
+                    id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    [enc setComputePipelineState:p_gu];
+                    [enc setBuffer:bx offset:0 atIndex:0];
+                    [enc setBuffer:bwg offset:0 atIndex:1];
+                    [enc setBuffer:bsg offset:0 atIndex:2];
+                    [enc setBuffer:bwu offset:0 atIndex:3];
+                    [enc setBuffer:bsu offset:0 atIndex:4];
+                    [enc setBuffer:by offset:0 atIndex:5];
+                    [enc setBytes:&gup length:sizeof(gup) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((inter + 31u) / 32u, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+                    check_bf16_oracle(by, ref, 0.25, 0.025);
+                }
+            }
+
+            // 3. mg_nvfp4_qkvg_sg8 + mg_splitk_reduce_bf16 (odd Nq=67, Nk=19, Nv=19, Ng=35, K=96)
+            {
+                const uint32_t Nq = 67u, Nk = 19u, Nv = 19u, Ng = 35u, K = 96u;
+                const float gsq = 0.125f, gsk = 0.1f, gsv = 0.11f, gsg = 0.09f;
+                auto [wq, sq, dwq] = make_w(Nq, K, gsq);
+                auto [wk, sk, dwk] = make_w(Nk, K, gsk);
+                auto [wv, sv, dwv] = make_w(Nv, K, gsv);
+                auto [wg, sg, dwg] = make_w(Ng, K, gsg);
+                const uint32_t tgx = (Nq + 31u) / 32u + (Nk + 31u) / 32u + (Nv + 31u) / 32u + (Ng + 31u) / 32u;
+                for (uint32_t M : {4u, 5u, 8u}) {
+                    std::vector<uint16_t> hx((size_t)M * K);
+                    std::vector<double> dx((size_t)M * K);
+                    for (size_t i = 0; i < hx.size(); ++i) {
+                        hx[i] = f32_to_bf16(fdist(rng));
+                        dx[i] = (double)bf16_to_f32(hx[i]);
+                    }
+                    auto rq = cpu_mm(dx, dwq, M, Nq, K);
+                    auto rk = cpu_mm(dx, dwk, M, Nk, K);
+                    auto rv = cpu_mm(dx, dwv, M, Nv, K);
+                    auto rg = cpu_mm(dx, dwg, M, Ng, K);
+                    auto bx = g_ctx.buf(hx.size() * 2u, hx.data());
+                    auto yq = g_ctx.buf((rq.size() + kGuard) * 2u);
+                    auto yk = g_ctx.buf((rk.size() + kGuard) * 2u);
+                    auto yv = g_ctx.buf((rv.size() + kGuard) * 2u);
+                    auto yg = g_ctx.buf((rg.size() + kGuard) * 2u);
+                    const uint32_t stq = (M * Nq + 3u) & ~3u;
+                    const uint32_t stk = (M * Nk + 3u) & ~3u;
+                    const uint32_t stv = (M * Nv + 3u) & ~3u;
+                    const uint32_t stg = (M * Ng + 3u) & ~3u;
+                    auto bp = g_ctx.buf(8u * (size_t)(stq + stk + stv + stg) * sizeof(float));
+                    for (uint32_t sp : {1u, 4u, 7u}) {
+                        auto fill_nan = [&](id<MTLBuffer> b, size_t n) {
+                            uint16_t* p = (uint16_t*)b.contents;
+                            for (size_t i = 0; i < n + kGuard; ++i) p[i] = kBf16Nan;
+                        };
+                        fill_nan(yq, rq.size()); fill_nan(yk, rk.size());
+                        fill_nan(yv, rv.size()); fill_nan(yg, rg.size());
+                        const uint32_t off_q = 0u;
+                        const uint32_t off_k = sp * stq;
+                        const uint32_t off_v = off_k + sp * stk;
+                        const uint32_t off_g = off_v + sp * stv;
+                        MgSg8QkvgParams qp{
+                            M, K, Nq, Nk, Nv, Ng, gsq, gsk, gsv, gsg,
+                            sp, 0u, stq, stk, stv, stg, off_q, off_k, off_v, off_g
+                        };
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:p_qkvg];
+                        [enc setBuffer:bx offset:0 atIndex:0];
+                        [enc setBuffer:wq offset:0 atIndex:1]; [enc setBuffer:sq offset:0 atIndex:2];
+                        [enc setBuffer:wk offset:0 atIndex:3]; [enc setBuffer:sk offset:0 atIndex:4];
+                        [enc setBuffer:wv offset:0 atIndex:5]; [enc setBuffer:sv offset:0 atIndex:6];
+                        [enc setBuffer:wg offset:0 atIndex:7]; [enc setBuffer:sg offset:0 atIndex:8];
+                        [enc setBuffer:yq offset:0 atIndex:9]; [enc setBuffer:yk offset:0 atIndex:10];
+                        [enc setBuffer:yv offset:0 atIndex:11]; [enc setBuffer:yg offset:0 atIndex:12];
+                        [enc setBuffer:(sp > 1u ? bp : yq) offset:0 atIndex:13];
+                        [enc setBytes:&qp length:sizeof(qp) atIndex:14];
+                        [enc dispatchThreadgroups:MTLSizeMake(tgx, 1, sp)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (sp > 1u) {
+                            auto red1 = [&](id<MTLBuffer> dst, uint32_t n, uint32_t st, uint32_t bo) {
+                                MgSplitKReduceParams rp{n, st, sp, bo};
+                                uint32_t n4 = (n + 3u) / 4u;
+                                [enc setComputePipelineState:p_red];
+                                [enc setBuffer:bp offset:0 atIndex:0];
+                                [enc setBuffer:dst offset:0 atIndex:1];
+                                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                                [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            };
+                            red1(yq, M * Nq, stq, off_q);
+                            red1(yk, M * Nk, stk, off_k);
+                            red1(yv, M * Nv, stv, off_v);
+                            red1(yg, M * Ng, stg, off_g);
+                        }
+                        [enc endEncoding];
+                        EXPECT_TRUE(g_ctx.run_cb(cb));
+                        check_bf16_oracle(yq, rq, 0.25, 0.015);
+                        check_bf16_oracle(yk, rk, 0.25, 0.015);
+                        check_bf16_oracle(yv, rv, 0.25, 0.015);
+                        check_bf16_oracle(yg, rg, 0.25, 0.015);
+                    }
+                }
+            }
+
+            // 4. mg_nvfp4_lm_head_sg8 (V=131, K=96, M=4/7/8, softcap on/off)
+            {
+                const uint32_t V = 131u, K = 96u;
+                const float gs = 0.125f;
+                auto [bw, bsc, dw] = make_w(V, K, gs);
+                for (uint32_t M : {4u, 7u, 8u}) {
+                    std::vector<uint16_t> hx((size_t)M * K);
+                    std::vector<double> dx((size_t)M * K);
+                    for (size_t i = 0; i < hx.size(); ++i) {
+                        hx[i] = f32_to_bf16(fdist(rng));
+                        dx[i] = (double)bf16_to_f32(hx[i]);
+                    }
+                    auto raw_ref = cpu_mm(dx, dw, M, V, K);
+                    auto bx = g_ctx.buf(hx.size() * 2u, hx.data());
+                    auto bo = g_ctx.buf((raw_ref.size() + kGuard) * sizeof(float));
+                    struct LmCfg { float om, sc; };
+                    for (LmCfg lc : {LmCfg{0.577f, 20.0f}, LmCfg{1.0f, 0.0f}}) {
+                        std::vector<double> ref(raw_ref.size());
+                        double inv_sc = (lc.sc > 0.0f) ? ((double)lc.om / (double)lc.sc) : (double)lc.om;
+                        for (size_t i = 0; i < raw_ref.size(); ++i) {
+                            ref[i] = (lc.sc > 0.0f) ? ((double)lc.sc * std::tanh(raw_ref[i] * inv_sc))
+                                                    : (raw_ref[i] * inv_sc);
+                        }
+                        uint32_t* raw_p = (uint32_t*)bo.contents;
+                        for (size_t i = 0; i < ref.size() + kGuard; ++i) raw_p[i] = kF32Nan;
+                        MgLmHeadParams lp{M, V, K, gs, lc.om, lc.sc};
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:p_lm];
+                        [enc setBuffer:bx offset:0 atIndex:0];
+                        [enc setBuffer:bw offset:0 atIndex:1];
+                        [enc setBuffer:bsc offset:0 atIndex:2];
+                        [enc setBuffer:bo offset:0 atIndex:3];
+                        [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc endEncoding];
+                        EXPECT_TRUE(g_ctx.run_cb(cb));
+                        check_f32_oracle(bo, ref, 0.15, 0.015);
+                    }
+                }
+            }
+        });
         run_test("nemochonk_wide_residual_parity", []() {
             auto p_emb = g_ctx.pso("nc_embed_broadcast");
             auto p_wr = g_ctx.pso("nc_wide_residual_write");
