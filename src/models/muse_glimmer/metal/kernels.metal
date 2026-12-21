@@ -4966,3 +4966,339 @@ kernel void mg_df2_select_top16_greedy(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+// ===== E17: DFlash-2 Block Attention GQA + Split-KV (Metal 4.0) =====
+#if __METAL_VERSION__ >= 400
+struct MgDf2AttnGqaParams {
+    uint anchor_pos;
+    uint B;
+    uint cap;
+    uint window_size;
+    uint Hq;
+    uint Hkv;
+    uint HD;
+    uint num_splits;
+    uint balanced_split;
+};
+
+kernel void mg_df2_block_attn_splitkv_reduce(
+    device const float2* part_ml     [[buffer(0)]],
+    device const float* part_o       [[buffer(1)]],
+    device bfloat* out               [[buffer(2)]],
+    constant MgDf2AttnGqaParams& p   [[buffer(3)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x * 4u + sg_id;
+    uint t = tgid.y;
+    if (h >= p.Hq || t >= p.B || p.HD != 128u || p.num_splits == 0u) return;
+
+    ulong base = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits);
+    float m_all = -FLT_MAX;
+    float l_all = 0.0f;
+    float4 o_all = float4(0.0f);
+    for (uint sp = 0u; sp < p.num_splits; ++sp) {
+        float2 ml = part_ml[base + ulong(sp)];
+        if (ml.y <= 0.0f) continue;
+        float m_new = max(m_all, ml.x);
+        float c1 = (l_all > 0.0f) ? exp2(m_all - m_new) : 0.0f;
+        float c2 = exp2(ml.x - m_new);
+        float4 po = reinterpret_cast<device const float4*>(part_o + (base + ulong(sp)) * 128ul)[lane];
+        l_all = l_all * c1 + ml.y * c2;
+        o_all = fma(float4(c2), po, o_all * c1);
+        m_all = m_new;
+    }
+    float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    ulong q_off = (ulong(t) * ulong(p.Hq) + ulong(h)) * 128ul;
+    reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4(o_all * inv_l);
+}
+
+kernel void mg_df2_block_attn_gqa_32x64(
+    device const bfloat* q_blk       [[buffer(0)]],
+    device const bfloat* k_blk       [[buffer(1)]],
+    device const bfloat* v_blk       [[buffer(2)]],
+    device const bfloat* k_cache     [[buffer(3)]],
+    device const bfloat* v_cache     [[buffer(4)]],
+    device bfloat* out               [[buffer(5)]],
+    device float2* part_ml           [[buffer(6)]],
+    device float* part_o             [[buffer(7)]],
+    constant MgDf2AttnGqaParams& p   [[buffer(8)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    constexpr uint HD = 128u;
+    constexpr uint MT = 32u;
+    constexpr uint BK = 64u;
+    uint kv_head = tgid.x;
+    uint sp = tgid.z;
+    if (kv_head >= p.Hkv || sp >= p.num_splits || p.num_splits == 0u ||
+        p.HD != HD || p.Hkv == 0u || p.B == 0u || p.cap == 0u || (p.Hq % p.Hkv) != 0u) return;
+    uint G = p.Hq / p.Hkv;
+    if (G == 0u || G > MT || (MT % G) != 0u) return;
+    uint B_t = MT / G;
+    uint q_base = tgid.y * B_t;
+    if (q_base >= p.B) return;
+    uint nt = min(B_t, p.B - q_base);
+    uint valid_rows = nt * G;
+
+    uint min_q_pos = p.anchor_pos + q_base;
+    uint c_begin = (min_q_pos + 1u > p.window_size) ? (min_q_pos + 1u - p.window_size) : 0u;
+    if (c_begin > p.anchor_pos) c_begin = p.anchor_pos;
+    uint k_limit = p.anchor_pos + p.B;
+    uint n_kv_tiles = (k_limit > c_begin) ? ((k_limit - c_begin + BK - 1u) / BK) : 0u;
+    uint ks = 0u, ke = 0u;
+    mg_gqa_compute_kv_split_bounds(c_begin, k_limit, n_kv_tiles, sp, p.num_splits, BK, p.balanced_split, ks, ke);
+
+    if (ks >= ke) {
+        if (p.num_splits > 1u) {
+            if (tid < valid_rows) {
+                uint dt = tid / G;
+                uint gh = tid - dt * G;
+                uint h = kv_head * G + gh;
+                ulong pidx = (ulong(q_base + dt) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits) + ulong(sp);
+                part_ml[pidx] = float2(-FLT_MAX, 0.0f);
+            }
+        } else {
+            uint rr = tid >> 3u;
+            uint cc = (tid & 7u) * 16u;
+            if (rr < valid_rows) {
+                uint dt = rr / G;
+                uint gh = rr - dt * G;
+                uint h = kv_head * G + gh;
+                ulong off = (ulong(q_base + dt) * ulong(p.Hq) + ulong(h)) * 128ul + ulong(cc);
+                device bfloat4* d4 = reinterpret_cast<device bfloat4*>(out + off);
+                d4[0] = bfloat4(0.0bf); d4[1] = bfloat4(0.0bf); d4[2] = bfloat4(0.0bf); d4[3] = bfloat4(0.0bf);
+            }
+        }
+        return;
+    }
+
+    float scale2 = rsqrt(float(HD)) * 1.4426950408889634f;
+
+    threadgroup bfloat sQ[MT * HD];
+    threadgroup bfloat sKV[BK * HD];
+    threadgroup bfloat sP[MT * BK];
+    threadgroup float sM[MT];
+    threadgroup float sL[MT];
+    threadgroup float sAlpha[MT];
+
+    uint r_load = tid >> 3u;
+    uint c_load = (tid & 7u) * 16u;
+    threadgroup bfloat4* q_dst4 = reinterpret_cast<threadgroup bfloat4*>(sQ + r_load * HD + c_load);
+    if (r_load < valid_rows) {
+        uint dt = r_load / G;
+        uint gh = r_load - dt * G;
+        uint h = kv_head * G + gh;
+        ulong q_off = (ulong(q_base + dt) * ulong(p.Hq) + ulong(h)) * 128ul + ulong(c_load);
+        device const bfloat4* qp4 = reinterpret_cast<device const bfloat4*>(q_blk + q_off);
+        q_dst4[0] = qp4[0]; q_dst4[1] = qp4[1]; q_dst4[2] = qp4[2]; q_dst4[3] = qp4[3];
+    } else {
+        q_dst4[0] = bfloat4(0.0bf); q_dst4[1] = bfloat4(0.0bf); q_dst4[2] = bfloat4(0.0bf); q_dst4[3] = bfloat4(0.0bf);
+    }
+    if (tid < MT) {
+        sM[tid] = -FLT_MAX;
+        sL[tid] = 0.0f;
+        sAlpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto tQ = tensor<threadgroup bfloat, extents<int32_t, 128, 32>, tensor_inline>(sQ, extents<int32_t, 128, 32>());
+    auto tK = tensor<threadgroup bfloat, extents<int32_t, 128, 64>, tensor_inline>(sKV, extents<int32_t, 128, 64>());
+    auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 32>, tensor_inline>(sP, extents<int32_t, 64, 32>());
+    auto tV = tensor<threadgroup bfloat, extents<int32_t, 128, 64>, tensor_inline>(sKV, extents<int32_t, 128, 64>());
+
+    constexpr auto descQK = matmul2d_descriptor(32, 64, 128, false, true, true);
+    matmul2d<descQK, execution_simdgroups<8>> opQK;
+    constexpr auto descPV = matmul2d_descriptor(32, 128, 64, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descPV, execution_simdgroups<8>> opPV;
+    auto cS = opQK.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    auto cO = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    for (uint i = 0u; i < cO.get_capacity(); ++i) {
+        if (cO.is_valid_element(i)) cO[i] = 0.0f;
+    }
+
+    uint q_row = tid >> 3u;
+    uint sub_c = tid & 7u;
+    uint j0 = sub_c * 8u;
+    uint row_dt = q_row / G;
+    uint q_pos = p.anchor_pos + q_base + row_dt;
+    uint q_k_start = (q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
+    if (q_k_start > p.anchor_pos) q_k_start = p.anchor_pos;
+
+    for (uint kp0 = ks; kp0 < ke; kp0 += BK) {
+        uint n_kv = min(BK, ke - kp0);
+        for (uint p2 = 0u; p2 < 2u; ++p2) {
+            uint rr = r_load + p2 * 32u;
+            threadgroup bfloat4* kv_dst4 = reinterpret_cast<threadgroup bfloat4*>(sKV + rr * HD + c_load);
+            if (rr < n_kv) {
+                uint kp = kp0 + rr;
+                device const bfloat4* kp4;
+                if (kp < p.anchor_pos) {
+                    uint slot_k = kp % p.cap;
+                    ulong off = (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_load);
+                    kp4 = reinterpret_cast<device const bfloat4*>(k_cache + off);
+                } else {
+                    uint jb = kp - p.anchor_pos;
+                    ulong off = (ulong(jb) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_load);
+                    kp4 = reinterpret_cast<device const bfloat4*>(k_blk + off);
+                }
+                kv_dst4[0] = kp4[0]; kv_dst4[1] = kp4[1]; kv_dst4[2] = kp4[2]; kv_dst4[3] = kp4[3];
+            } else {
+                kv_dst4[0] = bfloat4(0.0bf); kv_dst4[1] = bfloat4(0.0bf); kv_dst4[2] = bfloat4(0.0bf); kv_dst4[3] = bfloat4(0.0bf);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        opQK.run(tQ, tK, cS);
+        threadgroup float* sS = reinterpret_cast<threadgroup float*>(sKV);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 0u; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) {
+                auto idx = cS.get_multidimensional_index(i);
+                sS[uint(idx[1]) * BK + uint(idx[0])] = cS[i] * scale2;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (q_row < valid_rows) {
+            float vals[8];
+            float m_loc = -FLT_MAX;
+            bool full_interior = (n_kv == BK) && (kp0 >= q_k_start);
+            if (full_interior) {
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    float v = sS[q_row * BK + j0 + jj];
+                    vals[jj] = v;
+                    m_loc = max(m_loc, v);
+                }
+            } else {
+                for (uint jj = 0u; jj < 8u; ++jj) {
+                    uint j = j0 + jj;
+                    uint kp = kp0 + j;
+                    if (j < n_kv && kp >= q_k_start) {
+                        float v = sS[q_row * BK + j];
+                        vals[jj] = v;
+                        m_loc = max(m_loc, v);
+                    } else {
+                        vals[jj] = -FLT_MAX;
+                    }
+                }
+            }
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1u));
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 2u));
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 4u));
+            if (m_loc <= -1e30f) {
+                for (uint jj = 0u; jj < 8u; ++jj) sP[q_row * BK + j0 + jj] = bfloat(0.0bf);
+                if (sub_c == 0u) sAlpha[q_row] = 1.0f;
+            } else {
+                float m_old = sM[q_row];
+                float m_new = max(m_old, m_loc);
+                float al = (m_old > -1e30f) ? exp2(m_old - m_new) : 0.0f;
+                float l_loc = 0.0f;
+                if (full_interior) {
+                    for (uint jj = 0u; jj < 8u; ++jj) {
+                        float pr = exp2(vals[jj] - m_new);
+                        l_loc += pr;
+                        sP[q_row * BK + j0 + jj] = bfloat(pr);
+                    }
+                } else {
+                    for (uint jj = 0u; jj < 8u; ++jj) {
+                        uint j = j0 + jj;
+                        uint kp = kp0 + j;
+                        if (j < n_kv && kp >= q_k_start) {
+                            float pr = exp2(vals[jj] - m_new);
+                            l_loc += pr;
+                            sP[q_row * BK + j] = bfloat(pr);
+                        } else {
+                            sP[q_row * BK + j] = bfloat(0.0bf);
+                        }
+                    }
+                }
+                l_loc += simd_shuffle_xor(l_loc, 1u);
+                l_loc += simd_shuffle_xor(l_loc, 2u);
+                l_loc += simd_shuffle_xor(l_loc, 4u);
+                if (sub_c == 0u) {
+                    sAlpha[q_row] = al;
+                    sM[q_row] = m_new;
+                    sL[q_row] = sL[q_row] * al + l_loc;
+                }
+            }
+        } else {
+            for (uint jj = 0u; jj < 8u; ++jj) sP[q_row * BK + j0 + jj] = bfloat(0.0bf);
+            if (sub_c == 0u) sAlpha[q_row] = 1.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint p2 = 0u; p2 < 2u; ++p2) {
+            uint rr = r_load + p2 * 32u;
+            threadgroup bfloat4* kv_dst4 = reinterpret_cast<threadgroup bfloat4*>(sKV + rr * HD + c_load);
+            if (rr < n_kv) {
+                uint kp = kp0 + rr;
+                device const bfloat4* vp4;
+                if (kp < p.anchor_pos) {
+                    uint slot_k = kp % p.cap;
+                    ulong off = (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_load);
+                    vp4 = reinterpret_cast<device const bfloat4*>(v_cache + off);
+                } else {
+                    uint jb = kp - p.anchor_pos;
+                    ulong off = (ulong(jb) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_load);
+                    vp4 = reinterpret_cast<device const bfloat4*>(v_blk + off);
+                }
+                kv_dst4[0] = vp4[0]; kv_dst4[1] = vp4[1]; kv_dst4[2] = vp4[2]; kv_dst4[3] = vp4[3];
+            } else {
+                kv_dst4[0] = bfloat4(0.0bf); kv_dst4[1] = bfloat4(0.0bf); kv_dst4[2] = bfloat4(0.0bf); kv_dst4[3] = bfloat4(0.0bf);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0u; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                auto idx = cO.get_multidimensional_index(i);
+                cO[i] *= sAlpha[uint(idx[1])];
+            }
+        }
+        opPV.run(tP, tV, cO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (p.num_splits > 1u) {
+        if (tid < valid_rows) {
+            uint dt = tid / G;
+            uint gh = tid - dt * G;
+            uint h = kv_head * G + gh;
+            ulong pidx = (ulong(q_base + dt) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits) + ulong(sp);
+            part_ml[pidx] = (sL[tid] > 0.0f) ? float2(sM[tid], sL[tid]) : float2(-FLT_MAX, 0.0f);
+        }
+        for (uint i = 0u; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                auto idx = cO.get_multidimensional_index(i);
+                uint d = uint(idx[0]);
+                uint qr = uint(idx[1]);
+                if (qr < valid_rows && d < HD) {
+                    uint dt = qr / G;
+                    uint gh = qr - dt * G;
+                    uint h = kv_head * G + gh;
+                    ulong pidx = (ulong(q_base + dt) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits) + ulong(sp);
+                    part_o[pidx * 128ul + ulong(d)] = cO[i];
+                }
+            }
+        }
+    } else {
+        for (uint i = 0u; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                auto idx = cO.get_multidimensional_index(i);
+                uint d = uint(idx[0]);
+                uint qr = uint(idx[1]);
+                if (qr < valid_rows && d < HD) {
+                    uint dt = qr / G;
+                    uint gh = qr - dt * G;
+                    uint h = kv_head * G + gh;
+                    float inv_l = (sL[qr] > 0.0f) ? (1.0f / sL[qr]) : 0.0f;
+                    ulong off = (ulong(q_base + dt) * ulong(p.Hq) + ulong(h)) * 128ul + ulong(d);
+                    out[off] = bfloat(cO[i] * inv_l);
+                }
+            }
+        }
+    }
+}
+#endif

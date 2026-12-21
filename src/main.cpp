@@ -3042,6 +3042,7 @@ int main(int argc, char** argv) {
                    << ",\"attn_split_kv\":\"" << wg_json_escape(sd.attn_split_kv) << "\""
                    << ",\"gqa_attn\":\"" << wg_json_escape(sd.gqa_attn) << "\""
                    << ",\"gqa_balanced_split\":\"" << wg_json_escape(sd.gqa_balanced_split) << "\""
+                   << ",\"df2_attn_gqa\":\"" << wg_json_escape(sd.df2_attn_gqa) << "\""
                    << ",\"sg8_verify\":\"" << wg_json_escape(sd.sg8_verify) << "\""
                    << ",\"gate_up_sg8\":\"" << wg_json_escape(sd.gate_up_sg8) << "\""
                    << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
@@ -3105,6 +3106,8 @@ int main(int argc, char** argv) {
                    << ",\"wait_count\":" << d.wait_count
                    << ",\"df2_gpu_selector_calls\":" << d.df2_gpu_selector_calls
                    << ",\"df2_chained_round_calls\":" << d.df2_chained_round_calls
+                   << ",\"df2_attn_gqa_calls\":" << d.df2_attn_gqa_calls
+                   << ",\"df2_attn_legacy_calls\":" << d.df2_attn_legacy_calls
                    << ",\"gpu_cb_ms\":" << d.gpu_cb_ms
                    << ",\"attn_gqa_sram32\":" << d.attn_gqa_sram32
                    << ",\"attn_gqa_devq64\":" << d.attn_gqa_devq64

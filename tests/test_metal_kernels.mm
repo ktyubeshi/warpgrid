@@ -69,6 +69,8 @@ struct E7TraceSnapshot {
     uint64_t wait_count = 0;
     uint64_t df2_gpu_selector_calls = 0;
     uint64_t df2_chained_round_calls = 0;
+    uint64_t df2_attn_gqa_calls = 0;
+    uint64_t df2_attn_legacy_calls = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
     uint64_t gate_up_sg8_variant_calls[6] = {};
@@ -114,6 +116,12 @@ void run_df2_select_probe(MuseGlimmerModel& m, uint32_t nd, uint32_t sel_rank, u
                           int32_t anchor_tok, const float* h_top_v, const int32_t* h_top_i,
                           const uint16_t* h_h_sel, const uint16_t* h_pred_cb, const uint16_t* h_succ_cb,
                           int32_t* h_out_drafts, int32_t* h_out_verify_toks, float* h_out_conf);
+void run_df2_block_attn_probe(MuseGlimmerModel& m, uint32_t anchor_pos, uint32_t B, uint32_t cap,
+                              uint32_t window_size, uint32_t Hq, uint32_t Hkv, uint32_t HD,
+                              uint32_t num_splits, uint32_t balanced_split,
+                              const uint16_t* h_q_blk, const uint16_t* h_k_blk, const uint16_t* h_v_blk,
+                              const uint16_t* h_k_cache, const uint16_t* h_v_cache,
+                              uint16_t* h_out, uint32_t guard_elems, uint16_t canary);
 int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
                      const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
                      float gscale, uint16_t* h_y, uint32_t guard_elems,
@@ -18509,6 +18517,229 @@ int main() {
             EXPECT_TRUE(gs_ch == 5u && ch_ch == 5u);
             // wait_count drops by 5 (1 wait saved per round: draft+verify combined into 1 CB)
             EXPECT_TRUE(w_ch + 5u == w_off);
+        });
+        run_test("muse_glimmer_metal_e17_df2_block_attn_gqa", []() {
+            namespace fs = std::filesystem;
+            struct EnvGuard {
+                const char* key; std::string old_val; bool had_old = false;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* o = std::getenv(k)) { had_old = true; old_val = o; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            EXPECT_TRUE(ink::resolve_mg_df2_attn_gqa_splits(0u, 16u, 2048u) == 1u);
+            EXPECT_TRUE(ink::resolve_mg_df2_attn_gqa_splits(128u, 16u, 2048u) == 2u);
+            EXPECT_TRUE(ink::resolve_mg_df2_attn_gqa_splits(512u, 16u, 2048u) == 4u);
+            EXPECT_TRUE(ink::resolve_mg_df2_attn_gqa_splits(2048u, 16u, 2048u) == 8u);
+            EXPECT_TRUE(ink::parse_mg_df2_attn_gqa_env("auto").mode == -1);
+            EXPECT_TRUE(ink::parse_mg_df2_attn_gqa_env("off").mode == 0);
+            EXPECT_TRUE(ink::parse_mg_df2_attn_gqa_env("on").mode == 1);
+            EXPECT_TRUE(!ink::parse_mg_df2_attn_gqa_env("bogus").valid);
+
+            auto tmp = fs::temp_directory_path() / ("wg_e17_df2_" + std::to_string((long)getpid()));
+            struct Guard { fs::path p; ~Guard() { std::error_code ec; fs::remove_all(p, ec); } } guard{tmp};
+            fs::path base = tmp / "base", df2_dir = tmp / "df2";
+            fs::create_directories(base); fs::create_directories(df2_dir);
+            std::mt19937 rng(17017);
+            std::uniform_int_distribution<int> bdist(0, 255);
+            const int V = 256, D = 128, I = 256, Hq = 32, Hkv = 2, HD = 128;
+            auto write_st = [&](const fs::path& dir, const std::string& cfg_json, auto populate) {
+                std::ofstream(dir / "config.json") << cfg_json;
+                std::vector<uint8_t> pay; std::string hdr = "{"; bool first = true;
+                auto add_t = [&](const std::string& name, const std::string& dt, const std::vector<int>& sh, const void* ptr, size_t nb) {
+                    while (pay.size() & 15u) pay.push_back(0u);
+                    size_t st = pay.size(); pay.insert(pay.end(), (const uint8_t*)ptr, (const uint8_t*)ptr + nb);
+                    if (!first) hdr += ','; first = false;
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                    for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(sh[i]); }
+                    hdr += "],\"data_offsets\":[" + std::to_string(st) + "," + std::to_string(st + nb) + "]}";
+                };
+                auto add_bf16 = [&](const std::string& name, int n, float bias = 0.0f) {
+                    std::vector<uint16_t> w((size_t)n);
+                    for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(bias + 0.04f * std::sin((float)(i + 1) * 0.17f));
+                    add_t(name, "BF16", {n}, w.data(), w.size() * 2u);
+                };
+                auto add_bf16_sh = [&](const std::string& name, const std::vector<int>& sh, float sc = 0.03f) {
+                    int n = 1; for (int d : sh) n *= d;
+                    std::vector<uint16_t> w((size_t)n);
+                    for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(sc * std::cos((float)(i + 1) * 0.11f));
+                    add_t(name, "BF16", sh, w.data(), w.size() * 2u);
+                };
+                auto add_fp4 = [&](const std::string& pref, int N, int K) {
+                    std::vector<uint8_t> f((size_t)N * (K / 2)), s((size_t)N * (K / 16));
+                    for (auto& b : f) b = (uint8_t)bdist(rng); for (auto& b : s) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                    float gs = 0.05f;
+                    add_t(pref + ".weight", "U8", {N, K / 2}, f.data(), f.size());
+                    add_t(pref + ".weight_scale", "F8_E4M3", {N, K / 16}, s.data(), s.size());
+                    add_t(pref + ".weight_scale_2", "F32", {1}, &gs, 4u);
+                };
+                populate(add_bf16, add_bf16_sh, add_fp4);
+                hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+            };
+            write_st(base,
+                R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":128,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})",
+                [&](auto& ab, auto&, auto& af) {
+                    af("model.language_model.embed_tokens", V, D); af("lm_head", V, D); ab("model.language_model.norm.weight", D, 1.0f);
+                    for (int l = 0; l < 2; ++l) {
+                        std::string lp = "model.language_model.layers." + std::to_string(l);
+                        ab(lp + ".input_layernorm.weight", D, 1.0f); ab(lp + ".post_attention_layernorm.weight", D, 0.0f);
+                        ab(lp + ".pre_feedforward_layernorm.weight", D, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", D, 0.0f);
+                        af(lp + ".self_attn.q_proj", Hq * HD, D); af(lp + ".self_attn.k_proj", Hkv * HD, D);
+                        af(lp + ".self_attn.v_proj", Hkv * HD, D); af(lp + ".self_attn.gate_proj", Hq * HD, D);
+                        af(lp + ".self_attn.o_proj", D, Hq * HD);
+                        af(lp + ".mlp.gate_proj", I, D); af(lp + ".mlp.up_proj", I, D); af(lp + ".mlp.down_proj", D, I);
+                    }
+                });
+            write_st(df2_dir,
+                R"({"num_hidden_layers":1,"hidden_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"intermediate_size":256,"rms_norm_eps":1e-5,"sliding_window":128,"rope_theta":500000.0,"dflash_config":{"block_size":8,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1]}})",
+                [&](auto& ab, auto& abs, auto& af) {
+                    af("fc", D, D); ab("hidden_norm.weight", D, 1.0f); ab("norm.weight", D, 1.0f);
+                    abs("candidate_selector.hidden_projection.weight", {16, D});
+                    abs("candidate_selector.predecessor_codebook", {V, 16});
+                    abs("candidate_selector.successor_codebook", {V, 16});
+                    std::string lp = "layers.0";
+                    ab(lp + ".input_layernorm.weight", D, 1.0f); ab(lp + ".post_attention_layernorm.weight", D, 1.0f);
+                    ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                    abs(lp + ".attention_conv.base_kernel", {D, 4});
+                    abs(lp + ".attention_conv.kernel_projection.weight", {4 * (D / 16), D});
+                    abs(lp + ".mlp_conv.base_kernel", {D, 4});
+                    abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (D / 16), D});
+                    af(lp + ".self_attn.q_proj", 512, D); af(lp + ".self_attn.k_proj", 256, D);
+                    af(lp + ".self_attn.v_proj", 256, D); af(lp + ".self_attn.o_proj", D, 512);
+                    af(lp + ".mlp.gate_proj", I, D); af(lp + ".mlp.up_proj", I, D); af(lp + ".mlp.down_proj", D, I);
+                });
+
+            // 1. Direct kernel accuracy test (B=16, Hq=32, Hkv=8, HD=128)
+            {
+                EnvGuard eg("WARPGRID_MG_DF2_ATTN_GQA", "on");
+                ink::MuseGlimmerModel m;
+                m.enable_prefix_snapshots = false;
+                m.dflash2_dir = df2_dir.string();
+                m.draft_k = 7;
+                m.load(base.string(), 2048, 512, 1);
+                auto rs = ink::mg_test_internal::inspect_runtime_state(m);
+                if (rs.metal4_lib) {
+                    const uint32_t dB = 16u, dHq = 32u, dHkv = 8u, dHD = 128u, cap = 2048u, win = 2048u;
+                    const uint32_t guard_n = 128u;
+                    const uint16_t canary = 0x5AA5u;
+                    std::normal_distribution<float> nd(0.0f, 0.35f);
+                    std::vector<uint16_t> qb((size_t)dB * dHq * dHD), kb((size_t)dB * dHkv * dHD), vb((size_t)dB * dHkv * dHD);
+                    std::vector<uint16_t> kc((size_t)cap * dHkv * dHD), vc((size_t)cap * dHkv * dHD);
+                    for (auto& x : qb) x = f32_to_bf16(nd(rng));
+                    for (auto& x : kb) x = f32_to_bf16(nd(rng));
+                    for (auto& x : vb) x = f32_to_bf16(nd(rng));
+                    for (auto& x : kc) x = f32_to_bf16(nd(rng));
+                    for (auto& x : vc) x = f32_to_bf16(nd(rng));
+                    const double scale = 1.0 / std::sqrt((double)dHD);
+                    for (uint32_t anchor : {0u, 17u, 533u, 2048u, 3500u}) {
+                        std::vector<double> ref((size_t)dB * dHq * dHD, 0.0);
+                        for (uint32_t t = 0u; t < dB; ++t) {
+                            uint32_t qp = anchor + t;
+                            uint32_t cs = (qp + 1u > win) ? (qp + 1u - win) : 0u;
+                            for (uint32_t h = 0u; h < dHq; ++h) {
+                                uint32_t kh = h / (dHq / dHkv);
+                                const uint16_t* qptr = qb.data() + ((size_t)t * dHq + h) * dHD;
+                                double max_s = -1e300;
+                                uint32_t n_c = (anchor > cs) ? (anchor - cs) : 0u;
+                                std::vector<double> sc((size_t)n_c + dB);
+                                for (uint32_t i = 0u; i < n_c; ++i) {
+                                    uint32_t sl = (cs + i) % cap;
+                                    const uint16_t* kptr = kc.data() + ((size_t)sl * dHkv + kh) * dHD;
+                                    double d = 0.0;
+                                    for (uint32_t c = 0u; c < dHD; ++c) d += (double)bf16_to_f32(qptr[c]) * (double)bf16_to_f32(kptr[c]);
+                                    d *= scale; sc[i] = d; if (d > max_s) max_s = d;
+                                }
+                                for (uint32_t j = 0u; j < dB; ++j) {
+                                    const uint16_t* kptr = kb.data() + ((size_t)j * dHkv + kh) * dHD;
+                                    double d = 0.0;
+                                    for (uint32_t c = 0u; c < dHD; ++c) d += (double)bf16_to_f32(qptr[c]) * (double)bf16_to_f32(kptr[c]);
+                                    d *= scale; sc[n_c + j] = d; if (d > max_s) max_s = d;
+                                }
+                                double l = 0.0;
+                                std::vector<double> acc(dHD, 0.0);
+                                for (uint32_t i = 0u; i < n_c; ++i) {
+                                    double pr = std::exp(sc[i] - max_s); l += pr;
+                                    uint32_t sl = (cs + i) % cap;
+                                    const uint16_t* vptr = vc.data() + ((size_t)sl * dHkv + kh) * dHD;
+                                    for (uint32_t c = 0u; c < dHD; ++c) acc[c] += pr * (double)bf16_to_f32(vptr[c]);
+                                }
+                                for (uint32_t j = 0u; j < dB; ++j) {
+                                    double pr = std::exp(sc[n_c + j] - max_s); l += pr;
+                                    const uint16_t* vptr = vb.data() + ((size_t)j * dHkv + kh) * dHD;
+                                    for (uint32_t c = 0u; c < dHD; ++c) acc[c] += pr * (double)bf16_to_f32(vptr[c]);
+                                }
+                                double* rptr = ref.data() + ((size_t)t * dHq + h) * dHD;
+                                for (uint32_t c = 0u; c < dHD; ++c) rptr[c] = acc[c] / l;
+                            }
+                        }
+                        for (uint32_t sp : {1u, 4u, 8u}) {
+                            std::vector<uint16_t> out((size_t)dB * dHq * dHD + guard_n, 0);
+                            ink::mg_test_internal::run_df2_block_attn_probe(
+                                m, anchor, dB, cap, win, dHq, dHkv, dHD, sp, 1u,
+                                qb.data(), kb.data(), vb.data(), kc.data(), vc.data(),
+                                out.data(), guard_n, canary);
+                            double err2 = 0.0, ref2 = 0.0;
+                            size_t n_o = (size_t)dB * dHq * dHD;
+                            for (size_t i = 0; i < n_o; ++i) {
+                                double rv = ref[i];
+                                double gv = (double)bf16_to_f32(out[i]);
+                                EXPECT_TRUE(std::isfinite(gv));
+                                double diff = gv - rv;
+                                err2 += diff * diff;
+                                ref2 += rv * rv;
+                            }
+                            for (size_t i = 0; i < guard_n; ++i) EXPECT_TRUE(out[n_o + i] == canary);
+                            double rel = std::sqrt(err2 / std::max(ref2, 1e-30));
+                            EXPECT_TRUE(rel < 0.005);
+                        }
+                    }
+                }
+            }
+
+            // 2. End-to-end synthetic DF2 draft round check (G=2)
+            std::vector<int32_t> prompt = {5, 11, 23, 37, 41, 53, 67, 71, 89, 97};
+            auto run_e17 = [&](const char* mode, uint64_t& gqa_calls, uint64_t& leg_calls,
+                               std::vector<int32_t>& traj) {
+                EnvGuard eg("WARPGRID_MG_DF2_ATTN_GQA", mode);
+                ink::MuseGlimmerModel m;
+                m.enable_prefix_snapshots = false;
+                m.dflash2_dir = df2_dir.string();
+                m.draft_k = 7;
+                m.load(base.string(), 2048, 512, 1);
+                m.reset_cache(0);
+                int32_t anchor = m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0, 0);
+                m.commit_dspark_context((int)prompt.size(), 0, 0, 0);
+                int pos = (int)prompt.size();
+                traj = {anchor};
+                std::vector<int32_t> drafts(7), vin(8), vout(8);
+                ink::mg_test_internal::begin_silent_trace(m);
+                for (int r = 0; r < 4; ++r) {
+                    m.draft_tokens(anchor, pos, 7, drafts.data(), 0);
+                    vin[0] = anchor;
+                    for (int i = 0; i < 7; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                    m.forward_verify_greedy(vin.data(), 8, pos, vout.data(), 0);
+                    int acc = 0;
+                    while (acc < 7 && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
+                    for (int i = 0; i < acc; ++i) traj.push_back(drafts[(size_t)i]);
+                    anchor = vout[(size_t)acc];
+                    traj.push_back(anchor);
+                    m.commit_dspark_context(acc + 1, pos, 0, 0);
+                    pos += acc + 1;
+                }
+                auto tr = ink::mg_test_internal::read_e7_trace(m);
+                gqa_calls = tr.df2_attn_gqa_calls;
+                leg_calls = tr.df2_attn_legacy_calls;
+            };
+            uint64_t g_off = 0, l_off = 0, g_on = 0, l_on = 0;
+            std::vector<int32_t> t_off, t_on;
+            run_e17("off", g_off, l_off, t_off);
+            run_e17("on", g_on, l_on, t_on);
+            EXPECT_TRUE(g_off == 0u && l_off == 4u);
+            EXPECT_TRUE(g_on == 4u && l_on == 0u);
+            EXPECT_TRUE(t_off == t_on);
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;

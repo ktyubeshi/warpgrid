@@ -313,6 +313,23 @@ inline void mg_gqa_split_tile_range(uint32_t sp, uint32_t num_splits, uint32_t n
     t1 = (uint32_t)(((uint64_t)(sp + 1u) * (uint64_t)n_kv_tiles) / (uint64_t)num_splits);
 }
 
+inline MgEnvParseResult parse_mg_df2_attn_gqa_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline bool resolve_mg_df2_attn_gqa_enabled(int mode) {
+    return mode == 1;
+}
+
+inline uint32_t resolve_mg_df2_attn_gqa_splits(uint32_t anchor_pos, uint32_t B, uint32_t window_size) {
+    uint32_t hist = (window_size > 0u && anchor_pos > window_size) ? window_size : anchor_pos;
+    uint32_t n_eff = hist + B;
+    uint32_t n_tiles = (n_eff + 63u) / 64u;
+    if (n_tiles <= 1u) return 1u;
+    uint32_t sp = (n_eff < 256u) ? 2u : (n_eff < 1024u) ? 4u : 8u;
+    return (sp < n_tiles) ? sp : n_tiles;
+}
+
 inline MgEnvParseResult parse_mg_prefix_blit_coalesce_env(const char* raw) {
     return muse_glimmer_parse_gqa_attn_env(raw);
 }

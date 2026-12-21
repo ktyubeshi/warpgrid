@@ -48,6 +48,7 @@ public:
         std::string attn_split_kv;
         std::string gqa_attn;
         std::string gqa_balanced_split;
+        std::string df2_attn_gqa;
         std::string sg8_verify;
         std::string gate_up_sg8;
         std::string prefill_gemm;
@@ -78,6 +79,8 @@ public:
         uint64_t last_layer_kv_proj_chunks = 0;
         uint64_t df2_gpu_selector_calls = 0;
         uint64_t df2_chained_round_calls = 0;
+        uint64_t df2_attn_gqa_calls = 0;
+        uint64_t df2_attn_legacy_calls = 0;
         uint32_t splits_req_min = 0;
         uint32_t splits_req_max = 0;
         uint32_t splits_act_min = 0;
