@@ -3052,6 +3052,7 @@ int main(int argc, char** argv) {
                    << ",\"kv_only_prefill\":\"" << wg_json_escape(sd.kv_only_prefill) << "\""
                    << ",\"resident_bf16\":\"" << wg_json_escape(sd.resident_bf16) << "\""
                    << ",\"quant_format\":\"" << wg_json_escape(sd.quant_format) << "\""
+                   << ",\"int4_fast\":\"" << wg_json_escape(sd.int4_fast) << "\""
                    << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
                    << ",\"max_seq_len\":" << mgmodel.max_seq_len
                    << ",\"max_chunk\":" << mgmodel.max_batch_tokens

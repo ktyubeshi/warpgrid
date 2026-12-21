@@ -624,6 +624,8 @@ struct MuseGlimmerModel::Impl {
     int prefix_blit_coalesce_mode = -1;
     bool prefix_blit_coalesce_enabled = false;
     int kv_only_prefill_mode = -1;
+    int int4_fast_mode = -1;
+    bool int4_fast_enabled = true;
     MgGpuDf2VerifyMode gpu_df2_verify_mode = MgGpuDf2VerifyMode::Auto;
     bool trace_dispatch = false;
     bool trace_printed = false;
@@ -946,11 +948,19 @@ struct MuseGlimmerModel::Impl {
         NSError* err = nil;
         if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
             MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-            bool b1 = false;
-            [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
-            fn = [lib newFunctionWithName:ns constantValues:cv error:&err];
-            if (!fn) throw std::runtime_error(std::string("Metal specialized function failed for ") + name + ": " +
-                                              (err ? err.localizedDescription.UTF8String : "unknown"));
+            bool need_spec = false;
+            bool b_false = false;
+            for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
+                if (c.index == 1 || c.index == 2) {
+                    [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
+                    need_spec = true;
+                }
+            }
+            if (need_spec) {
+                fn = [lib newFunctionWithName:ns constantValues:cv error:&err];
+                if (!fn) throw std::runtime_error(std::string("Metal specialized function failed for ") + name + ": " +
+                                                  (err ? err.localizedDescription.UTF8String : "unknown"));
+            }
         }
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) {
@@ -970,13 +980,21 @@ struct MuseGlimmerModel::Impl {
         NSError* err = nil;
         if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
             MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-            bool b1 = false;
-            [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
-            fn = [lib newFunctionWithName:ns constantValues:cv error:&err];
-            if (!fn) {
-                optional_pso_status.push_back({name, false,
-                                               err ? err.localizedDescription.UTF8String : "specialize_error"});
-                return nil;
+            bool need_spec = false;
+            bool b_false = false;
+            for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
+                if (c.index == 1 || c.index == 2) {
+                    [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
+                    need_spec = true;
+                }
+            }
+            if (need_spec) {
+                fn = [lib newFunctionWithName:ns constantValues:cv error:&err];
+                if (!fn) {
+                    optional_pso_status.push_back({name, false,
+                                                   err ? err.localizedDescription.UTF8String : "specialize_error"});
+                    return nil;
+                }
             }
         }
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
@@ -992,8 +1010,9 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> make_pso_u32(const char* name, uint32_t c0) {
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
         [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:0];
-        bool b1 = false;
-        [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+        bool b_false = false;
+        [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:1];
+        [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:2];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
                                        constantValues:cv
@@ -1011,7 +1030,9 @@ struct MuseGlimmerModel::Impl {
         if (!is_int4) return optional_ok ? make_pso_optional(name) : make_pso(name);
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
         bool b1 = true;
+        bool b2 = int4_fast_enabled;
         [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+        [cv setConstantValue:&b2 type:MTLDataTypeBool atIndex:2];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
                                        constantValues:cv
@@ -1034,7 +1055,9 @@ struct MuseGlimmerModel::Impl {
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
         [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:0];
         bool b1 = true;
+        bool b2 = int4_fast_enabled;
         [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+        [cv setConstantValue:&b2 type:MTLDataTypeBool atIndex:2];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
                                        constantValues:cv
@@ -2467,6 +2490,7 @@ struct MuseGlimmerModel::Impl {
         d.kv_only_prefill = mg_kv_only_prefill_mode_name(kv_only_prefill_mode);
         d.resident_bf16 = resident_bf16_active ? "ffn" : "off";
         d.quant_format = quant_format_name();
+        d.int4_fast = int4_fast_enabled ? "on" : "off";
         d.pso_summary = pso_summary_str;
         d.fallback_reason = last_fallback_reason;
         d.dequant_calls = dequant_calls;
@@ -3417,6 +3441,17 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
         impl_->gpu_df2_verify_mode = (MgGpuDf2VerifyMode)parsed.mode;
     }
+    {
+        const char* i4ev = std::getenv("WARPGRID_MG_INT4_FAST");
+        const auto parsed = parse_mg_int4_fast_env(i4ev);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_INT4_FAST='%s'; keeping default auto\n",
+                    i4ev);
+        }
+        impl_->int4_fast_mode = parsed.mode;
+        impl_->int4_fast_enabled = resolve_mg_int4_fast_enabled(parsed.mode);
+    }
     cfg = MuseGlimmerConfig::load(model_dir + "/config.json");
     impl_->logit_softcap = cfg.final_logit_softcapping;
     cfg.final_logit_softcapping = 0.0f;
@@ -3616,10 +3651,11 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         const char* kvonly_str = mg_kv_only_prefill_mode_name(impl_->kv_only_prefill_mode);
         impl_->pso_summary_str = opt_summary;
         fprintf(stderr,
-                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s sg8_verify=%s gate_up_sg8=%s(req=%s,tg_mem=%zu,max_thr=%zu) prefill_gemm=%s kv_only_prefill=%s resident_bf16=%s trace=%d prefix_snaps=%s optional=[%s]\n",
+                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s sg8_verify=%s gate_up_sg8=%s(req=%s,tg_mem=%zu,max_thr=%zu) prefill_gemm=%s kv_only_prefill=%s resident_bf16=%s int4_fast=%s trace=%d prefix_snaps=%s optional=[%s]\n",
                 precompiled, impl_->linear_multi_m_max, splitkv_str.c_str(), gqa_str.c_str(), sg8_str.c_str(),
                 mg_gate_up_sg8_mode_name(gu_eff), mg_gate_up_sg8_mode_name(impl_->gate_up_sg8_mode),
-                gu_tg_mem, gu_max_thr, pgemm_str.c_str(), kvonly_str, rbf16_str.c_str(), impl_->trace_dispatch ? 1 : 0, psnaps_str.c_str(), opt_summary.c_str());
+                gu_tg_mem, gu_max_thr, pgemm_str.c_str(), kvonly_str, rbf16_str.c_str(),
+                impl_->int4_fast_enabled ? "on" : "off", impl_->trace_dispatch ? 1 : 0, psnaps_str.c_str(), opt_summary.c_str());
     }
 
     st.open(model_dir);

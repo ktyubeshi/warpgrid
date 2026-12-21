@@ -27619,6 +27619,26 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_parse_gpu_df2_verify_env("chained").mode, (int)ink::MgGpuDf2VerifyMode::Chained);
         EXPECT_TRUE(!ink::muse_glimmer_parse_gpu_df2_verify_env("bogus").valid);
     });
+
+    run_test("muse_glimmer_e18b_int4_fast_env", []() {
+        for (const char* s : {(const char*)nullptr, "", "auto"}) {
+            auto r = ink::parse_mg_int4_fast_env(s);
+            EXPECT_TRUE(r.valid && r.mode == -1);
+            EXPECT_TRUE(ink::resolve_mg_int4_fast_enabled(r.mode));
+        }
+        for (const char* s : {"0", "off", "false"}) {
+            auto r = ink::parse_mg_int4_fast_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 0);
+            EXPECT_TRUE(!ink::resolve_mg_int4_fast_enabled(r.mode));
+        }
+        for (const char* s : {"1", "on", "true"}) {
+            auto r = ink::parse_mg_int4_fast_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 1);
+            EXPECT_TRUE(ink::resolve_mg_int4_fast_enabled(r.mode));
+        }
+        auto bad = ink::parse_mg_int4_fast_env("bogus");
+        EXPECT_TRUE(!bad.valid && bad.mode == -1);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

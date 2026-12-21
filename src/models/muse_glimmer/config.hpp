@@ -1199,4 +1199,28 @@ inline MgEnvParseResult muse_glimmer_parse_gpu_df2_verify_env(const char* ev) {
     return r;
 }
 
+inline MgEnvParseResult parse_mg_int4_fast_env(const char* ev) {
+    MgEnvParseResult r{-1, true, false};
+    if (!ev || ev[0] == '\0' || std::strcmp(ev, "auto") == 0) {
+        r.mode = -1;
+        return r;
+    }
+    if (std::strcmp(ev, "0") == 0 || std::strcmp(ev, "off") == 0 || std::strcmp(ev, "false") == 0) {
+        r.mode = 0;
+        return r;
+    }
+    if (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "on") == 0 || std::strcmp(ev, "true") == 0) {
+        r.mode = 1;
+        return r;
+    }
+    r.mode = -1;
+    r.valid = false;
+    return r;
+}
+
+inline bool resolve_mg_int4_fast_enabled(int mode) {
+    // Auto initially resolves to on for E18b A/B verification; set WARPGRID_MG_INT4_FAST=off to rollback.
+    return (mode != 0);
+}
+
 }

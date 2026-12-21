@@ -12,6 +12,8 @@ constant float kMgE2M1Lut[16] = {
 
 constant bool kMgIsInt4_fc [[function_constant(1)]];
 constant bool kMgIsInt4 = is_function_constant_defined(kMgIsInt4_fc) ? kMgIsInt4_fc : false;
+constant bool kMgInt4Fast_fc [[function_constant(2)]];
+constant bool kMgInt4Fast = is_function_constant_defined(kMgInt4Fast_fc) ? kMgInt4Fast_fc : false;
 
 constant float kMgE4M3Lut[256] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
@@ -233,9 +235,24 @@ inline void mg_read_sc_off_b16(device const uchar* w_sc, ulong row, uint K, uint
     }
 }
 
-inline void mg_unpack16_q(uint w0, uint w1, float sc, float off,
-                          thread float4& f0, thread float4& f1,
-                          thread float4& f2, thread float4& f3) {
+inline void mg_unpack16_int4_fma(uint w0, uint w1, float sc, float bias,
+                                 thread float4& f0, thread float4& f1,
+                                 thread float4& f2, thread float4& f3) {
+    float4 vsc = float4(sc);
+    float4 vb = float4(bias);
+    f0 = fma(float4(float(w0 & 0xFu),          float((w0 >> 4u) & 0xFu),
+                    float((w0 >> 8u) & 0xFu),  float((w0 >> 12u) & 0xFu)), vsc, vb);
+    f1 = fma(float4(float((w0 >> 16u) & 0xFu), float((w0 >> 20u) & 0xFu),
+                    float((w0 >> 24u) & 0xFu), float((w0 >> 28u) & 0xFu)), vsc, vb);
+    f2 = fma(float4(float(w1 & 0xFu),          float((w1 >> 4u) & 0xFu),
+                    float((w1 >> 8u) & 0xFu),  float((w1 >> 12u) & 0xFu)), vsc, vb);
+    f3 = fma(float4(float((w1 >> 16u) & 0xFu), float((w1 >> 20u) & 0xFu),
+                    float((w1 >> 24u) & 0xFu), float((w1 >> 28u) & 0xFu)), vsc, vb);
+}
+
+inline void mg_unpack16_q_exact(uint w0, uint w1, float sc, float off,
+                                thread float4& f0, thread float4& f1,
+                                thread float4& f2, thread float4& f3) {
     if (kMgIsInt4) {
         f0 = (float4(float(w0 & 0xFu),          float((w0 >> 4u) & 0xFu),
                      float((w0 >> 8u) & 0xFu),  float((w0 >> 12u) & 0xFu)) + off) * sc;
@@ -250,11 +267,63 @@ inline void mg_unpack16_q(uint w0, uint w1, float sc, float off,
     }
 }
 
+inline void mg_unpack16_q(uint w0, uint w1, float sc, float off,
+                          thread float4& f0, thread float4& f1,
+                          thread float4& f2, thread float4& f3) {
+    if (kMgIsInt4 && kMgInt4Fast) {
+        mg_unpack16_int4_fma(w0, w1, sc, off * sc, f0, f1, f2, f3);
+    } else {
+        mg_unpack16_q_exact(w0, w1, sc, off, f0, f1, f2, f3);
+    }
+}
+
+inline void mg_load_unpack16_hoisted(
+    device const uchar* w_fp4, device const uchar* w_sc,
+    ulong row, uint K, uint wk, float gscale, ulong w_stride,
+    thread uint& cur_g256, thread float& sc_c, thread float& bias_c,
+    thread float4& f0, thread float4& f1, thread float4& f2, thread float4& f3)
+{
+    uint g = wk >> 4u;
+    uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + row * w_stride)[g];
+    if (kMgIsInt4 && kMgInt4Fast) {
+        uint g256 = wk >> 8u;
+        if (g256 != cur_g256) {
+            half2 so = reinterpret_cast<device const half2*>(w_sc)[row * ulong(K >> 8u) + ulong(g256)];
+            sc_c = float(so.x);
+            bias_c = float(so.y) * sc_c;
+            cur_g256 = g256;
+        }
+        mg_unpack16_int4_fma(bw.x, bw.y, sc_c, bias_c, f0, f1, f2, f3);
+    } else {
+        float sc = 0.0f, off = 0.0f;
+        mg_read_sc_off_b16(w_sc, row, K, g, gscale, sc, off);
+        mg_unpack16_q_exact(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+    }
+}
+
+inline float mg_dot16_u4_raw(uint w0, uint w1, float4 x0, float4 x1, float4 x2, float4 x3) {
+    float4 f0 = float4(float(w0 & 0xFu),          float((w0 >> 4u) & 0xFu),
+                       float((w0 >> 8u) & 0xFu),  float((w0 >> 12u) & 0xFu));
+    float4 f1 = float4(float((w0 >> 16u) & 0xFu), float((w0 >> 20u) & 0xFu),
+                       float((w0 >> 24u) & 0xFu), float((w0 >> 28u) & 0xFu));
+    float4 f2 = float4(float(w1 & 0xFu),          float((w1 >> 4u) & 0xFu),
+                       float((w1 >> 8u) & 0xFu),  float((w1 >> 12u) & 0xFu));
+    float4 f3 = float4(float((w1 >> 16u) & 0xFu), float((w1 >> 20u) & 0xFu),
+                       float((w1 >> 24u) & 0xFu), float((w1 >> 28u) & 0xFu));
+    return (dot(f0, x0) + dot(f1, x1)) + (dot(f2, x2) + dot(f3, x3));
+}
+
 inline float mg_dot16_q(uint w0, uint w1, float sc, float off,
                         float4 x0, float4 x1, float4 x2, float4 x3) {
     if (kMgIsInt4) {
+        if (kMgInt4Fast) {
+            float raw = mg_dot16_u4_raw(w0, w1, x0, x1, x2, x3);
+            float4 xs4 = (x0 + x1) + (x2 + x3);
+            float xs = (xs4.x + xs4.y) + (xs4.z + xs4.w);
+            return fma(off, xs, raw) * sc;
+        }
         float4 f0, f1, f2, f3;
-        mg_unpack16_q(w0, w1, sc, off, f0, f1, f2, f3);
+        mg_unpack16_q_exact(w0, w1, sc, off, f0, f1, f2, f3);
         return dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3);
     }
     return mg_dot16(w0, w1, x0, x1, x2, x3) * sc;
@@ -472,11 +541,24 @@ kernel void mg_nvfp4_gemv_t1(
             float sc0 = float(so0.x), off0 = float(so0.y);
             float sc1 = float(so1.x), off1 = float(so1.y);
             float4 xv0 = float4(x4[xb + 0u]), xv1 = float4(x4[xb + 1u]), xv2 = float4(x4[xb + 2u]), xv3 = float4(x4[xb + 3u]);
-            sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
-            if (ok1) sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
-            xv0 = float4(x4[xb + 4u]); xv1 = float4(x4[xb + 5u]); xv2 = float4(x4[xb + 6u]); xv3 = float4(x4[xb + 7u]);
-            sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv0, xv1, xv2, xv3);
-            if (ok1) sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv0, xv1, xv2, xv3);
+            float4 xv4 = float4(x4[xb + 4u]), xv5 = float4(x4[xb + 5u]), xv6 = float4(x4[xb + 6u]), xv7 = float4(x4[xb + 7u]);
+            if (kMgInt4Fast) {
+                float4 xsum4 = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
+                float x_sum32 = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+                float raw0 = mg_dot16_u4_raw(q0.x, q0.y, xv0, xv1, xv2, xv3) +
+                             mg_dot16_u4_raw(q0.z, q0.w, xv4, xv5, xv6, xv7);
+                sum0 = fma(fma(off0, x_sum32, raw0), sc0, sum0);
+                if (ok1) {
+                    float raw1 = mg_dot16_u4_raw(q1.x, q1.y, xv0, xv1, xv2, xv3) +
+                                 mg_dot16_u4_raw(q1.z, q1.w, xv4, xv5, xv6, xv7);
+                    sum1 = fma(fma(off1, x_sum32, raw1), sc1, sum1);
+                }
+            } else {
+                sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
+                if (ok1) sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
+                sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
+                if (ok1) sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
+            }
         } else {
             ushort sc0 = s0[pr];
             ushort sc1 = ok1 ? s1[pr] : 0u;
@@ -546,6 +628,37 @@ inline void mg_dot16_multi_m(
     mg_dot4_multi_m(w1 >> 16u,    sc, x, K_u, off + 12u, s0, s1, s2, s3, s4, s5, s6, s7);
 }
 
+inline void mg_dot32_u4_fast_row(
+    uint4 qw, float sc, float off,
+    device const bfloat* x, ulong K_u, ulong off0, ulong row_idx,
+    thread float& acc)
+{
+    device const bfloat4* xr = reinterpret_cast<device const bfloat4*>(x + row_idx * K_u + off0);
+    float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+    float4 x4 = float4(xr[4]), x5 = float4(xr[5]), x6 = float4(xr[6]), x7 = float4(xr[7]);
+    float raw = mg_dot16_u4_raw(qw.x, qw.y, x0, x1, x2, x3) +
+                mg_dot16_u4_raw(qw.z, qw.w, x4, x5, x6, x7);
+    float4 xs4 = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+    float xs = (xs4.x + xs4.y) + (xs4.z + xs4.w);
+    acc = fma(fma(off, xs, raw), sc, acc);
+}
+
+inline void mg_dot32_multi_m_u4_fast(
+    uint4 qw, float sc, float off,
+    device const bfloat* x, ulong K_u, ulong off0,
+    thread float& s0, thread float& s1, thread float& s2, thread float& s3,
+    thread float& s4, thread float& s5, thread float& s6, thread float& s7)
+{
+    mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 0u, s0);
+    if (kMgMultiM > 1u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 1u, s1);
+    if (kMgMultiM > 2u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 2u, s2);
+    if (kMgMultiM > 3u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 3u, s3);
+    if (kMgMultiM > 4u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 4u, s4);
+    if (kMgMultiM > 5u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 5u, s5);
+    if (kMgMultiM > 6u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 6u, s6);
+    if (kMgMultiM > 7u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 7u, s7);
+}
+
 inline void mg_dot16_multi_m_q(
     uint w0, uint w1, float sc, float off,
     device const bfloat* x, ulong K_u, ulong off_x,
@@ -554,7 +667,7 @@ inline void mg_dot16_multi_m_q(
 {
     if (kMgIsInt4) {
         float4 f0, f1, f2, f3;
-        mg_unpack16_q(w0, w1, sc, off, f0, f1, f2, f3);
+        mg_unpack16_q_exact(w0, w1, sc, off, f0, f1, f2, f3);
         device const bfloat* px = x + off_x;
         s0 += dot(f0, float4(*reinterpret_cast<device const bfloat4*>(px + 0u))) +
               dot(f1, float4(*reinterpret_cast<device const bfloat4*>(px + 4u))) +
@@ -601,8 +714,12 @@ kernel void mg_nvfp4_gemv_multi_m(
         if (kMgIsInt4) {
             half2 so = reinterpret_cast<device const half2*>(w_sc)[ulong(row) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc = float(so.x), off_q = float(so.y);
-            mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-            mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
+            if (kMgInt4Fast) {
+                mg_dot32_multi_m_u4_fast(qw, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+            } else {
+                mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+                mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
+            }
         } else {
             ushort sp = sr[pr];
             mg_dot16_multi_m(qw.x, qw.y, kMgE4M3Lut[sp & 0xFFu], x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
@@ -698,14 +815,30 @@ kernel void mg_nvfp4_gemv_qkvg_t1(
         if (kMgIsInt4) {
             half2 so0 = reinterpret_cast<device const half2*>(ws0)[ulong(lr0) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc0 = float(so0.x), off0 = float(so0.y);
-            sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
-            sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
-            if (ok1) {
-                uint4 q1 = w1[pr];
-                half2 so1 = reinterpret_cast<device const half2*>(ws1)[ulong(lr1) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                float sc1 = float(so1.x), off1 = float(so1.y);
-                sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
-                sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
+            if (kMgInt4Fast) {
+                float4 xsum4 = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
+                float x_sum32 = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+                float raw0 = mg_dot16_u4_raw(q0.x, q0.y, xv0, xv1, xv2, xv3) +
+                             mg_dot16_u4_raw(q0.z, q0.w, xv4, xv5, xv6, xv7);
+                sum0 = fma(fma(off0, x_sum32, raw0), sc0, sum0);
+                if (ok1) {
+                    uint4 q1 = w1[pr];
+                    half2 so1 = reinterpret_cast<device const half2*>(ws1)[ulong(lr1) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                    float sc1 = float(so1.x), off1 = float(so1.y);
+                    float raw1 = mg_dot16_u4_raw(q1.x, q1.y, xv0, xv1, xv2, xv3) +
+                                 mg_dot16_u4_raw(q1.z, q1.w, xv4, xv5, xv6, xv7);
+                    sum1 = fma(fma(off1, x_sum32, raw1), sc1, sum1);
+                }
+            } else {
+                sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
+                sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
+                if (ok1) {
+                    uint4 q1 = w1[pr];
+                    half2 so1 = reinterpret_cast<device const half2*>(ws1)[ulong(lr1) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                    float sc1 = float(so1.x), off1 = float(so1.y);
+                    sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
+                    sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
+                }
             }
         } else {
             ushort sc0 = s0[pr];
@@ -780,8 +913,12 @@ kernel void mg_nvfp4_gemv_qkvg_multi_m(
         if (kMgIsInt4) {
             half2 so = reinterpret_cast<device const half2*>(ws)[ulong(lr) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc = float(so.x), off_q = float(so.y);
-            mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-            mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
+            if (kMgInt4Fast) {
+                mg_dot32_multi_m_u4_fast(qw, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+            } else {
+                mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+                mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
+            }
         } else {
             ushort sp = sr[pr];
             mg_dot16_multi_m(qw.x, qw.y, kMgE4M3Lut[sp & 0xFFu], x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
@@ -837,11 +974,22 @@ kernel void mg_nvfp4_gate_up_swiglu_t1(
             float scg = float(sog.x), offg = float(sog.y);
             float scu = float(sou.x), offu = float(sou.y);
             float4 xv0 = float4(x4[xb + 0u]), xv1 = float4(x4[xb + 1u]), xv2 = float4(x4[xb + 2u]), xv3 = float4(x4[xb + 3u]);
-            g_sum += mg_dot16_q(qg.x, qg.y, scg, offg, xv0, xv1, xv2, xv3);
-            u_sum += mg_dot16_q(qu.x, qu.y, scu, offu, xv0, xv1, xv2, xv3);
-            xv0 = float4(x4[xb + 4u]); xv1 = float4(x4[xb + 5u]); xv2 = float4(x4[xb + 6u]); xv3 = float4(x4[xb + 7u]);
-            g_sum += mg_dot16_q(qg.z, qg.w, scg, offg, xv0, xv1, xv2, xv3);
-            u_sum += mg_dot16_q(qu.z, qu.w, scu, offu, xv0, xv1, xv2, xv3);
+            float4 xv4 = float4(x4[xb + 4u]), xv5 = float4(x4[xb + 5u]), xv6 = float4(x4[xb + 6u]), xv7 = float4(x4[xb + 7u]);
+            if (kMgInt4Fast) {
+                float4 xsum4 = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
+                float x_sum32 = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+                float rg = mg_dot16_u4_raw(qg.x, qg.y, xv0, xv1, xv2, xv3) +
+                           mg_dot16_u4_raw(qg.z, qg.w, xv4, xv5, xv6, xv7);
+                float ru = mg_dot16_u4_raw(qu.x, qu.y, xv0, xv1, xv2, xv3) +
+                           mg_dot16_u4_raw(qu.z, qu.w, xv4, xv5, xv6, xv7);
+                g_sum = fma(fma(offg, x_sum32, rg), scg, g_sum);
+                u_sum = fma(fma(offu, x_sum32, ru), scu, u_sum);
+            } else {
+                g_sum += mg_dot16_q(qg.x, qg.y, scg, offg, xv0, xv1, xv2, xv3);
+                u_sum += mg_dot16_q(qu.x, qu.y, scu, offu, xv0, xv1, xv2, xv3);
+                g_sum += mg_dot16_q(qg.z, qg.w, scg, offg, xv4, xv5, xv6, xv7);
+                u_sum += mg_dot16_q(qu.z, qu.w, scu, offu, xv4, xv5, xv6, xv7);
+            }
         } else {
             ushort sg = sgr[pr];
             ushort su = sur[pr];
@@ -905,10 +1053,15 @@ kernel void mg_nvfp4_gate_up_swiglu_multi_m(
             half2 sou = reinterpret_cast<device const half2*>(wu_sc)[s_idx4];
             float scg = float(sog.x), offg = float(sog.y);
             float scu = float(sou.x), offu = float(sou.y);
-            mg_dot16_multi_m_q(qg.x, qg.y, scg, offg, x, K_u, off0, g0, g1, g2, g3, g4, g5, g6, g7);
-            mg_dot16_multi_m_q(qu.x, qu.y, scu, offu, x, K_u, off0, u0, u1, u2, u3, u4, u5, u6, u7);
-            mg_dot16_multi_m_q(qg.z, qg.w, scg, offg, x, K_u, off0 + 16u, g0, g1, g2, g3, g4, g5, g6, g7);
-            mg_dot16_multi_m_q(qu.z, qu.w, scu, offu, x, K_u, off0 + 16u, u0, u1, u2, u3, u4, u5, u6, u7);
+            if (kMgInt4Fast) {
+                mg_dot32_multi_m_u4_fast(qg, scg, offg, x, K_u, off0, g0, g1, g2, g3, g4, g5, g6, g7);
+                mg_dot32_multi_m_u4_fast(qu, scu, offu, x, K_u, off0, u0, u1, u2, u3, u4, u5, u6, u7);
+            } else {
+                mg_dot16_multi_m_q(qg.x, qg.y, scg, offg, x, K_u, off0, g0, g1, g2, g3, g4, g5, g6, g7);
+                mg_dot16_multi_m_q(qu.x, qu.y, scu, offu, x, K_u, off0, u0, u1, u2, u3, u4, u5, u6, u7);
+                mg_dot16_multi_m_q(qg.z, qg.w, scg, offg, x, K_u, off0 + 16u, g0, g1, g2, g3, g4, g5, g6, g7);
+                mg_dot16_multi_m_q(qu.z, qu.w, scu, offu, x, K_u, off0 + 16u, u0, u1, u2, u3, u4, u5, u6, u7);
+            }
         } else {
             ushort sg = sgr[pr];
             ushort su = sur[pr];
@@ -1081,7 +1234,8 @@ kernel void mg_nvfp4_linear_sg8(
     uint gn_load = n0 + wr;
     uint sg_c = sg_id * 8u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256 = 0xFFFFFFFFu;
+    float sc_c = 0.0f, bias_c = 0.0f;
 
     for (uint k0 = k_start; k0 < k_end; k0 += 64u) {
         uint xk = k0 + xc;
@@ -1094,12 +1248,9 @@ kernel void mg_nvfp4_linear_sg8(
         uint wk = k0 + wc;
         threadgroup bfloat4* dw = reinterpret_cast<threadgroup bfloat4*>(smW + wr * 68u + wc);
         if (gn_load < p.N && wk < k_end) {
-            uint g = wk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(w_sc, ulong(gn_load), p.K, g, p.gscale, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn_load) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn_load), p.K, wk, p.gscale, w_stride,
+                                     cur_g256, sc_c, bias_c, f0, f1, f2, f3);
             dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
         } else {
             dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
@@ -1163,7 +1314,8 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8(
     uint gn_load = n0 + wr;
     uint sg_c = sg_id * 8u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256_g = 0xFFFFFFFFu, cur_g256_u = 0xFFFFFFFFu;
+    float sc_g = 0.0f, bias_g = 0.0f, sc_u = 0.0f, bias_u = 0.0f;
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint xk = k0 + xc;
@@ -1176,12 +1328,9 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8(
         uint wk = k0 + wc;
         threadgroup bfloat4* dw = reinterpret_cast<threadgroup bfloat4*>(smW + wr * 68u + wc);
         if (gn_load < p.inter && wk < p.K) {
-            uint g = wk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(wg_sc, ulong(gn_load), p.K, g, p.gsg, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(wg_fp4 + ulong(gn_load) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(wg_fp4, wg_sc, ulong(gn_load), p.K, wk, p.gsg, w_stride,
+                                     cur_g256_g, sc_g, bias_g, f0, f1, f2, f3);
             dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
         } else {
             dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
@@ -1197,12 +1346,9 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (gn_load < p.inter && wk < p.K) {
-            uint g = wk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(wu_sc, ulong(gn_load), p.K, g, p.gsu, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(wu_fp4 + ulong(gn_load) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(wu_fp4, wu_sc, ulong(gn_load), p.K, wk, p.gsu, w_stride,
+                                     cur_g256_u, sc_u, bias_u, f0, f1, f2, f3);
             dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
         } else {
             dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
@@ -1270,7 +1416,8 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8_2p(
     uint gn_load = n0 + wr;
     uint sg_c = sg_id * 8u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256_g = 0xFFFFFFFFu, cur_g256_u = 0xFFFFFFFFu;
+    float sc_g = 0.0f, bias_g = 0.0f, sc_u = 0.0f, bias_u = 0.0f;
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint xk = k0 + xc;
@@ -1284,20 +1431,14 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8_2p(
         threadgroup bfloat4* dwg = reinterpret_cast<threadgroup bfloat4*>(smWG + wr * 68u + wc);
         threadgroup bfloat4* dwu = reinterpret_cast<threadgroup bfloat4*>(smWU + wr * 68u + wc);
         if (gn_load < p.inter && wk < p.K) {
-            uint g = wk >> 4u;
-            ulong w_off = ulong(gn_load) * w_stride;
-            float scg = 0.0f, offg = 0.0f;
-            mg_read_sc_off_b16(wg_sc, ulong(gn_load), p.K, g, p.gsg, scg, offg);
-            uint2 bwg = reinterpret_cast<device const uint2*>(wg_fp4 + w_off)[g];
             float4 fg0, fg1, fg2, fg3;
-            mg_unpack16_q(bwg.x, bwg.y, scg, offg, fg0, fg1, fg2, fg3);
+            mg_load_unpack16_hoisted(wg_fp4, wg_sc, ulong(gn_load), p.K, wk, p.gsg, w_stride,
+                                     cur_g256_g, sc_g, bias_g, fg0, fg1, fg2, fg3);
             dwg[0] = bfloat4(fg0); dwg[1] = bfloat4(fg1); dwg[2] = bfloat4(fg2); dwg[3] = bfloat4(fg3);
 
-            float scu = 0.0f, offu = 0.0f;
-            mg_read_sc_off_b16(wu_sc, ulong(gn_load), p.K, g, p.gsu, scu, offu);
-            uint2 bwu = reinterpret_cast<device const uint2*>(wu_fp4 + w_off)[g];
             float4 fu0, fu1, fu2, fu3;
-            mg_unpack16_q(bwu.x, bwu.y, scu, offu, fu0, fu1, fu2, fu3);
+            mg_load_unpack16_hoisted(wu_fp4, wu_sc, ulong(gn_load), p.K, wk, p.gsu, w_stride,
+                                     cur_g256_u, sc_u, bias_u, fu0, fu1, fu2, fu3);
             dwu[0] = bfloat4(fu0); dwu[1] = bfloat4(fu1); dwu[2] = bfloat4(fu2); dwu[3] = bfloat4(fu3);
         } else {
             dwg[0] = bfloat4(0.0bf); dwg[1] = bfloat4(0.0bf); dwg[2] = bfloat4(0.0bf); dwg[3] = bfloat4(0.0bf);
@@ -1795,7 +1936,8 @@ kernel void mg_nvfp4_qkvg_sg8(
     uint gn_load = n0 + wr;
     uint sg_c = sg_id * 8u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256 = 0xFFFFFFFFu;
+    float sc_c = 0.0f, bias_c = 0.0f;
 
     for (uint k0 = k_start; k0 < k_end; k0 += 64u) {
         uint xk = k0 + xc;
@@ -1808,12 +1950,9 @@ kernel void mg_nvfp4_qkvg_sg8(
         uint wk = k0 + wc;
         threadgroup bfloat4* dw = reinterpret_cast<threadgroup bfloat4*>(smW + wr * 68u + wc);
         if (gn_load < N && wk < k_end) {
-            uint g = wk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(w_sc, ulong(gn_load), p.K, g, gscale, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn_load) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn_load), p.K, wk, gscale, w_stride,
+                                     cur_g256, sc_c, bias_c, f0, f1, f2, f3);
             dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
         } else {
             dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
@@ -1873,7 +2012,8 @@ kernel void mg_nvfp4_lm_head_sg8(
     uint gn_load = n0 + wr;
     uint sg_c = sg_id * 8u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256 = 0xFFFFFFFFu;
+    float sc_c = 0.0f, bias_c = 0.0f;
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint xk = k0 + xc;
@@ -1886,12 +2026,9 @@ kernel void mg_nvfp4_lm_head_sg8(
         uint wk = k0 + wc;
         threadgroup bfloat4* dw = reinterpret_cast<threadgroup bfloat4*>(smW + wr * 68u + wc);
         if (gn_load < p.V && wk < p.K) {
-            uint g = wk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(w_sc, ulong(gn_load), p.K, g, p.gscale, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn_load) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn_load), p.K, wk, p.gscale, w_stride,
+                                     cur_g256, sc_c, bias_c, f0, f1, f2, f3);
             dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
         } else {
             dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
@@ -1976,7 +2113,7 @@ kernel void mg_dequant_nvfp4_bf16(
     }
     uint2 bw = reinterpret_cast<device const uint2*>(w_fp4)[gid];
     float4 f0, f1, f2, f3;
-    mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+    mg_unpack16_q_exact(bw.x, bw.y, sc, off, f0, f1, f2, f3);
     device bfloat4* dst = reinterpret_cast<device bfloat4*>(out + ulong(gid) * 16u);
     dst[0] = bfloat4(f0);
     dst[1] = bfloat4(f1);
@@ -2041,18 +2178,16 @@ kernel void mg_nvfp4_gemm_mpp(
     uint bc = (tid & 3u) * 16u;
     uint gn = n0 + br;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256 = 0xFFFFFFFFu;
+    float sc_c = 0.0f, bias_c = 0.0f;
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint b_gk = k0 + bc;
         threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + bc);
         if (gn < p.N && b_gk < p.K) {
-            uint g = b_gk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, p.gscale, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, p.gscale, w_stride,
+                                     cur_g256, sc_c, bias_c, f0, f1, f2, f3);
             dst_b[0] = bfloat4(f0);
             dst_b[1] = bfloat4(f1);
             dst_b[2] = bfloat4(f2);
@@ -2120,7 +2255,8 @@ kernel void mg_nvfp4_gemm_mpp16_splitk(
     uint b_r0 = tid >> 3u;
     uint b_c = (tid & 7u) * 16u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    float sc_c[2] = {0.0f, 0.0f}, bias_c[2] = {0.0f, 0.0f};
 
     for (uint k0 = k_start; k0 < k_end; k0 += 128u) {
         uint b_gk = k0 + b_c;
@@ -2129,12 +2265,9 @@ kernel void mg_nvfp4_gemm_mpp16_splitk(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 128u + b_c);
             if (gn < p.N && b_gk < k_end) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, p.gscale, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, p.gscale, w_stride,
+                                         cur_g256[p2], sc_c[p2], bias_c[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -2221,7 +2354,8 @@ kernel void mg_nvfp4_gemm_mpp16(
     uint b_r0 = tid >> 3u;
     uint b_c = (tid & 7u) * 16u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    float sc_c[2] = {0.0f, 0.0f}, bias_c[2] = {0.0f, 0.0f};
 
     for (uint k0 = 0u; k0 < p.K; k0 += 128u) {
         uint b_gk = k0 + b_c;
@@ -2230,12 +2364,9 @@ kernel void mg_nvfp4_gemm_mpp16(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 128u + b_c);
             if (gn < p.N && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, p.gscale, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, p.gscale, w_stride,
+                                         cur_g256[p2], sc_c[p2], bias_c[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -2325,7 +2456,8 @@ kernel void mg_nvfp4_qkvg_mpp16(
     uint b_r0 = tid >> 3u;
     uint b_c = (tid & 7u) * 16u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    float sc_c[2] = {0.0f, 0.0f}, bias_c[2] = {0.0f, 0.0f};
 
     for (uint k0 = 0u; k0 < p.K; k0 += 128u) {
         uint b_gk = k0 + b_c;
@@ -2334,12 +2466,9 @@ kernel void mg_nvfp4_qkvg_mpp16(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 128u + b_c);
             if (gn < N && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, gscale, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, gscale, w_stride,
+                                         cur_g256[p2], sc_c[p2], bias_c[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -2408,7 +2537,10 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp16(
     uint b_r0 = tid >> 3u;
     uint b_c = (tid & 7u) * 16u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256_g[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint cur_g256_u[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    float sc_g[2] = {0.0f, 0.0f}, bias_g[2] = {0.0f, 0.0f};
+    float sc_u[2] = {0.0f, 0.0f}, bias_u[2] = {0.0f, 0.0f};
 
     for (uint k0 = 0u; k0 < p.K; k0 += 128u) {
         uint b_gk = k0 + b_c;
@@ -2417,12 +2549,9 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp16(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 128u + b_c);
             if (gn < p.inter && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(wg_sc, ulong(gn), p.K, g, p.gsg, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(wg_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(wg_fp4, wg_sc, ulong(gn), p.K, b_gk, p.gsg, w_stride,
+                                         cur_g256_g[p2], sc_g[p2], bias_g[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -2445,12 +2574,9 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp16(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 128u + b_c);
             if (gn < p.inter && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(wu_sc, ulong(gn), p.K, g, p.gsu, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(wu_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(wu_fp4, wu_sc, ulong(gn), p.K, b_gk, p.gsu, w_stride,
+                                         cur_g256_u[p2], sc_u[p2], bias_u[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -2514,7 +2640,8 @@ kernel void mg_nvfp4_gemm_mpp32(
     uint b_r0 = tid >> 2u;
     uint b_c = (tid & 3u) * 16u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    float sc_c[2] = {0.0f, 0.0f}, bias_c[2] = {0.0f, 0.0f};
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint b_gk = k0 + b_c;
@@ -2523,12 +2650,9 @@ kernel void mg_nvfp4_gemm_mpp32(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + b_c);
             if (gn < p.N && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, p.gscale, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, p.gscale, w_stride,
+                                         cur_g256[p2], sc_c[p2], bias_c[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -2604,7 +2728,7 @@ kernel void mg_dequant_qkvg_nvfp4_bf16(
     }
     uint2 bw = reinterpret_cast<device const uint2*>(fp4)[local_blk];
     float4 f0, f1, f2, f3;
-    mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+    mg_unpack16_q_exact(bw.x, bw.y, sc, off, f0, f1, f2, f3);
     device bfloat4* dst = reinterpret_cast<device bfloat4*>(out + idx * 16u);
     dst[0] = bfloat4(f0);
     dst[1] = bfloat4(f1);
@@ -2883,7 +3007,8 @@ kernel void mg_nvfp4_qkvg_mpp32(
     uint b_r0 = tid >> 2u;
     uint b_c = (tid & 3u) * 16u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    float sc_c[2] = {0.0f, 0.0f}, bias_c[2] = {0.0f, 0.0f};
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint b_gk = k0 + b_c;
@@ -2892,12 +3017,9 @@ kernel void mg_nvfp4_qkvg_mpp32(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + b_c);
             if (gn < N && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, gscale, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, gscale, w_stride,
+                                         cur_g256[p2], sc_c[p2], bias_c[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -2965,7 +3087,10 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp32(
     uint b_r0 = tid >> 2u;
     uint b_c = (tid & 3u) * 16u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256_g[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    uint cur_g256_u[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    float sc_g[2] = {0.0f, 0.0f}, bias_g[2] = {0.0f, 0.0f};
+    float sc_u[2] = {0.0f, 0.0f}, bias_u[2] = {0.0f, 0.0f};
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint b_gk = k0 + b_c;
@@ -2974,12 +3099,9 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp32(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + b_c);
             if (gn < p.inter && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(wg_sc, ulong(gn), p.K, g, p.gsg, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(wg_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(wg_fp4, wg_sc, ulong(gn), p.K, b_gk, p.gsg, w_stride,
+                                         cur_g256_g[p2], sc_g[p2], bias_g[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -3001,12 +3123,9 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp32(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + b_c);
             if (gn < p.inter && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(wu_sc, ulong(gn), p.K, g, p.gsu, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(wu_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(wu_fp4, wu_sc, ulong(gn), p.K, b_gk, p.gsu, w_stride,
+                                         cur_g256_u[p2], sc_u[p2], bias_u[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -3073,7 +3192,8 @@ kernel void mg_nvfp4_gemm_mpp32_splitk4(
     uint b_r0 = tid >> 2u;
     uint b_c = (tid & 3u) * 16u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    float sc_c[2] = {0.0f, 0.0f}, bias_c[2] = {0.0f, 0.0f};
 
     for (uint k0 = k_start; k0 < k_end; k0 += 64u) {
         uint b_gk = k0 + b_c;
@@ -3082,12 +3202,9 @@ kernel void mg_nvfp4_gemm_mpp32_splitk4(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + b_c);
             if (gn < p.N && b_gk < k_end) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, p.gscale, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, p.gscale, w_stride,
+                                         cur_g256[p2], sc_c[p2], bias_c[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);
@@ -3180,18 +3297,16 @@ kernel void mg_nvfp4_qkvg_mpp64(
     uint bc = (tid & 3u) * 16u;
     uint gn = n0 + br;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256 = 0xFFFFFFFFu;
+    float sc_c = 0.0f, bias_c = 0.0f;
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint b_gk = k0 + bc;
         threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + bc);
         if (gn < N && b_gk < p.K) {
-            uint g = b_gk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, gscale, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, gscale, w_stride,
+                                     cur_g256, sc_c, bias_c, f0, f1, f2, f3);
             dst_b[0] = bfloat4(f0);
             dst_b[1] = bfloat4(f1);
             dst_b[2] = bfloat4(f2);
@@ -3258,18 +3373,16 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp64(
     uint bc = (tid & 3u) * 16u;
     uint gn = n0 + br;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256_g = 0xFFFFFFFFu, cur_g256_u = 0xFFFFFFFFu;
+    float sc_g = 0.0f, bias_g = 0.0f, sc_u = 0.0f, bias_u = 0.0f;
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint b_gk = k0 + bc;
         threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + bc);
         if (gn < p.inter && b_gk < p.K) {
-            uint g = b_gk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(wg_sc, ulong(gn), p.K, g, p.gsg, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(wg_fp4 + ulong(gn) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(wg_fp4, wg_sc, ulong(gn), p.K, b_gk, p.gsg, w_stride,
+                                     cur_g256_g, sc_g, bias_g, f0, f1, f2, f3);
             dst_b[0] = bfloat4(f0);
             dst_b[1] = bfloat4(f1);
             dst_b[2] = bfloat4(f2);
@@ -3286,12 +3399,9 @@ kernel void mg_nvfp4_gate_up_swiglu_mpp64(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (gn < p.inter && b_gk < p.K) {
-            uint g = b_gk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(wu_sc, ulong(gn), p.K, g, p.gsu, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(wu_fp4 + ulong(gn) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(wu_fp4, wu_sc, ulong(gn), p.K, b_gk, p.gsu, w_stride,
+                                     cur_g256_u, sc_u, bias_u, f0, f1, f2, f3);
             dst_b[0] = bfloat4(f0);
             dst_b[1] = bfloat4(f1);
             dst_b[2] = bfloat4(f2);
@@ -3352,18 +3462,16 @@ kernel void mg_nvfp4_gemm_mpp64(
     uint bc = (tid & 3u) * 16u;
     uint gn = n0 + br;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256 = 0xFFFFFFFFu;
+    float sc_c = 0.0f, bias_c = 0.0f;
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint b_gk = k0 + bc;
         threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + bc);
         if (gn < p.N && b_gk < p.K) {
-            uint g = b_gk >> 4u;
-            float sc = 0.0f, off = 0.0f;
-            mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, p.gscale, sc, off);
-            uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
             float4 f0, f1, f2, f3;
-            mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+            mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, p.gscale, w_stride,
+                                     cur_g256, sc_c, bias_c, f0, f1, f2, f3);
             dst_b[0] = bfloat4(f0);
             dst_b[1] = bfloat4(f1);
             dst_b[2] = bfloat4(f2);
@@ -4917,28 +5025,57 @@ kernel void mg_nvfp4_lm_head_softcap_t1(
         if (kMgIsInt4) {
             half2 so0 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc0 = float(so0.x), off0 = float(so0.y);
-            sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
-            sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
-            if (ok1) {
-                uint4 q1 = w1[pr];
-                half2 so1 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 1u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                float sc1 = float(so1.x), off1 = float(so1.y);
-                sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
-                sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
-            }
-            if (ok2) {
-                uint4 q2 = w2[pr];
-                half2 so2 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 2u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                float sc2 = float(so2.x), off2 = float(so2.y);
-                sum2 += mg_dot16_q(q2.x, q2.y, sc2, off2, xv0, xv1, xv2, xv3);
-                sum2 += mg_dot16_q(q2.z, q2.w, sc2, off2, xv4, xv5, xv6, xv7);
-            }
-            if (ok3) {
-                uint4 q3 = w3[pr];
-                half2 so3 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 3u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                float sc3 = float(so3.x), off3 = float(so3.y);
-                sum3 += mg_dot16_q(q3.x, q3.y, sc3, off3, xv0, xv1, xv2, xv3);
-                sum3 += mg_dot16_q(q3.z, q3.w, sc3, off3, xv4, xv5, xv6, xv7);
+            if (kMgInt4Fast) {
+                float4 xsum4 = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
+                float x_sum32 = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
+                float raw0 = mg_dot16_u4_raw(q0.x, q0.y, xv0, xv1, xv2, xv3) +
+                             mg_dot16_u4_raw(q0.z, q0.w, xv4, xv5, xv6, xv7);
+                sum0 = fma(fma(off0, x_sum32, raw0), sc0, sum0);
+                if (ok1) {
+                    uint4 q1 = w1[pr];
+                    half2 so1 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 1u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                    float raw1 = mg_dot16_u4_raw(q1.x, q1.y, xv0, xv1, xv2, xv3) +
+                                 mg_dot16_u4_raw(q1.z, q1.w, xv4, xv5, xv6, xv7);
+                    sum1 = fma(fma(float(so1.y), x_sum32, raw1), float(so1.x), sum1);
+                }
+                if (ok2) {
+                    uint4 q2 = w2[pr];
+                    half2 so2 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 2u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                    float raw2 = mg_dot16_u4_raw(q2.x, q2.y, xv0, xv1, xv2, xv3) +
+                                 mg_dot16_u4_raw(q2.z, q2.w, xv4, xv5, xv6, xv7);
+                    sum2 = fma(fma(float(so2.y), x_sum32, raw2), float(so2.x), sum2);
+                }
+                if (ok3) {
+                    uint4 q3 = w3[pr];
+                    half2 so3 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 3u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                    float raw3 = mg_dot16_u4_raw(q3.x, q3.y, xv0, xv1, xv2, xv3) +
+                                 mg_dot16_u4_raw(q3.z, q3.w, xv4, xv5, xv6, xv7);
+                    sum3 = fma(fma(float(so3.y), x_sum32, raw3), float(so3.x), sum3);
+                }
+            } else {
+                sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
+                sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
+                if (ok1) {
+                    uint4 q1 = w1[pr];
+                    half2 so1 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 1u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                    float sc1 = float(so1.x), off1 = float(so1.y);
+                    sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
+                    sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
+                }
+                if (ok2) {
+                    uint4 q2 = w2[pr];
+                    half2 so2 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 2u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                    float sc2 = float(so2.x), off2 = float(so2.y);
+                    sum2 += mg_dot16_q(q2.x, q2.y, sc2, off2, xv0, xv1, xv2, xv3);
+                    sum2 += mg_dot16_q(q2.z, q2.w, sc2, off2, xv4, xv5, xv6, xv7);
+                }
+                if (ok3) {
+                    uint4 q3 = w3[pr];
+                    half2 so3 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 3u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                    float sc3 = float(so3.x), off3 = float(so3.y);
+                    sum3 += mg_dot16_q(q3.x, q3.y, sc3, off3, xv0, xv1, xv2, xv3);
+                    sum3 += mg_dot16_q(q3.z, q3.w, sc3, off3, xv4, xv5, xv6, xv7);
+                }
             }
         } else {
             ushort sc0 = s0[pr];
@@ -5017,8 +5154,12 @@ kernel void mg_nvfp4_lm_head_softcap_multi_m(
         if (kMgIsInt4) {
             half2 so = reinterpret_cast<device const half2*>(w_sc)[ulong(row) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc = float(so.x), off_q = float(so.y);
-            mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-            mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
+            if (kMgInt4Fast) {
+                mg_dot32_multi_m_u4_fast(qw, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+            } else {
+                mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+                mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
+            }
         } else {
             ushort sp = sr[pr];
             mg_dot16_multi_m(qw.x, qw.y, kMgE4M3Lut[sp & 0xFFu], x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
@@ -5071,7 +5212,8 @@ kernel void mg_nvfp4_lm_head_mpp32(
     uint b_r0 = tid >> 2u;
     uint b_c = (tid & 3u) * 16u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
+    uint cur_g256[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+    float sc_c[2] = {0.0f, 0.0f}, bias_c[2] = {0.0f, 0.0f};
 
     for (uint k0 = 0u; k0 < p.K; k0 += 64u) {
         uint b_gk = k0 + b_c;
@@ -5080,12 +5222,9 @@ kernel void mg_nvfp4_lm_head_mpp32(
             uint gn = n0 + br;
             threadgroup bfloat4* dst_b = reinterpret_cast<threadgroup bfloat4*>(sB + br * 64u + b_c);
             if (gn < p.V && b_gk < p.K) {
-                uint g = b_gk >> 4u;
-                float sc = 0.0f, off = 0.0f;
-                mg_read_sc_off_b16(w_sc, ulong(gn), p.K, g, p.gscale, sc, off);
-                uint2 bw = reinterpret_cast<device const uint2*>(w_fp4 + ulong(gn) * w_stride)[g];
                 float4 f0, f1, f2, f3;
-                mg_unpack16_q(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+                mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), p.K, b_gk, p.gscale, w_stride,
+                                         cur_g256[p2], sc_c[p2], bias_c[p2], f0, f1, f2, f3);
                 dst_b[0] = bfloat4(f0);
                 dst_b[1] = bfloat4(f1);
                 dst_b[2] = bfloat4(f2);

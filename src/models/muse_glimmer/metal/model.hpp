@@ -58,6 +58,7 @@ public:
         std::string kv_only_prefill;
         std::string resident_bf16;
         std::string quant_format;
+        std::string int4_fast;
         std::string pso_summary;
         std::string fallback_reason;
         uint64_t dequant_calls = 0;

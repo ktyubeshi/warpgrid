@@ -240,12 +240,16 @@ struct MetalCtx {
         if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
             bool has_fc1 = false;
             for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                if (c.index == 1) { has_fc1 = true; break; }
+                if (c.index == 1 || c.index == 2) { has_fc1 = true; break; }
             }
             if (has_fc1) {
                 MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-                bool b1 = false;
-                [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+                bool b_false = false;
+                for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
+                    if (c.index == 1 || c.index == 2) {
+                        [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
+                    }
+                }
                 fn = [lib newFunctionWithName:ns constantValues:cv error:&err];
                 if (!fn) {
                     fprintf(stderr, "Specialized Metal kernel failed (%s): %s\n",
@@ -271,11 +275,10 @@ struct MetalCtx {
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
         [cv setConstantValue:&const0 type:MTLDataTypeUInt atIndex:0];
         if (fn_base.functionConstantsDictionary != nil) {
+            bool b_false = false;
             for (MTLFunctionConstant* c in fn_base.functionConstantsDictionary.allValues) {
-                if (c.index == 1) {
-                    bool b1 = false;
-                    [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
-                    break;
+                if (c.index == 1 || c.index == 2) {
+                    [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
                 }
             }
         }
@@ -15112,14 +15115,18 @@ int main() {
                     if (fn) {
                         NSError* e = nil;
                         if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
-                            bool has_fc1 = false;
+                            bool has_fc = false;
                             for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                                if (c.index == 1) { has_fc1 = true; break; }
+                                if (c.index == 1 || c.index == 2) { has_fc = true; break; }
                             }
-                            if (has_fc1) {
+                            if (has_fc) {
                                 MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-                                bool b1 = false;
-                                [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+                                bool b_false = false;
+                                for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
+                                    if (c.index == 1 || c.index == 2) {
+                                        [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
+                                    }
+                                }
                                 fn = [g_ctx.lib newFunctionWithName:[NSString stringWithUTF8String:ent.name]
                                                      constantValues:cv error:&e];
                                 if (!fn) reason = e ? e.localizedDescription.UTF8String : "specialize_error";
@@ -15834,14 +15841,18 @@ int main() {
                     if (fn) {
                         NSError* e = nil;
                         if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
-                            bool has_fc1 = false;
+                            bool has_fc = false;
                             for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                                if (c.index == 1) { has_fc1 = true; break; }
+                                if (c.index == 1 || c.index == 2) { has_fc = true; break; }
                             }
-                            if (has_fc1) {
+                            if (has_fc) {
                                 MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-                                bool b1 = false;
-                                [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+                                bool b_false = false;
+                                for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
+                                    if (c.index == 1 || c.index == 2) {
+                                        [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
+                                    }
+                                }
                                 fn = [g_ctx.lib newFunctionWithName:[NSString stringWithUTF8String:ent.name]
                                                      constantValues:cv error:&e];
                                 if (!fn) reason = e ? e.localizedDescription.UTF8String : "specialize_error";
@@ -19203,6 +19214,177 @@ int main() {
             run_e18(t1);
             run_e18(t2);
             EXPECT_TRUE(t1 == t2 && t1.size() >= 4u);
+        });
+        run_test("muse_glimmer_metal_e18b_int4_fast_parity", []() {
+            namespace fs = std::filesystem;
+            struct EnvGuard {
+                const char* key; std::string old_val; bool had_old = false;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* o = std::getenv(k)) { had_old = true; old_val = o; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            auto f32_to_f16 = [](float f) -> uint16_t {
+                _Float16 h = (_Float16)f;
+                uint16_t bits = 0;
+                std::memcpy(&bits, &h, 2);
+                return bits;
+            };
+            auto f16_to_f32 = [](uint16_t bits) -> float {
+                _Float16 h = 0;
+                std::memcpy(&h, &bits, 2);
+                return (float)h;
+            };
+            auto tmp = fs::temp_directory_path() / ("wg_e18b_int4_" + std::to_string((long)getpid()));
+            struct Guard { fs::path p; ~Guard() { std::error_code ec; fs::remove_all(p, ec); } } guard{tmp};
+            fs::create_directories(tmp);
+            std::mt19937 rng(18019u);
+            std::uniform_int_distribution<int> bdist(0, 255);
+            std::uniform_real_distribution<float> sc_dist(0.005f, 0.08f);
+            std::uniform_real_distribution<float> off_dist(-9.5f, 3.5f);
+            const int V = 256, D = 256, I = 512, Hq = 32, Hkv = 2, HD = 128;
+            {
+                std::string cfg_json = R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})";
+                std::ofstream(tmp / "config.json") << cfg_json;
+                std::vector<uint8_t> pay; std::string hdr = "{"; bool first = true;
+                auto add_t = [&](const std::string& name, const std::string& dt, const std::vector<int>& sh, const void* ptr, size_t nb) {
+                    while (pay.size() & 15u) pay.push_back(0u);
+                    size_t st = pay.size(); pay.insert(pay.end(), (const uint8_t*)ptr, (const uint8_t*)ptr + nb);
+                    if (!first) hdr += ','; first = false;
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                    for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(sh[i]); }
+                    hdr += "],\"data_offsets\":[" + std::to_string(st) + "," + std::to_string(st + nb) + "]}";
+                };
+                auto ab = [&](const std::string& name, int n, float bias) {
+                    std::vector<uint16_t> w((size_t)n);
+                    for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(bias + 0.04f * std::sin((float)(i + 1) * 0.17f));
+                    add_t(name, "BF16", {n}, w.data(), w.size() * 2u);
+                };
+                auto ai4 = [&](const std::string& pref, int N, int K) {
+                    std::vector<uint8_t> pk((size_t)N * (K / 2));
+                    std::vector<uint16_t> sc((size_t)N * (K / 256)), off((size_t)N * (K / 256));
+                    for (auto& b : pk) b = (uint8_t)bdist(rng);
+                    for (size_t i = 0; i < sc.size(); ++i) {
+                        sc[i] = f32_to_f16(sc_dist(rng));
+                        off[i] = f32_to_f16((i % 3 == 0) ? 0.0f : off_dist(rng));
+                    }
+                    add_t(pref + ".weight_packed", "U8", {N, K / 2}, pk.data(), pk.size());
+                    add_t(pref + ".weight_scale", "F16", {N, K / 256}, sc.data(), sc.size() * 2u);
+                    add_t(pref + ".weight_offset", "F16", {N, K / 256}, off.data(), off.size() * 2u);
+                };
+                ai4("model.language_model.embed_tokens", V, D); ai4("lm_head", V, D); ab("model.language_model.norm.weight", D, 1.0f);
+                for (int l = 0; l < 2; ++l) {
+                    std::string lp = "model.language_model.layers." + std::to_string(l);
+                    ab(lp + ".input_layernorm.weight", D, 1.0f); ab(lp + ".post_attention_layernorm.weight", D, 0.0f);
+                    ab(lp + ".pre_feedforward_layernorm.weight", D, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", D, 0.0f);
+                    ai4(lp + ".self_attn.q_proj", Hq * HD, D); ai4(lp + ".self_attn.k_proj", Hkv * HD, D);
+                    ai4(lp + ".self_attn.v_proj", Hkv * HD, D); ai4(lp + ".self_attn.gate_proj", Hq * HD, D);
+                    ai4(lp + ".self_attn.o_proj", D, Hq * HD);
+                    ai4(lp + ".mlp.gate_proj", I, D); ai4(lp + ".mlp.up_proj", I, D); ai4(lp + ".mlp.down_proj", D, I);
+                }
+                hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                std::ofstream sf(tmp / "model.safetensors", std::ios::binary);
+                uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+            }
+
+            const uint32_t tN = 256u, tK = 1024u, guard_n = 64u;
+            const uint16_t canary = 0x5AA5u;
+            std::vector<uint8_t> pk((size_t)tN * (tK / 2u));
+            std::vector<uint32_t> h2((size_t)tN * (tK / 256u));
+            std::vector<double> w_ref((size_t)tN * tK);
+            for (auto& b : pk) b = (uint8_t)bdist(rng);
+            for (size_t i = 0; i < h2.size(); ++i) {
+                float ov = (i % 5u == 0u) ? 0.0f : ((i % 5u == 1u) ? 2.5f : off_dist(rng));
+                h2[i] = (uint32_t)f32_to_f16(sc_dist(rng)) | ((uint32_t)f32_to_f16(ov) << 16u);
+            }
+            for (uint32_t r = 0u; r < tN; ++r) {
+                for (uint32_t c = 0u; c < tK; ++c) {
+                    uint8_t byte = pk[(size_t)r * (tK / 2u) + (c / 2u)];
+                    uint32_t q = (c & 1u) ? (byte >> 4u) : (byte & 0xFu);
+                    uint32_t pair = h2[(size_t)r * (tK / 256u) + (c / 256u)];
+                    float sc = f16_to_f32((uint16_t)(pair & 0xFFFFu));
+                    float off = f16_to_f32((uint16_t)(pair >> 16u));
+                    w_ref[(size_t)r * tK + c] = (double)bf16_to_f32(f32_to_bf16((float(q) + off) * sc));
+                }
+            }
+            std::normal_distribution<float> nd(0.0f, 0.5f);
+            auto check_rel = [&](const std::vector<uint16_t>& x, const std::vector<uint16_t>& y, uint32_t M) {
+                double e2 = 0.0, r2 = 0.0;
+                for (uint32_t r = 0u; r < M; ++r) {
+                    for (uint32_t c = 0u; c < tN; ++c) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0u; k < tK; ++k) {
+                            acc += (double)bf16_to_f32(x[(size_t)r * tK + k]) * w_ref[(size_t)c * tK + k];
+                        }
+                        double gv = (double)bf16_to_f32(y[(size_t)r * tN + c]);
+                        EXPECT_TRUE(std::isfinite(gv));
+                        double d = gv - acc;
+                        e2 += d * d; r2 += acc * acc;
+                    }
+                }
+                for (size_t i = 0; i < guard_n; ++i) EXPECT_TRUE(y[(size_t)M * tN + i] == canary);
+                EXPECT_TRUE(std::sqrt(e2 / std::max(r2, 1e-30)) < 0.005);
+            };
+
+            // Verify fast=on + resident_bf16 bit-exactness + all M-buckets
+            {
+                EnvGuard eg_res("WARPGRID_MG_RESIDENT_BF16", "ffn");
+                EnvGuard eg_fast("WARPGRID_MG_INT4_FAST", "on");
+                ink::MuseGlimmerModel m_fast;
+                m_fast.enable_prefix_snapshots = false;
+                m_fast.load(tmp.string(), 2048, 512, 1);
+                EXPECT_TRUE(m_fast.startup_diagnostics().int4_fast == "on");
+                uint64_t mism = 999999u;
+                EXPECT_TRUE(ink::mg_test_internal::verify_resident_bf16_layer_bits(m_fast, 0, mism) && mism == 0u);
+                EXPECT_TRUE(ink::mg_test_internal::verify_resident_bf16_layer_bits(m_fast, 1, mism) && mism == 0u);
+                for (uint32_t M : {1u, 2u, 3u, 4u, 8u, 16u, 48u, 300u, 400u}) {
+                    std::vector<uint16_t> x((size_t)M * tK);
+                    for (auto& v : x) v = f32_to_bf16(nd(rng));
+                    std::vector<uint16_t> y((size_t)M * tN + guard_n, 0u);
+                    (void)ink::mg_test_internal::run_int4_linear_probe(
+                        m_fast, M, tN, tK, x.data(), pk.data(), h2.data(), y.data(), guard_n, canary);
+                    check_rel(x, y, M);
+                }
+            }
+            // Non-256-aligned Split-K k_start checks: K=1024 (k_tiles=16), splits={3,4,6,8}
+            for (const char* sp_s : {"3", "4", "6", "8"}) {
+                EnvGuard eg_sg8("WARPGRID_MG_SG8_VERIFY", sp_s);
+                EnvGuard eg_fast("WARPGRID_MG_INT4_FAST", "on");
+                ink::MuseGlimmerModel m_sp;
+                m_sp.enable_prefix_snapshots = false;
+                m_sp.load(tmp.string(), 2048, 512, 1);
+                for (uint32_t M : {4u, 8u}) {
+                    std::vector<uint16_t> x((size_t)M * tK);
+                    for (auto& v : x) v = f32_to_bf16(nd(rng));
+                    std::vector<uint16_t> y((size_t)M * tN + guard_n, 0u);
+                    (void)ink::mg_test_internal::run_int4_linear_probe(
+                        m_sp, M, tN, tK, x.data(), pk.data(), h2.data(), y.data(), guard_n, canary);
+                    check_rel(x, y, M);
+                }
+            }
+            // Verify INT4_FAST=off rollback matches dequant bit-exactness and FP64 accuracy
+            {
+                EnvGuard eg_fast("WARPGRID_MG_INT4_FAST", "off");
+                ink::MuseGlimmerModel m_off;
+                m_off.enable_prefix_snapshots = false;
+                m_off.load(tmp.string(), 2048, 512, 1);
+                EXPECT_TRUE(m_off.startup_diagnostics().int4_fast == "off");
+                std::vector<uint16_t> out_dq((size_t)tN * tK, 0u);
+                ink::mg_test_internal::run_int4_dequant_probe(m_off, tN, tK, pk.data(), h2.data(), out_dq.data());
+                uint64_t bad = 0u;
+                for (uint32_t r = 0u; r < tN; ++r) {
+                    for (uint32_t c = 0u; c < tK; ++c) {
+                        uint8_t byte = pk[(size_t)r * (tK / 2u) + (c / 2u)];
+                        uint32_t q = (c & 1u) ? (byte >> 4u) : (byte & 0xFu);
+                        uint32_t pair = h2[(size_t)r * (tK / 256u) + (c / 256u)];
+                        uint16_t ref_bits = f32_to_bf16((float(q) + f16_to_f32((uint16_t)(pair >> 16u))) *
+                                                        f16_to_f32((uint16_t)(pair & 0xFFFFu)));
+                        if (out_dq[(size_t)r * tK + c] != ref_bits) ++bad;
+                    }
+                }
+                EXPECT_TRUE(bad == 0u);
+            }
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
