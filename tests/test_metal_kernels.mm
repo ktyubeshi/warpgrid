@@ -20118,6 +20118,8 @@ int main() {
                     EXPECT_TRUE(sd.prefix_blit_coalesce == "on");
                     EXPECT_TRUE(sd.int4_fast == (is_i4 ? "on" : "off"));
                     EXPECT_TRUE(sd.verify_v2 == (is_i4 ? "sg16" : "on"));
+                    EXPECT_TRUE(sd.df2_fusion == "on");
+                    EXPECT_TRUE(sd.packed_unpack == (is_i4 ? "on" : "off"));
                     EXPECT_TRUE(m.prefers_fixed_spec_k());
 
                     std::vector<int32_t> prompt = {2, 5, 9, 13, 17, 21, 25, 29};
@@ -20171,6 +20173,8 @@ int main() {
                     EXPECT_TRUE(sd.opt_profile == "m3_ultra");
                     EXPECT_TRUE(sd.verify_v2 == "off");
                     EXPECT_TRUE(sd.gate_up_sg8 == "1p");
+                    EXPECT_TRUE(sd.df2_fusion == "on");
+                    EXPECT_TRUE(sd.packed_unpack == (is_i4 ? "on" : "off"));
                 }
 
                 // 4) Metal 3.1 fallback: explicit m3_ultra degrades cleanly to legacy
@@ -20183,6 +20187,8 @@ int main() {
                     auto sd = m.startup_diagnostics();
                     EXPECT_TRUE(sd.opt_profile == "legacy");
                     EXPECT_TRUE(sd.fallback_reason == "profile_non_metal4");
+                    EXPECT_TRUE(sd.df2_fusion == "off");
+                    EXPECT_TRUE(sd.packed_unpack == "off");
                     std::vector<int32_t> toks = {1, 3, 5, 7};
                     std::vector<float> logits;
                     m.forward_logits(toks.data(), (int)toks.size(), 0, logits, 0);

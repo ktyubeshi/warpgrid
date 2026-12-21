@@ -27762,18 +27762,24 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(p_fp4.gpu_df2_verify_mode == ink::MgGpuDf2VerifyMode::Chained);
         EXPECT_TRUE(!p_fp4.int4_fast_enabled);
         EXPECT_EQ(p_fp4.verify_v2_min_m, 4u);
+        EXPECT_TRUE(p_fp4.df2_fusion_enabled);
+        EXPECT_TRUE(!p_fp4.packed_unpack_enabled);
+        EXPECT_TRUE(!p_fp4.lm_head_bn64_enabled);
         EXPECT_TRUE(!p_fp4.gqa_balanced_split_enabled);
         EXPECT_TRUE(!p_fp4.df2_attn_gqa_enabled);
         EXPECT_TRUE(!p_fp4.attn_t1_gqa_enabled);
         EXPECT_TRUE(p_fp4.prefers_fixed_spec_k);
 
-        // Auto on M3 Ultra 30B INT4 -> int4_fast=on, verify_v2=sg16 (min_m=9)
+        // Auto on M3 Ultra 30B INT4 -> int4_fast=on, verify_v2=sg16 (min_m=9), df2_fusion=on, packed_unpack=on
         auto in_i4 = in;
         in_i4.is_int4 = true;
         auto p_i4 = ink::muse_glimmer_resolve_exec_profile(in_i4);
         EXPECT_TRUE(p_i4.profile_effective == ink::MgOptProfile::M3Ultra);
         EXPECT_TRUE(p_i4.int4_fast_enabled);
         EXPECT_EQ(p_i4.verify_v2_min_m, 9u);
+        EXPECT_TRUE(p_i4.df2_fusion_enabled);
+        EXPECT_TRUE(p_i4.packed_unpack_enabled);
+        EXPECT_TRUE(!p_i4.lm_head_bn64_enabled);
 
         // Auto fallbacks to Legacy: non-M3-Ultra, non-Metal-4, synthetic geometry
         auto in_m5 = in; in_m5.is_m3_ultra = false;
@@ -27798,6 +27804,9 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(p_fast.df2_attn_gqa_enabled);
         EXPECT_TRUE(p_fast.attn_t1_gqa_enabled);
         EXPECT_TRUE(p_fast.int4_fast_enabled);
+        EXPECT_TRUE(p_fast.df2_fusion_enabled);
+        EXPECT_TRUE(p_fast.packed_unpack_enabled);
+        EXPECT_TRUE(!p_fast.lm_head_bn64_enabled);
 
         // Explicit per-flag env overrides always win over profile defaults
         auto in_ov = in_i4;
@@ -27850,7 +27859,7 @@ int main(int argc, char** argv) {
         in.Hq = 32u;
         in.Hkv = 2u;
         in.HD = 128u;
-        EXPECT_TRUE(!ink::muse_glimmer_resolve_exec_profile(in).df2_fusion_enabled);
+        EXPECT_TRUE(ink::muse_glimmer_resolve_exec_profile(in).df2_fusion_enabled);
         in.df2_fusion_mode = 1;
         EXPECT_TRUE(ink::muse_glimmer_resolve_exec_profile(in).df2_fusion_enabled);
         in.df2_fusion_mode = 0;
