@@ -335,7 +335,7 @@ inline float mg_dot16_q(uint w0, uint w1, float sc, float off,
                         float4 x0, float4 x1, float4 x2, float4 x3) {
     if (kMgIsInt4) {
         float4 f0, f1, f2, f3;
-        mg_unpack16_q_exact(w0, w1, sc, off, f0, f1, f2, f3);
+        mg_unpack16_q(w0, w1, sc, off, f0, f1, f2, f3);
         return dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3);
     }
     return mg_dot16(w0, w1, x0, x1, x2, x3) * sc;
@@ -635,7 +635,7 @@ inline void mg_dot16_multi_m_q(
 {
     if (kMgIsInt4) {
         float4 f0, f1, f2, f3;
-        mg_unpack16_q_exact(w0, w1, sc, off, f0, f1, f2, f3);
+        mg_unpack16_q(w0, w1, sc, off, f0, f1, f2, f3);
         device const bfloat* px = x + off_x;
         s0 += dot(f0, float4(*reinterpret_cast<device const bfloat4*>(px + 0u))) +
               dot(f1, float4(*reinterpret_cast<device const bfloat4*>(px + 4u))) +
@@ -6726,8 +6726,7 @@ kernel void mg_df2_select_top16_greedy(
     }
 }
 
-// ===== E17: DFlash-2 Block Attention GQA + Split-KV (Metal 4.0) =====
-#if __METAL_VERSION__ >= 400
+// ===== E17/E28: DFlash-2 Block Attention GQA + Split-KV =====
 struct MgDf2AttnGqaParams {
     uint anchor_pos;
     uint B;
@@ -6773,6 +6772,151 @@ kernel void mg_df2_block_attn_splitkv_reduce(
     reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4(o_all * inv_l);
 }
 
+// E28 Factor A: FP32-exact Split-KV GQA DF2 Block Attention (no BF16 sP truncation).
+// Uses 4 simdgroups (128 threads) sharing coalesced bfloat4 loads of 16 (K, V) vectors in threadgroup SRAM.
+kernel void mg_df2_block_attn_f32_gqa(
+    device const bfloat* q_blk       [[buffer(0)]],
+    device const bfloat* k_blk       [[buffer(1)]],
+    device const bfloat* v_blk       [[buffer(2)]],
+    device const bfloat* k_cache     [[buffer(3)]],
+    device const bfloat* v_cache     [[buffer(4)]],
+    device bfloat* out               [[buffer(5)]],
+    device float2* part_ml           [[buffer(6)]],
+    device float* part_o             [[buffer(7)]],
+    constant MgDf2AttnGqaParams& p   [[buffer(8)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint h0 = tgid.x * 4u;
+    uint h = h0 + sg_id;
+    uint t = tgid.y;
+    uint sp = tgid.z;
+    if (t >= p.B || sp >= p.num_splits || p.num_splits == 0u ||
+        p.HD != 128u || p.Hkv == 0u || p.cap == 0u || (p.Hq % p.Hkv) != 0u) return;
+
+    uint G = p.Hq / p.Hkv;
+    uint q_pos = p.anchor_pos + t;
+    uint c_begin = (q_pos + 1u > p.window_size) ? (q_pos + 1u - p.window_size) : 0u;
+    if (c_begin > p.anchor_pos) c_begin = p.anchor_pos;
+    uint k_limit = p.anchor_pos + p.B;
+    uint n_total = (k_limit > c_begin) ? (k_limit - c_begin) : 0u;
+    uint n_tiles = (n_total + 15u) >> 4u;
+    uint t0 = uint((ulong(sp) * ulong(n_tiles)) / ulong(p.num_splits));
+    uint t1 = uint((ulong(sp + 1u) * ulong(n_tiles)) / ulong(p.num_splits));
+    uint ks = c_begin + t0 * 16u;
+    uint ke = min(k_limit, c_begin + t1 * 16u);
+
+    if (ks >= ke) {
+        if (h < p.Hq) {
+            if (p.num_splits > 1u) {
+                if (lane == 0u) {
+                    ulong pidx = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits) + ulong(sp);
+                    part_ml[pidx] = float2(-FLT_MAX, 0.0f);
+                }
+            } else {
+                ulong q_off = (ulong(t) * ulong(p.Hq) + ulong(h)) * 128ul;
+                reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4(0.0bf);
+            }
+        }
+        return;
+    }
+
+    float scale2 = rsqrt(128.0f) * 1.4426950408889634f;
+    float4 qv = (h < p.Hq)
+        ? float4(reinterpret_cast<device const bfloat4*>(q_blk + (ulong(t) * ulong(p.Hq) + ulong(h)) * 128ul)[lane])
+        : float4(0.0f);
+    float m_val = -FLT_MAX;
+    float l_val = 0.0f;
+    float4 o_acc = float4(0.0f);
+
+    if (G >= 4u && (G & 3u) == 0u && (h0 + 3u) < p.Hq) {
+        uint kv_head = h0 / G;
+        threadgroup bfloat sK[16 * 128];
+        threadgroup bfloat sV[16 * 128];
+        uint r_ld = tid >> 3u;
+        uint c_ld = (tid & 7u) * 16u;
+        for (uint kp0 = ks; kp0 < ke; kp0 += 16u) {
+            uint n_step = min(16u, ke - kp0);
+            if (r_ld < n_step) {
+                uint kp = kp0 + r_ld;
+                device const bfloat4* kp4;
+                device const bfloat4* vp4;
+                if (kp < p.anchor_pos) {
+                    uint slot_k = kp % p.cap;
+                    ulong off = (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_ld);
+                    kp4 = reinterpret_cast<device const bfloat4*>(k_cache + off);
+                    vp4 = reinterpret_cast<device const bfloat4*>(v_cache + off);
+                } else {
+                    uint jb = kp - p.anchor_pos;
+                    ulong off = (ulong(jb) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_ld);
+                    kp4 = reinterpret_cast<device const bfloat4*>(k_blk + off);
+                    vp4 = reinterpret_cast<device const bfloat4*>(v_blk + off);
+                }
+                threadgroup bfloat4* kd4 = reinterpret_cast<threadgroup bfloat4*>(sK + r_ld * 128u + c_ld);
+                threadgroup bfloat4* vd4 = reinterpret_cast<threadgroup bfloat4*>(sV + r_ld * 128u + c_ld);
+                kd4[0] = kp4[0]; kd4[1] = kp4[1]; kd4[2] = kp4[2]; kd4[3] = kp4[3];
+                vd4[0] = vp4[0]; vd4[1] = vp4[1]; vd4[2] = vp4[2]; vd4[3] = vp4[3];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = 0u; j < n_step; ++j) {
+                float4 kv = float4(reinterpret_cast<threadgroup const bfloat4*>(sK + j * 128u)[lane]);
+                float score = simd_sum(dot(qv, kv)) * scale2;
+                float m_new = max(m_val, score);
+                float al = (l_val > 0.0f) ? exp2(m_val - m_new) : 0.0f;
+                float pr = exp2(score - m_new);
+                l_val = fma(l_val, al, pr);
+                float4 vv = float4(reinterpret_cast<threadgroup const bfloat4*>(sV + j * 128u)[lane]);
+                o_acc = fma(float4(pr), vv, o_acc * al);
+                m_val = m_new;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else if (h < p.Hq) {
+        uint kv_head = h / G;
+        for (uint kp = ks; kp < ke; ++kp) {
+            device const bfloat4* kp4;
+            device const bfloat4* vp4;
+            if (kp < p.anchor_pos) {
+                uint slot_k = kp % p.cap;
+                ulong off = (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul;
+                kp4 = reinterpret_cast<device const bfloat4*>(k_cache + off);
+                vp4 = reinterpret_cast<device const bfloat4*>(v_cache + off);
+            } else {
+                uint jb = kp - p.anchor_pos;
+                ulong off = (ulong(jb) * ulong(p.Hkv) + ulong(kv_head)) * 128ul;
+                kp4 = reinterpret_cast<device const bfloat4*>(k_blk + off);
+                vp4 = reinterpret_cast<device const bfloat4*>(v_blk + off);
+            }
+            float4 kv = float4(kp4[lane]);
+            float score = simd_sum(dot(qv, kv)) * scale2;
+            float m_new = max(m_val, score);
+            float al = (l_val > 0.0f) ? exp2(m_val - m_new) : 0.0f;
+            float pr = exp2(score - m_new);
+            l_val = fma(l_val, al, pr);
+            float4 vv = float4(vp4[lane]);
+            o_acc = fma(float4(pr), vv, o_acc * al);
+            m_val = m_new;
+        }
+    }
+
+    if (h < p.Hq) {
+        if (p.num_splits == 1u) {
+            float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+            ulong q_off = (ulong(t) * ulong(p.Hq) + ulong(h)) * 128ul;
+            reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4(o_acc * inv_l);
+        } else {
+            ulong pidx = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.num_splits) + ulong(sp);
+            if (lane == 0u) {
+                part_ml[pidx] = (l_val > 0.0f) ? float2(m_val, l_val) : float2(-FLT_MAX, 0.0f);
+            }
+            reinterpret_cast<device float4*>(part_o + pidx * 128ul)[lane] = o_acc;
+        }
+    }
+}
+
+#if __METAL_VERSION__ >= 400
 kernel void mg_df2_block_attn_gqa_32x64(
     device const bfloat* q_blk       [[buffer(0)]],
     device const bfloat* k_blk       [[buffer(1)]],

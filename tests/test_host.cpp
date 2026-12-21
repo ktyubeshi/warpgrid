@@ -28188,6 +28188,71 @@ int main(int argc, char** argv) {
             }
         }
     });
+
+    run_test("muse_glimmer_e27_e28_env_and_splits", []() {
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env(nullptr).mode, -1);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("").mode, -1);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("auto").mode, -1);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("0").mode, 0);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("off").mode, 0);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("1").mode, 1);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("on").mode, 1);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("bf16").mode, 1);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("2").mode, 2);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("f32").mode, 2);
+        EXPECT_EQ(ink::parse_mg_df2_attn_gqa_env("exact").mode, 2);
+        EXPECT_TRUE(!ink::parse_mg_df2_attn_gqa_env("bogus").valid);
+
+        EXPECT_EQ(ink::resolve_mg_df2_attn_gqa_kind(0), 0);
+        EXPECT_EQ(ink::resolve_mg_df2_attn_gqa_kind(1), 1);
+        EXPECT_EQ(ink::resolve_mg_df2_attn_gqa_kind(2), 2);
+        EXPECT_TRUE(!ink::resolve_mg_df2_attn_gqa_enabled(0));
+        EXPECT_TRUE(ink::resolve_mg_df2_attn_gqa_enabled(1));
+        EXPECT_TRUE(ink::resolve_mg_df2_attn_gqa_enabled(2));
+        EXPECT_EQ(std::string(ink::mg_df2_attn_gqa_mode_name(0)), std::string("off"));
+        EXPECT_EQ(std::string(ink::mg_df2_attn_gqa_mode_name(1)), std::string("on"));
+        EXPECT_EQ(std::string(ink::mg_df2_attn_gqa_mode_name(2)), std::string("f32"));
+
+        EXPECT_EQ(ink::resolve_mg_df2_attn_f32_splits(0u, 8u, 2048u), 1u);
+        EXPECT_EQ(ink::resolve_mg_df2_attn_f32_splits(64u, 8u, 2048u), 2u);
+        EXPECT_EQ(ink::resolve_mg_df2_attn_f32_splits(256u, 8u, 2048u), 4u);
+        EXPECT_EQ(ink::resolve_mg_df2_attn_f32_splits(1024u, 8u, 2048u), 8u);
+        EXPECT_EQ(ink::resolve_mg_df2_attn_f32_splits(2048u, 8u, 2048u), 16u);
+        EXPECT_EQ(ink::resolve_mg_df2_attn_f32_splits(5000u, 8u, 2048u), 16u);
+
+        EXPECT_EQ(ink::parse_mg_df2_fused_linear_env("auto").mode, -1);
+        EXPECT_EQ(ink::parse_mg_df2_fused_linear_env("0").mode, 0);
+        EXPECT_EQ(ink::parse_mg_df2_fused_linear_env("on").mode, 1);
+        EXPECT_TRUE(!ink::parse_mg_df2_fused_linear_env("bad").valid);
+        EXPECT_TRUE(!ink::resolve_mg_df2_fused_linear_enabled(0));
+        EXPECT_TRUE(ink::resolve_mg_df2_fused_linear_enabled(1));
+
+        ink::MgExecProfileInput in;
+        in.profile_req = ink::MgOptProfile::M3Ultra;
+        in.is_m3_ultra = true;
+        in.metal4_lib = true;
+        in.is_int4 = true;
+        in.num_layers = 52u; in.D = 6656u; in.I = 19968u;
+        in.Hq = 32u; in.Hkv = 2u; in.HD = 128u;
+        auto p0 = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_EQ(p0.df2_attn_gqa_kind, 0);
+        EXPECT_TRUE(!p0.df2_attn_gqa_enabled);
+        EXPECT_TRUE(!p0.df2_fused_linear_enabled);
+
+        in.df2_attn_gqa_mode = 2;
+        in.df2_fused_linear_mode = 1;
+        auto p1 = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_EQ(p1.df2_attn_gqa_kind, 2);
+        EXPECT_TRUE(p1.df2_attn_gqa_enabled);
+        EXPECT_TRUE(p1.df2_fused_linear_enabled);
+        EXPECT_EQ(p1.verify_v2_min_m, 9u);
+
+        in.profile_req = ink::MgOptProfile::M3UltraFast;
+        in.df2_attn_gqa_mode = -1;
+        auto pf = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_EQ(pf.df2_attn_gqa_kind, 1);
+        EXPECT_TRUE(pf.df2_attn_gqa_enabled);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -314,11 +314,35 @@ inline void mg_gqa_split_tile_range(uint32_t sp, uint32_t num_splits, uint32_t n
 }
 
 inline MgEnvParseResult parse_mg_df2_attn_gqa_env(const char* raw) {
-    return muse_glimmer_parse_gqa_attn_env(raw);
+    MgEnvParseResult r{-1, true, false};
+    if (!raw || raw[0] == '\0' || std::strcmp(raw, "auto") == 0) {
+        r.mode = -1;
+    } else if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0 ||
+               std::strcmp(raw, "false") == 0) {
+        r.mode = 0;
+    } else if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0 ||
+               std::strcmp(raw, "true") == 0 || std::strcmp(raw, "bf16") == 0) {
+        r.mode = 1;
+    } else if (std::strcmp(raw, "2") == 0 || std::strcmp(raw, "f32") == 0 ||
+               std::strcmp(raw, "exact") == 0) {
+        r.mode = 2;
+    } else {
+        r.mode = -1;
+        r.valid = false;
+    }
+    return r;
+}
+
+inline int resolve_mg_df2_attn_gqa_kind(int mode) {
+    return (mode == 2) ? 2 : ((mode == 1) ? 1 : 0);
 }
 
 inline bool resolve_mg_df2_attn_gqa_enabled(int mode) {
-    return mode == 1;
+    return resolve_mg_df2_attn_gqa_kind(mode) > 0;
+}
+
+inline const char* mg_df2_attn_gqa_mode_name(int kind) {
+    return (kind == 2) ? "f32" : ((kind == 1) ? "on" : "off");
 }
 
 inline uint32_t resolve_mg_df2_attn_gqa_splits(uint32_t anchor_pos, uint32_t B, uint32_t window_size) {
@@ -327,6 +351,15 @@ inline uint32_t resolve_mg_df2_attn_gqa_splits(uint32_t anchor_pos, uint32_t B, 
     uint32_t n_tiles = (n_eff + 63u) / 64u;
     if (n_tiles <= 1u) return 1u;
     uint32_t sp = (n_eff < 256u) ? 2u : (n_eff < 1024u) ? 4u : 8u;
+    return (sp < n_tiles) ? sp : n_tiles;
+}
+
+inline uint32_t resolve_mg_df2_attn_f32_splits(uint32_t anchor_pos, uint32_t B, uint32_t window_size) {
+    uint32_t hist = (window_size > 0u && anchor_pos > window_size) ? window_size : anchor_pos;
+    uint32_t n_eff = hist + B;
+    uint32_t n_tiles = (n_eff + 15u) / 16u;
+    if (n_tiles <= 2u) return 1u;
+    uint32_t sp = (n_eff < 128u) ? 2u : (n_eff < 512u) ? 4u : (n_eff < 1536u) ? 8u : 16u;
     return (sp < n_tiles) ? sp : n_tiles;
 }
 
@@ -1301,6 +1334,14 @@ inline bool resolve_mg_df2_fusion_enabled(int mode) {
     return mode == 1;
 }
 
+inline MgEnvParseResult parse_mg_df2_fused_linear_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline bool resolve_mg_df2_fused_linear_enabled(int mode) {
+    return mode == 1;
+}
+
 inline MgEnvParseResult parse_mg_packed_unpack_env(const char* raw) {
     MgEnvParseResult r{-1, true, false};
     if (!raw || raw[0] == '\0' || std::strcmp(raw, "auto") == 0) {
@@ -1433,6 +1474,7 @@ struct MgExecProfileInput {
     int int4_fast_mode = -1;
     int verify_v2_mode = -1;
     int df2_fusion_mode = -1;
+    int df2_fused_linear_mode = -1;
     int packed_unpack_mode = -1;
 };
 
@@ -1442,6 +1484,7 @@ struct MgExecProfilePlan {
     bool gqa_balanced_split_enabled = false;
     bool attn_t1_gqa_enabled = false;
     bool df2_attn_gqa_enabled = false;
+    int df2_attn_gqa_kind = 0;
     bool prefix_blit_coalesce_enabled = false;
     int kv_only_prefill_mode = -1;
     MgGateUpSg8Mode gate_up_sg8_mode = MgGateUpSg8Mode::Auto;
@@ -1449,6 +1492,7 @@ struct MgExecProfilePlan {
     bool int4_fast_enabled = false;
     uint32_t verify_v2_min_m = 0u;
     bool df2_fusion_enabled = false;
+    bool df2_fused_linear_enabled = false;
     bool packed_unpack_enabled = false;
     bool lm_head_bn64_enabled = false;
     bool prefers_fixed_spec_k = false;
@@ -1491,15 +1535,18 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
         p.int4_fast_enabled = in.is_int4;
         p.verify_v2_min_m = in.is_int4 ? 9u : 4u;
         p.df2_fusion_enabled = true;
+        p.df2_fused_linear_enabled = false;
         p.packed_unpack_enabled = in.is_int4;
         p.lm_head_bn64_enabled = false;
         p.gqa_balanced_split_enabled = false;
+        p.df2_attn_gqa_kind = 0;
         p.df2_attn_gqa_enabled = false;
         p.attn_t1_gqa_enabled = false;
         p.prefers_fixed_spec_k = true;
         if (p.profile_effective == MgOptProfile::M3UltraFast) {
             p.verify_v2_min_m = 4u;
             p.gqa_balanced_split_enabled = true;
+            p.df2_attn_gqa_kind = 1;
             p.df2_attn_gqa_enabled = true;
             p.attn_t1_gqa_enabled = true;
         }
@@ -1512,7 +1559,8 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
         p.attn_t1_gqa_enabled = (in.attn_t1_gqa_mode == 1);
     }
     if (in.df2_attn_gqa_mode != -1) {
-        p.df2_attn_gqa_enabled = (in.df2_attn_gqa_mode == 1);
+        p.df2_attn_gqa_kind = resolve_mg_df2_attn_gqa_kind(in.df2_attn_gqa_mode);
+        p.df2_attn_gqa_enabled = (p.df2_attn_gqa_kind > 0);
     }
     if (in.prefix_blit_coalesce_mode != -1) {
         p.prefix_blit_coalesce_enabled = (in.prefix_blit_coalesce_mode == 1);
@@ -1534,6 +1582,9 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
     }
     if (in.df2_fusion_mode != -1) {
         p.df2_fusion_enabled = (in.df2_fusion_mode == 1);
+    }
+    if (in.df2_fused_linear_mode != -1) {
+        p.df2_fused_linear_enabled = (in.df2_fused_linear_mode == 1);
     }
     if (in.packed_unpack_mode != -1) {
         p.packed_unpack_enabled = resolve_mg_packed_unpack_enabled(in.packed_unpack_mode);

@@ -21030,6 +21030,247 @@ int main() {
                 }
             }
         });
+
+        run_test("muse_glimmer_metal_e27_e28_df2_f32_attn_and_fused_linear", []() {
+            namespace fs = std::filesystem;
+            struct EnvGuard {
+                const char* key; bool had_old = false; std::string old_val;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* cur = getenv(k)) { had_old = true; old_val = cur; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            auto f32_to_f16 = [](float f) -> uint16_t { _Float16 h = (_Float16)f; uint16_t b = 0; std::memcpy(&b, &h, 2); return b; };
+
+            // 1. Direct kernel parity: mg_df2_block_attn_f32_gqa (+ splitkv_reduce) vs dflash2_block_attn_kernel
+            id<MTLComputePipelineState> p_ref = g_ctx.pso("dflash2_block_attn_kernel");
+            id<MTLComputePipelineState> p_f32 = g_ctx.pso("mg_df2_block_attn_f32_gqa");
+            id<MTLComputePipelineState> p_red = g_ctx.pso("mg_df2_block_attn_splitkv_reduce");
+            EXPECT_TRUE(p_ref != nil && p_f32 != nil && p_red != nil);
+
+            struct RefP { uint32_t anchor_pos, B, cap, dummy, window_size, Hq, Hkv, HD; };
+            struct GqaP { uint32_t anchor_pos, B, cap, window_size, Hq, Hkv, HD, num_splits, balanced_split; };
+            std::mt19937 rng(28001u);
+            std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+            const uint32_t HD = 128u, cap = 2064u, win = 2048u, B = 8u;
+            for (auto cfg_pair : std::vector<std::pair<uint32_t, uint32_t>>{{32u, 8u}, {4u, 2u}}) {
+                uint32_t Hq = cfg_pair.first, Hkv = cfg_pair.second;
+                std::vector<uint16_t> q(B * Hq * HD), kb(B * Hkv * HD), vb(B * Hkv * HD);
+                std::vector<uint16_t> kc(cap * Hkv * HD), vc(cap * Hkv * HD);
+                for (auto& x : q) x = f32_to_bf16(dist(rng));
+                for (auto& x : kb) x = f32_to_bf16(dist(rng));
+                for (auto& x : vb) x = f32_to_bf16(dist(rng));
+                for (auto& x : kc) x = f32_to_bf16(dist(rng));
+                for (auto& x : vc) x = f32_to_bf16(dist(rng));
+                id<MTLBuffer> bq = g_ctx.buf(q.size() * 2u, q.data());
+                id<MTLBuffer> bkb = g_ctx.buf(kb.size() * 2u, kb.data());
+                id<MTLBuffer> bvb = g_ctx.buf(vb.size() * 2u, vb.data());
+                id<MTLBuffer> bkc = g_ctx.buf(kc.size() * 2u, kc.data());
+                id<MTLBuffer> bvc = g_ctx.buf(vc.size() * 2u, vc.data());
+                id<MTLBuffer> bo_ref = g_ctx.buf(B * Hq * HD * 2u, nullptr);
+                id<MTLBuffer> bo_got = g_ctx.buf(B * Hq * HD * 2u, nullptr);
+                id<MTLBuffer> bml = g_ctx.buf(B * Hq * 16u * sizeof(float) * 2u, nullptr);
+                id<MTLBuffer> bpo = g_ctx.buf(B * Hq * 16u * HD * sizeof(float), nullptr);
+                for (uint32_t ap : {0u, 70u, 600u, 2500u}) {
+                    for (uint32_t sp : {1u, 4u, 16u}) {
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        RefP rp{ap, B, cap, 1u, win, Hq, Hkv, HD};
+                        [enc setComputePipelineState:p_ref];
+                        [enc setBuffer:bq offset:0 atIndex:0]; [enc setBuffer:bkb offset:0 atIndex:1];
+                        [enc setBuffer:bvb offset:0 atIndex:2]; [enc setBuffer:bkc offset:0 atIndex:3];
+                        [enc setBuffer:bvc offset:0 atIndex:4]; [enc setBuffer:bo_ref offset:0 atIndex:5];
+                        [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                        GqaP gp{ap, B, cap, win, Hq, Hkv, HD, sp, 1u};
+                        [enc setComputePipelineState:p_f32];
+                        [enc setBuffer:bq offset:0 atIndex:0]; [enc setBuffer:bkb offset:0 atIndex:1];
+                        [enc setBuffer:bvb offset:0 atIndex:2]; [enc setBuffer:bkc offset:0 atIndex:3];
+                        [enc setBuffer:bvc offset:0 atIndex:4]; [enc setBuffer:bo_got offset:0 atIndex:5];
+                        [enc setBuffer:bml offset:0 atIndex:6]; [enc setBuffer:bpo offset:0 atIndex:7];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake((Hq + 3u) / 4u, B, sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        if (sp > 1u) {
+                            [enc setComputePipelineState:p_red];
+                            [enc setBuffer:bml offset:0 atIndex:0]; [enc setBuffer:bpo offset:0 atIndex:1];
+                            [enc setBuffer:bo_got offset:0 atIndex:2]; [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                            [enc dispatchThreadgroups:MTLSizeMake((Hq + 3u) / 4u, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        }
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        EXPECT_TRUE(cb.status == MTLCommandBufferStatusCompleted);
+                        std::vector<uint16_t> vr(B * Hq * HD), vg(B * Hq * HD);
+                        std::memcpy(vr.data(), bo_ref.contents, vr.size() * 2u);
+                        std::memcpy(vg.data(), bo_got.contents, vg.size() * 2u);
+                        double num = 0.0, den = 0.0;
+                        bool any_nan = false;
+                        for (size_t i = 0; i < vr.size(); ++i) {
+                            float fr = bf16_to_f32(vr[i]), fg = bf16_to_f32(vg[i]);
+                            if (!std::isfinite(fg)) any_nan = true;
+                            double d = (double)fg - (double)fr;
+                            num += d * d; den += (double)fr * (double)fr;
+                        }
+                        double rl2 = std::sqrt(num / std::max(den, 1e-12));
+                        EXPECT_TRUE(!any_nan && rl2 < 2e-3);
+                    }
+                }
+            }
+
+            // 2. End-to-end synthetic INT4 + NVFP4: df2_attn_gqa=f32, df2_fused_linear=1, MultiM M=4 parity
+            auto tmp = fs::temp_directory_path() / ("wg_e28_df2_" + std::to_string((long)getpid()));
+            struct Guard { fs::path p; ~Guard() { std::error_code ec; fs::remove_all(p, ec); } } guard{tmp};
+            std::uniform_int_distribution<int> bdist(0, 255);
+            std::uniform_real_distribution<float> sc_dist(0.005f, 0.06f);
+            std::uniform_real_distribution<float> off_dist(-8.0f, 2.0f);
+            const int sV = 256, sD = 256, sI = 512, sHq = 32, sHkv = 2, sHD = 128;
+
+            for (bool is_i4 : {false, true}) {
+                fs::path base = tmp / (is_i4 ? "i4_base" : "fp4_base");
+                fs::path df2d = tmp / (is_i4 ? "i4_df2" : "fp4_df2");
+                fs::create_directories(base); fs::create_directories(df2d);
+                auto write_st = [&](const fs::path& dir, const std::string& cfg_json, auto&& pop) {
+                    std::ofstream cf(dir / "config.json"); cf << cfg_json; cf.close();
+                    std::vector<uint8_t> pay; std::string hdr = "{"; bool first = true;
+                    auto add_t = [&](const std::string& name, const std::string& dt, const std::vector<int>& sh, const void* ptr, size_t nb) {
+                        while (pay.size() & 15u) pay.push_back(0u);
+                        size_t st = pay.size(); pay.insert(pay.end(), (const uint8_t*)ptr, (const uint8_t*)ptr + nb);
+                        if (!first) hdr += ','; first = false;
+                        hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                        for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(sh[i]); }
+                        hdr += "],\"data_offsets\":[" + std::to_string(st) + "," + std::to_string(st + nb) + "]}";
+                    };
+                    auto ab = [&](const std::string& name, int n, float bias) {
+                        std::vector<uint16_t> w((size_t)n);
+                        for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(bias + 0.04f * std::sin((float)(i + 1) * 0.17f));
+                        add_t(name, "BF16", {n}, w.data(), w.size() * 2u);
+                    };
+                    auto abs = [&](const std::string& name, const std::vector<int>& sh) {
+                        int n = 1; for (int d : sh) n *= d;
+                        std::vector<uint16_t> w((size_t)n);
+                        for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(0.03f * std::cos((float)(i + 1) * 0.11f));
+                        add_t(name, "BF16", sh, w.data(), w.size() * 2u);
+                    };
+                    auto aq = [&](const std::string& pref, int N, int K2) {
+                        std::vector<uint8_t> pk((size_t)N * (K2 / 2));
+                        for (auto& b : pk) b = (uint8_t)bdist(rng);
+                        if (is_i4) {
+                            std::vector<uint16_t> sc((size_t)N * (K2 / 256)), off((size_t)N * (K2 / 256));
+                            for (size_t i = 0; i < sc.size(); ++i) { sc[i] = f32_to_f16(sc_dist(rng)); off[i] = f32_to_f16(off_dist(rng)); }
+                            add_t(pref + ".weight_packed", "U8", {N, K2 / 2}, pk.data(), pk.size());
+                            add_t(pref + ".weight_scale", "F16", {N, K2 / 256}, sc.data(), sc.size() * 2u);
+                            add_t(pref + ".weight_offset", "F16", {N, K2 / 256}, off.data(), off.size() * 2u);
+                        } else {
+                            std::vector<uint8_t> sc((size_t)N * (K2 / 16));
+                            for (auto& b : sc) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                            float g = 0.05f;
+                            add_t(pref + ".weight", "U8", {N, K2 / 2}, pk.data(), pk.size());
+                            add_t(pref + ".weight_scale", "F8_E4M3", {N, K2 / 16}, sc.data(), sc.size());
+                            add_t(pref + ".weight_scale_2", "F32", {1}, &g, 4u);
+                        }
+                    };
+                    pop(ab, abs, aq);
+                    hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                    uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+                    sf.close();
+                };
+                write_st(base,
+                    R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})",
+                    [&](auto& ab, auto&, auto& aq) {
+                        aq("model.language_model.embed_tokens", sV, sD); aq("lm_head", sV, sD); ab("model.language_model.norm.weight", sD, 1.0f);
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "model.language_model.layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 0.0f);
+                            ab(lp + ".pre_feedforward_layernorm.weight", sD, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", sD, 0.0f);
+                            aq(lp + ".self_attn.q_proj", sHq * sHD, sD); aq(lp + ".self_attn.k_proj", sHkv * sHD, sD);
+                            aq(lp + ".self_attn.v_proj", sHkv * sHD, sD); aq(lp + ".self_attn.gate_proj", sHq * sHD, sD);
+                            aq(lp + ".self_attn.o_proj", sD, sHq * sHD);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+                write_st(df2d,
+                    R"({"num_hidden_layers":2,"hidden_size":256,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128,"intermediate_size":512,"rms_norm_eps":1e-5,"sliding_window":256,"rope_theta":500000.0,"dflash_config":{"block_size":16,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1]}})",
+                    [&](auto& ab, auto& abs, auto& aq) {
+                        aq("fc", sD, sD); ab("hidden_norm.weight", sD, 1.0f); ab("norm.weight", sD, 1.0f);
+                        abs("candidate_selector.hidden_projection.weight", {16, sD});
+                        abs("candidate_selector.predecessor_codebook", {sV, 16});
+                        abs("candidate_selector.successor_codebook", {sV, 16});
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 1.0f);
+                            ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                            abs(lp + ".attention_conv.base_kernel", {sD, 4});
+                            abs(lp + ".attention_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            abs(lp + ".mlp_conv.base_kernel", {sD, 4});
+                            abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            aq(lp + ".self_attn.q_proj", 1024, sD); aq(lp + ".self_attn.k_proj", 256, sD);
+                            aq(lp + ".self_attn.v_proj", 256, sD); aq(lp + ".self_attn.o_proj", sD, 1024);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+
+                EnvGuard eg_p("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                std::vector<int32_t> prompt(64);
+                for (int i = 0; i < 64; ++i) prompt[i] = 2 + (i * 7) % 200;
+                int32_t ref_d[7] = {}, ref_v[8] = {}, opt_d[7] = {}, opt_v[8] = {};
+                {
+                    EnvGuard eg_a("WARPGRID_MG_DF2_ATTN_GQA", "off");
+                    EnvGuard eg_b("WARPGRID_MG_DF2_FUSED_LINEAR", "off");
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d.string(); m.draft_k = 7; m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+                    m.forward_kv_only(prompt.data(), 64, 0, 0);
+                    m.commit_dspark_context(64, 0, 0, 0);
+                    EXPECT_TRUE(m.draft_and_verify_greedy_round(prompt.back(), 64, 7, ref_d, ref_v, 0));
+                }
+                {
+                    EnvGuard eg_a("WARPGRID_MG_DF2_ATTN_GQA", "f32");
+                    EnvGuard eg_b("WARPGRID_MG_DF2_FUSED_LINEAR", "on");
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d.string(); m.draft_k = 7; m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+                    EXPECT_TRUE(m.startup_diagnostics().df2_attn_gqa == std::string("f32"));
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    m.forward_kv_only(prompt.data(), 64, 0, 0);
+                    m.commit_dspark_context(64, 0, 0, 0);
+                    EXPECT_TRUE(m.draft_and_verify_greedy_round(prompt.back(), 64, 7, opt_d, opt_v, 0));
+                    auto es = ink::mg_test_internal::read_e7_trace(m);
+                    EXPECT_TRUE(es.df2_attn_gqa_calls == 2u);
+                    if (is_i4) {
+                        EXPECT_TRUE(m.startup_diagnostics().verify_v2 == "sg16");
+                        EXPECT_TRUE(es.df2_qkv_v2 == 2u);
+                        EXPECT_TRUE(es.df2_gate_up_v2 == 2u);
+                        EXPECT_TRUE(es.df2_qk_rope_fused == 2u);
+                        // DF2 B=8 (2 layers) + Target M=8 (2 layers) both use fused v1 2p; Target never enters v2_sg8.
+                        EXPECT_TRUE(es.gate_up_sg8_variant_calls[2] == 4u);
+                        EXPECT_TRUE(es.qkvg_v2_sg8 == 0u);
+                        EXPECT_TRUE(es.gate_up_v2_sg8 == 0u);
+                        EXPECT_TRUE(es.lm_head_v2_sg8 == 0u);
+                    }
+                }
+                EXPECT_TRUE(std::memcmp(opt_d, ref_d, sizeof(ref_d)) == 0);
+                EXPECT_TRUE(std::memcmp(opt_v, ref_v, sizeof(ref_v)) == 0);
+
+                // MultiM M=4 parity vs sg8 M=4
+                int32_t m4_in[4] = {3, 9, 17, 25}, out3[4] = {}, out4[4] = {};
+                {
+                    EnvGuard eg_mm("WARPGRID_MG_LINEAR_MULTI_M_MAX", "3");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 1024, 512, 1);
+                    m.forward_verify_greedy(m4_in, 4, 0, out3, 0);
+                }
+                {
+                    EnvGuard eg_mm("WARPGRID_MG_LINEAR_MULTI_M_MAX", "4");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 1024, 512, 1);
+                    m.forward_verify_greedy(m4_in, 4, 0, out4, 0);
+                }
+                EXPECT_TRUE(std::memcmp(out3, out4, sizeof(out3)) == 0);
+            }
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
