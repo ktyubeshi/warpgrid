@@ -47,6 +47,7 @@ public:
         uint32_t linear_multi_m_max = 3u;
         std::string attn_split_kv;
         std::string gqa_attn;
+        std::string gqa_balanced_split;
         std::string sg8_verify;
         std::string gate_up_sg8;
         std::string prefill_gemm;
@@ -65,6 +66,7 @@ public:
         uint64_t attn_gqa_sram32 = 0;
         uint64_t attn_gqa_devq64 = 0;
         uint64_t attn_gqa_splitkv = 0;
+        uint64_t gqa_balanced_split_calls = 0;
         uint64_t attn_decode_legacy = 0;
         uint64_t attn_decode_splitkv = 0;
         uint64_t attn_prefill_legacy = 0;

@@ -294,6 +294,25 @@ inline MgEnvParseResult muse_glimmer_parse_gqa_attn_env(const char* ev) {
     return r;
 }
 
+inline MgEnvParseResult parse_mg_gqa_balanced_split_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline bool resolve_mg_gqa_balanced_split_enabled(int mode) {
+    return mode == 1;
+}
+
+inline void mg_gqa_split_tile_range(uint32_t sp, uint32_t num_splits, uint32_t n_kv_tiles,
+                                    uint32_t& t0, uint32_t& t1) {
+    if (num_splits == 0u || sp >= num_splits || n_kv_tiles == 0u) {
+        t0 = 0u;
+        t1 = 0u;
+        return;
+    }
+    t0 = (uint32_t)(((uint64_t)sp * (uint64_t)n_kv_tiles) / (uint64_t)num_splits);
+    t1 = (uint32_t)(((uint64_t)(sp + 1u) * (uint64_t)n_kv_tiles) / (uint64_t)num_splits);
+}
+
 enum class MgAttnKernel : uint8_t {
     LegacyDecode = 0,
     LegacyPrefill = 1,

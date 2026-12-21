@@ -182,8 +182,10 @@ struct MgAttnGqaParams {
     uint32_t slot_id;
     uint32_t num_splits;
     uint32_t t_padded;
+    uint32_t balanced_split;
+    uint32_t pad0;
 };
-static_assert(sizeof(MgAttnGqaParams) == 48, "MgAttnGqaParams layout");
+static_assert(sizeof(MgAttnGqaParams) == 56, "MgAttnGqaParams layout");
 
 struct MgSg8LinearParams {
     uint32_t M;
@@ -534,6 +536,8 @@ struct MuseGlimmerModel::Impl {
     uint32_t linear_multi_m_max = 3u;
     int attn_split_kv_mode = -1;
     int gqa_attn_mode = -1;
+    int gqa_balanced_split_mode = -1;
+    bool gqa_balanced_split_enabled = false;
     int sg8_mode = -1;
     MgGateUpSg8Mode gate_up_sg8_mode = MgGateUpSg8Mode::Auto;
     int prefill_gemm_mode = -1;
@@ -584,6 +588,7 @@ struct MuseGlimmerModel::Impl {
     uint64_t attn_gqa_sram32_calls = 0;
     uint64_t attn_gqa_devq64_calls = 0;
     uint64_t attn_gqa_splitkv_calls = 0;
+    uint64_t gqa_balanced_split_calls = 0;
     uint32_t attn_gqa_splits_min = 0;
     uint32_t attn_gqa_splits_max = 0;
     uint64_t attn_prefill_legacy_calls = 0;
@@ -645,6 +650,7 @@ struct MuseGlimmerModel::Impl {
         attn_gqa_sram32_calls = 0;
         attn_gqa_devq64_calls = 0;
         attn_gqa_splitkv_calls = 0;
+        gqa_balanced_split_calls = 0;
         attn_gqa_splits_min = 0;
         attn_gqa_splits_max = 0;
         attn_prefill_legacy_calls = 0;
@@ -761,10 +767,11 @@ struct MuseGlimmerModel::Impl {
                     attn_decode_splits_min, attn_decode_splits_max);
         }
         if (attn_gqa_sram32_calls > 0 || attn_gqa_devq64_calls > 0) {
-            fprintf(stderr, "[mg-trace] attn_gqa: sram32=%llu devq64=%llu splitkv=%llu splits_range=[%u..%u]\n",
+            fprintf(stderr, "[mg-trace] attn_gqa: sram32=%llu devq64=%llu splitkv=%llu balanced=%llu splits_range=[%u..%u]\n",
                     (unsigned long long)attn_gqa_sram32_calls,
                     (unsigned long long)attn_gqa_devq64_calls,
                     (unsigned long long)attn_gqa_splitkv_calls,
+                    (unsigned long long)gqa_balanced_split_calls,
                     attn_gqa_splits_min, attn_gqa_splits_max);
         }
         if (attn_prefill_legacy_calls > 0 || dequant_calls > 0 || blit_calls > 0) {
@@ -1875,8 +1882,12 @@ struct MuseGlimmerModel::Impl {
             record_attn_plan_trace(plan);
             const uint32_t mt = use_devq ? 64u : 32u;
             const uint32_t bt = mt / G;
+            if (trace_dispatch && sp > 1u && gqa_balanced_split_enabled) {
+                gqa_balanced_split_calls++;
+            }
             MgAttnGqaParams gp{
-                lw.slot_stride, T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, sp, T
+                lw.slot_stride, T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, sp, T,
+                gqa_balanced_split_enabled ? 1u : 0u, 0u
             };
             id<MTLBuffer> part_ml_b = (sp > 1u) ? d_attn_part_ml : d_q;
             id<MTLBuffer> part_o_b = (sp > 1u) ? d_attn_part_o : d_q;
@@ -2034,6 +2045,9 @@ struct MuseGlimmerModel::Impl {
         d.gqa_attn = (gqa_attn_mode == -1) ? "auto"
                    : (gqa_attn_mode == 0) ? "off"
                    : "on";
+        d.gqa_balanced_split = (gqa_balanced_split_mode == -1) ? "auto"
+                             : (gqa_balanced_split_mode == 0) ? "off"
+                             : "on";
         d.sg8_verify = (sg8_mode == -1) ? "auto"
                      : (sg8_mode == 0) ? "off"
                      : std::to_string(sg8_mode);
@@ -2058,6 +2072,7 @@ struct MuseGlimmerModel::Impl {
         d.attn_gqa_sram32 = attn_gqa_sram32_calls;
         d.attn_gqa_devq64 = attn_gqa_devq64_calls;
         d.attn_gqa_splitkv = attn_gqa_splitkv_calls;
+        d.gqa_balanced_split_calls = gqa_balanced_split_calls;
         d.attn_decode_legacy = attn_decode_legacy_calls;
         d.attn_decode_splitkv = attn_decode_splitkv_calls;
         d.attn_prefill_legacy = attn_prefill_legacy_calls;
@@ -2558,6 +2573,17 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                     gaev);
         }
         impl_->gqa_attn_mode = parsed.mode;
+    }
+    {
+        const char* bsev = std::getenv("WARPGRID_MG_GQA_BALANCED_SPLIT");
+        const auto parsed = parse_mg_gqa_balanced_split_env(bsev);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_GQA_BALANCED_SPLIT='%s'; keeping default auto\n",
+                    bsev);
+        }
+        impl_->gqa_balanced_split_mode = parsed.mode;
+        impl_->gqa_balanced_split_enabled = resolve_mg_gqa_balanced_split_enabled(parsed.mode);
     }
     impl_->prefix_snaps_mode = -1;
     if (const char* pev = std::getenv("WARPGRID_MG_PREFIX_SNAPS"); pev && pev[0] != '\0') {
@@ -4660,6 +4686,7 @@ struct E7TraceSnapshot {
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
     uint64_t gate_up_sg8_variant_calls[6] = {};
+    uint64_t gqa_balanced_split_calls = 0;
 };
 
 struct GateUpPsoInfo {
@@ -4709,6 +4736,7 @@ E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m) {
     s.blit_bytes = impl->blit_bytes;
     s.wait_count = impl->wait_count;
     s.gpu_cb_ms = impl->gpu_cb_ms;
+    s.gqa_balanced_split_calls = impl->gqa_balanced_split_calls;
     const size_t n_copy = std::min<size_t>((size_t)MgAttnFallback::Count, 16u);
     for (size_t i = 0; i < n_copy; ++i) s.attn_fallback_counts[i] = impl->attn_fallback_counts[i];
     for (size_t i = 0; i < 6u; ++i) s.gate_up_sg8_variant_calls[i] = impl->gate_up_sg8_variant_calls[i];

@@ -3837,7 +3837,26 @@ struct MgAttnGqaParams {
     uint slot_id;
     uint num_splits;
     uint t_padded;
+    uint balanced_split;
+    uint pad0;
 };
+
+static inline void mg_gqa_compute_kv_split_bounds(
+    uint k_begin, uint k_limit, uint n_kv_tiles,
+    uint sp, uint num_splits, uint bk, uint balanced_split,
+    thread uint& ks, thread uint& ke)
+{
+    if (balanced_split != 0u) {
+        uint t0 = uint((ulong(sp) * ulong(n_kv_tiles)) / ulong(num_splits));
+        uint t1 = uint((ulong(sp + 1u) * ulong(n_kv_tiles)) / ulong(num_splits));
+        ks = min(k_limit, k_begin + t0 * bk);
+        ke = min(k_limit, k_begin + t1 * bk);
+    } else {
+        uint t_per = (n_kv_tiles + num_splits - 1u) / num_splits;
+        ks = k_begin + sp * t_per * bk;
+        ke = min(k_limit, ks + t_per * bk);
+    }
+}
 
 kernel void mg_qk_norm_rope_kv_write_gqa(
     device const bfloat* q_in        [[buffer(0)]],
@@ -3942,9 +3961,8 @@ kernel void mg_attn_gqa_sram_32x64(
     uint k_begin = (p.sliding_window > 0u && min_pos >= p.sliding_window) ? (min_pos - p.sliding_window + 1u) : 0u;
     uint k_limit = max_pos + 1u;
     uint n_kv_tiles = (k_limit - k_begin + BK - 1u) / BK;
-    uint t_per = (n_kv_tiles + p.num_splits - 1u) / p.num_splits;
-    uint ks = k_begin + sp * t_per * BK;
-    uint ke = min(k_limit, ks + t_per * BK);
+    uint ks = 0u, ke = 0u;
+    mg_gqa_compute_kv_split_bounds(k_begin, k_limit, n_kv_tiles, sp, p.num_splits, BK, p.balanced_split, ks, ke);
 
     if (ks >= ke) {
         if (p.num_splits > 1u) {
@@ -4216,9 +4234,8 @@ kernel void mg_attn_gqa_devq_64x64(
     uint k_begin = (p.sliding_window > 0u && min_pos >= p.sliding_window) ? (min_pos - p.sliding_window + 1u) : 0u;
     uint k_limit = max_pos + 1u;
     uint n_kv_tiles = (k_limit - k_begin + BK - 1u) / BK;
-    uint t_per = (n_kv_tiles + p.num_splits - 1u) / p.num_splits;
-    uint ks = k_begin + sp * t_per * BK;
-    uint ke = min(k_limit, ks + t_per * BK);
+    uint ks = 0u, ke = 0u;
+    mg_gqa_compute_kv_split_bounds(k_begin, k_limit, n_kv_tiles, sp, p.num_splits, BK, p.balanced_split, ks, ke);
 
     if (ks >= ke) {
         if (p.num_splits > 1u) {

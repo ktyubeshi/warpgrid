@@ -27397,6 +27397,78 @@ int main(int argc, char** argv) {
             EXPECT_TRUE(!r.valid && r.mode == (int)ink::MgGateUpSg8Mode::Auto);
         }
     });
+
+
+    run_test("muse_glimmer_e10a_balanced_split_range_and_env", []() {
+        // Exhaustive check across n=0..257 and S=1..64 (16,512 pairs)
+        for (uint32_t n = 0u; n <= 257u; ++n) {
+            for (uint32_t S = 1u; S <= 64u; ++S) {
+                uint32_t prev_t1 = 0u;
+                uint32_t min_w = UINT32_MAX;
+                uint32_t max_w = 0u;
+                for (uint32_t sp = 0u; sp < S; ++sp) {
+                    uint32_t t0 = 999u, t1 = 999u;
+                    ink::mg_gqa_split_tile_range(sp, S, n, t0, t1);
+                    if (n == 0u) {
+                        EXPECT_EQ(t0, 0u);
+                        EXPECT_EQ(t1, 0u);
+                        continue;
+                    }
+                    if (sp == 0u) EXPECT_EQ(t0, 0u);
+                    EXPECT_EQ(t0, prev_t1);
+                    EXPECT_TRUE(t1 >= t0);
+                    uint32_t w = t1 - t0;
+                    if (w < min_w) min_w = w;
+                    if (w > max_w) max_w = w;
+                    prev_t1 = t1;
+                }
+                if (n > 0u) {
+                    EXPECT_EQ(prev_t1, n);
+                    EXPECT_TRUE(max_w - min_w <= 1u);
+                }
+            }
+        }
+        // Specific spec examples: 9/8, 17/16, 65/32
+        auto count_active = [](uint32_t n, uint32_t S) {
+            uint32_t active = 0u;
+            for (uint32_t sp = 0u; sp < S; ++sp) {
+                uint32_t t0 = 0u, t1 = 0u;
+                ink::mg_gqa_split_tile_range(sp, S, n, t0, t1);
+                if (t1 > t0) active++;
+            }
+            return active;
+        };
+        EXPECT_EQ(count_active(9u, 8u), 8u);
+        EXPECT_EQ(count_active(17u, 16u), 16u);
+        EXPECT_EQ(count_active(65u, 32u), 32u);
+
+        // Guarded invalid inputs
+        uint32_t t0 = 7u, t1 = 9u;
+        ink::mg_gqa_split_tile_range(0u, 0u, 10u, t0, t1);
+        EXPECT_EQ(t0, 0u);
+        EXPECT_EQ(t1, 0u);
+        t0 = 7u; t1 = 9u;
+        ink::mg_gqa_split_tile_range(4u, 4u, 10u, t0, t1);
+        EXPECT_EQ(t0, 0u);
+        EXPECT_EQ(t1, 0u);
+
+        // Env parser
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env(nullptr).mode, -1);
+        EXPECT_TRUE(ink::parse_mg_gqa_balanced_split_env(nullptr).valid);
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env("").mode, -1);
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env("auto").mode, -1);
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env("off").mode, 0);
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env("0").mode, 0);
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env("false").mode, 0);
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env("on").mode, 1);
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env("1").mode, 1);
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env("true").mode, 1);
+        EXPECT_TRUE(!ink::parse_mg_gqa_balanced_split_env("maybe").valid);
+        EXPECT_EQ(ink::parse_mg_gqa_balanced_split_env("maybe").mode, -1);
+        EXPECT_TRUE(!ink::resolve_mg_gqa_balanced_split_enabled(-1));
+        EXPECT_TRUE(!ink::resolve_mg_gqa_balanced_split_enabled(0));
+        EXPECT_TRUE(ink::resolve_mg_gqa_balanced_split_enabled(1));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
