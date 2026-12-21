@@ -23,6 +23,7 @@
 #include "metal/metal_smallbox.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/muse_glimmer/spec_lookup.hpp"
 #include "models/nemochonk/config.hpp"
 #include <random>
 
@@ -20827,6 +20828,205 @@ int main() {
                     auto es = ink::mg_test_internal::read_e7_trace(m);
                     EXPECT_TRUE(es.gate_up_sg8_variant_calls[6] == 2u);
                     EXPECT_TRUE(es.lm_head_bn64_sg8 == 1u);
+                }
+            }
+        });
+
+        run_test("muse_glimmer_metal_e22_lookup_off_and_shadow_invariants", []() {
+            namespace fs = std::filesystem;
+            struct EnvGuard {
+                const char* key; bool had_old = false; std::string old_val;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* cur = getenv(k)) { had_old = true; old_val = cur; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            auto f32_to_f16 = [](float f) -> uint16_t { _Float16 h = (_Float16)f; uint16_t b = 0; std::memcpy(&b, &h, 2); return b; };
+
+            // Verify default lazy index allocates 0 bytes when lookup is off.
+            ink::MgDynamicEngramIndex lazy_idx;
+            EXPECT_TRUE(lazy_idx.allocated_bytes() == 0u);
+
+            // Forced alternating Chained DF2 -> forward_verify_greedy (L=1..8) -> forward_verify_greedy -> Chained DF2
+            // verifies pending_df2_commit ordering across all transitions on synthetic NVFP4 + INT4 models.
+            auto tmp = fs::temp_directory_path() / ("wg_e22_mix_" + std::to_string((long)getpid()));
+            struct Guard { fs::path p; ~Guard() { std::error_code ec; fs::remove_all(p, ec); } } guard{tmp};
+            std::mt19937 rng(22022u);
+            std::uniform_int_distribution<int> bdist(0, 255);
+            std::uniform_real_distribution<float> sc_dist(0.005f, 0.06f);
+            std::uniform_real_distribution<float> off_dist(-8.0f, 2.0f);
+            const int sV = 256, sD = 256, sI = 512, sHq = 32, sHkv = 2, sHD = 128;
+
+            for (bool is_i4 : {false, true}) {
+                fs::path base = tmp / (is_i4 ? "i4_base" : "fp4_base");
+                fs::path df2d = tmp / (is_i4 ? "i4_df2" : "fp4_df2");
+                fs::create_directories(base); fs::create_directories(df2d);
+                auto write_st = [&](const fs::path& dir, const std::string& cfg_json, auto&& pop) {
+                    std::ofstream cf(dir / "config.json"); cf << cfg_json; cf.close();
+                    std::vector<uint8_t> pay; std::string hdr = "{"; bool first = true;
+                    auto add_t = [&](const std::string& name, const std::string& dt, const std::vector<int>& sh, const void* ptr, size_t nb) {
+                        while (pay.size() & 15u) pay.push_back(0u);
+                        size_t st = pay.size(); pay.insert(pay.end(), (const uint8_t*)ptr, (const uint8_t*)ptr + nb);
+                        if (!first) hdr += ','; first = false;
+                        hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                        for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(sh[i]); }
+                        hdr += "],\"data_offsets\":[" + std::to_string(st) + "," + std::to_string(st + nb) + "]}";
+                    };
+                    auto ab = [&](const std::string& name, int n, float bias) {
+                        std::vector<uint16_t> w((size_t)n);
+                        for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(bias + 0.04f * std::sin((float)(i + 1) * 0.17f));
+                        add_t(name, "BF16", {n}, w.data(), w.size() * 2u);
+                    };
+                    auto abs = [&](const std::string& name, const std::vector<int>& sh) {
+                        int n = 1; for (int d : sh) n *= d;
+                        std::vector<uint16_t> w((size_t)n);
+                        for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(0.03f * std::cos((float)(i + 1) * 0.11f));
+                        add_t(name, "BF16", sh, w.data(), w.size() * 2u);
+                    };
+                    auto aq = [&](const std::string& pref, int N, int K2) {
+                        std::vector<uint8_t> pk((size_t)N * (K2 / 2));
+                        for (auto& b : pk) b = (uint8_t)bdist(rng);
+                        if (is_i4) {
+                            std::vector<uint16_t> sc((size_t)N * (K2 / 256)), off((size_t)N * (K2 / 256));
+                            for (size_t i = 0; i < sc.size(); ++i) { sc[i] = f32_to_f16(sc_dist(rng)); off[i] = f32_to_f16(off_dist(rng)); }
+                            add_t(pref + ".weight_packed", "U8", {N, K2 / 2}, pk.data(), pk.size());
+                            add_t(pref + ".weight_scale", "F16", {N, K2 / 256}, sc.data(), sc.size() * 2u);
+                            add_t(pref + ".weight_offset", "F16", {N, K2 / 256}, off.data(), off.size() * 2u);
+                        } else {
+                            std::vector<uint8_t> sc((size_t)N * (K2 / 16));
+                            for (auto& b : sc) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                            float g = 0.05f;
+                            add_t(pref + ".weight", "U8", {N, K2 / 2}, pk.data(), pk.size());
+                            add_t(pref + ".weight_scale", "F8_E4M3", {N, K2 / 16}, sc.data(), sc.size());
+                            add_t(pref + ".weight_scale_2", "F32", {1}, &g, 4u);
+                        }
+                    };
+                    pop(ab, abs, aq);
+                    hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                    uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+                    sf.close();
+                };
+                write_st(base,
+                    R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})",
+                    [&](auto& ab, auto&, auto& aq) {
+                        aq("model.language_model.embed_tokens", sV, sD); aq("lm_head", sV, sD); ab("model.language_model.norm.weight", sD, 1.0f);
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "model.language_model.layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 0.0f);
+                            ab(lp + ".pre_feedforward_layernorm.weight", sD, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", sD, 0.0f);
+                            aq(lp + ".self_attn.q_proj", sHq * sHD, sD); aq(lp + ".self_attn.k_proj", sHkv * sHD, sD);
+                            aq(lp + ".self_attn.v_proj", sHkv * sHD, sD); aq(lp + ".self_attn.gate_proj", sHq * sHD, sD);
+                            aq(lp + ".self_attn.o_proj", sD, sHq * sHD);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+                write_st(df2d,
+                    R"({"num_hidden_layers":2,"hidden_size":256,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"intermediate_size":512,"rms_norm_eps":1e-5,"sliding_window":256,"rope_theta":500000.0,"dflash_config":{"block_size":16,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1]}})",
+                    [&](auto& ab, auto& abs, auto& aq) {
+                        aq("fc", sD, sD); ab("hidden_norm.weight", sD, 1.0f); ab("norm.weight", sD, 1.0f);
+                        abs("candidate_selector.hidden_projection.weight", {16, sD});
+                        abs("candidate_selector.predecessor_codebook", {sV, 16});
+                        abs("candidate_selector.successor_codebook", {sV, 16});
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 1.0f);
+                            ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                            abs(lp + ".attention_conv.base_kernel", {sD, 4});
+                            abs(lp + ".attention_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            abs(lp + ".mlp_conv.base_kernel", {sD, 4});
+                            abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            aq(lp + ".self_attn.q_proj", 512, sD); aq(lp + ".self_attn.k_proj", 256, sD);
+                            aq(lp + ".self_attn.v_proj", 256, sD); aq(lp + ".self_attn.o_proj", sD, 512);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+
+                EnvGuard eg_p("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                EnvGuard eg_f("WARPGRID_MG_DF2_FUSION", "1");
+                std::vector<int32_t> prompt(64);
+                for (int i = 0; i < 64; ++i) prompt[i] = 2 + (i * 5) % 200;
+
+                // Pure Chained DF2 reference (non-fused pending flush baseline via DF2_FUSION=0).
+                int32_t ref_d0[7] = {}, ref_v0[8] = {}, ref_v3[8] = {}, ref_d3[7] = {};
+                int32_t mix_d0[7] = {}, mix_v0[8] = {}, mix_v3[8] = {}, mix_d3[7] = {};
+                int32_t vseq_a[8] = {}, vseq_b[8] = {}, ref_va[8] = {}, ref_vb[8] = {};
+                int32_t vin_a[8] = {}, vin_b[8] = {};
+                for (int pass = 0; pass < 2; ++pass) {
+                    EnvGuard eg_f2("WARPGRID_MG_DF2_FUSION", pass ? "1" : "0");
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d.string();
+                    m.draft_k = 7;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+                    int32_t blk_tbl[4] = {0, 1, 2, 3};
+                    m.set_slot_block_table(0, blk_tbl, 4);
+                    m.forward_kv_only(prompt.data(), 64, 0, 0);
+                    EXPECT_TRUE(!m.has_pending_dspark_commit());
+                    m.commit_dspark_context(64, 0, 0, 0);
+                    if (pass) EXPECT_TRUE(m.has_pending_dspark_commit());
+                    else EXPECT_TRUE(!m.has_pending_dspark_commit());
+
+                    int32_t* d0 = pass ? mix_d0 : ref_d0;
+                    int32_t* v0 = pass ? mix_v0 : ref_v0;
+                    int32_t* va = pass ? vseq_a : ref_va;
+                    int32_t* vb = pass ? vseq_b : ref_vb;
+                    int32_t* d3 = pass ? mix_d3 : ref_d3;
+                    int32_t* v3 = pass ? mix_v3 : ref_v3;
+
+                    // Round 0: Chained DF2 (consumes pending prefill commit).
+                    EXPECT_TRUE(m.draft_and_verify_greedy_round(prompt.back(), 64, 7, d0, v0, 0));
+                    EXPECT_TRUE(!m.has_pending_dspark_commit());
+                    m.commit_dspark_context(3, 64, 0, 0);
+                    if (pass) EXPECT_TRUE(m.has_pending_dspark_commit());
+
+                    // Round 1: Verify-only L=4 (Chained -> Verify transition).
+                    vin_a[0] = v0[2]; vin_a[1] = 11; vin_a[2] = 12; vin_a[3] = 13;
+                    m.forward_verify_greedy(vin_a, 4, 67, va, 0);
+                    EXPECT_TRUE(!m.has_pending_dspark_commit());
+                    m.commit_dspark_context(2, 67, 0, 0);
+                    if (pass) EXPECT_TRUE(m.has_pending_dspark_commit());
+
+                    // Round 2: Verify-only L=6 (Verify -> Verify transition).
+                    vin_b[0] = va[1]; vin_b[1] = 21; vin_b[2] = 22; vin_b[3] = 23; vin_b[4] = 24; vin_b[5] = 25;
+                    m.forward_verify_greedy(vin_b, 6, 69, vb, 0);
+                    EXPECT_TRUE(!m.has_pending_dspark_commit());
+                    m.commit_dspark_context(1, 69, 0, 0);
+                    if (pass) EXPECT_TRUE(m.has_pending_dspark_commit());
+
+                    // Round 3: Chained DF2 (Verify -> Chained transition).
+                    EXPECT_TRUE(m.draft_and_verify_greedy_round(vb[0], 70, 7, d3, v3, 0));
+                    EXPECT_TRUE(!m.has_pending_dspark_commit());
+                }
+                EXPECT_TRUE(std::memcmp(mix_d0, ref_d0, sizeof(ref_d0)) == 0);
+                EXPECT_TRUE(std::memcmp(mix_v0, ref_v0, sizeof(ref_v0)) == 0);
+                EXPECT_TRUE(std::memcmp(vseq_a, ref_va, 4 * sizeof(int32_t)) == 0);
+                EXPECT_TRUE(std::memcmp(vseq_b, ref_vb, 6 * sizeof(int32_t)) == 0);
+                EXPECT_TRUE(std::memcmp(mix_d3, ref_d3, sizeof(ref_d3)) == 0);
+                EXPECT_TRUE(std::memcmp(mix_v3, ref_v3, sizeof(ref_v3)) == 0);
+
+                // Also verify forward_verify_greedy L=1..8 all succeed with pending commit on fused path.
+                ink::MuseGlimmerModel mf;
+                mf.dflash2_dir = df2d.string();
+                mf.draft_k = 7;
+                mf.enable_prefix_snapshots = false;
+                mf.load(base.string(), 2048, 512, 1);
+                int32_t blk_tbl[4] = {0, 1, 2, 3};
+                mf.set_slot_block_table(0, blk_tbl, 4);
+                mf.forward_kv_only(prompt.data(), 64, 0, 0);
+                mf.commit_dspark_context(64, 0, 0, 0);
+                int pos = 64;
+                int32_t anc = prompt.back();
+                for (int L = 1; L <= 8; ++L) {
+                    int32_t vin[8] = {}, vout[8] = {};
+                    for (int i = 0; i < L; ++i) vin[i] = anc;
+                    EXPECT_TRUE(mf.has_pending_dspark_commit());
+                    mf.forward_verify_greedy(vin, L, pos, vout, 0);
+                    EXPECT_TRUE(!mf.has_pending_dspark_commit());
+                    mf.commit_dspark_context(1, pos, 0, 0);
+                    pos += 1;
+                    anc = vout[0];
                 }
             }
         });

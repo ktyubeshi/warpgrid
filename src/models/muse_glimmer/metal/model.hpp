@@ -157,6 +157,7 @@ public:
     void commit_dspark_context(int count, int start_pos, int slot_id = 0, int aux_tok_offset = 0);
     void commit_dspark_context_batch(const int32_t* counts, const int32_t* start_pos,
                                      const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B);
+    bool has_pending_dspark_commit() const;
 
     bool spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset = true);
     int try_draft_tokens(int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id = 0);

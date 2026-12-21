@@ -3,6 +3,7 @@
 #if defined(WARPGRID_METAL)
 #include "models/qwen4/metal/model.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/muse_glimmer/spec_lookup.hpp"
 #include "models/nemochonk/metal/model.hpp"
 #include "metal/deepseek_v41_metal.hpp"
 #include "deepseek_server.hpp"
@@ -173,6 +174,39 @@ static uint64_t wg_peak_rss_bytes() {
     }
 #endif
     return 0u;
+}
+
+static std::string wg_self_exe_sha256() {
+#if defined(__APPLE__)
+    uint32_t sz = 0;
+    (void)_NSGetExecutablePath(nullptr, &sz);
+    if (sz == 0) return "";
+    std::string path(sz, '\0');
+    if (_NSGetExecutablePath(path.data(), &sz) != 0) return "";
+    path.resize(std::strlen(path.c_str()));
+    return wg_sha256_file_hex(path);
+#else
+    return "";
+#endif
+}
+
+static std::string wg_sanitize_id(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isalnum(c) || c == '_' || c == '-' || c == '.') out.push_back((char)c);
+        else out.push_back('_');
+    }
+    return out.empty() ? "req" : out;
+}
+
+static void wg_write_int32_array_json(std::ostream& os, const int32_t* data, size_t n) {
+    os << '[';
+    for (size_t i = 0; i < n; ++i) {
+        if (i) os << ',';
+        os << data[i];
+    }
+    os << ']';
 }
 
 static std::string wg_warpgrid_env_json() {
@@ -3252,8 +3286,126 @@ int main(int argc, char** argv) {
                         : bench_case_id;
                     const std::string prompt_sha = wg_sha256_bytes_hex(
                         prompt_ids.data(), prompt_ids.size() * sizeof(int32_t));
+                    const auto lookup_env = ink::parse_mg_lookup_env(std::getenv("WARPGRID_MG_LOOKUP"));
+                    const auto trace_env = ink::parse_mg_lookup_trace_env(std::getenv("WARPGRID_MG_LOOKUP_TRACE"));
+                    const char* trace_dir_env = std::getenv("WARPGRID_MG_LOOKUP_TRACE_DIR");
+                    const std::string trace_dir = trace_dir_env ? std::string(trace_dir_env) : std::string();
+                    int diag_verify_only_k = 0;
+                    if (const char* dvk_s = std::getenv("WARPGRID_MG_DIAG_VERIFY_ONLY_K")) {
+                        char* endp = nullptr;
+                        long v = std::strtol(dvk_s, &endp, 10);
+                        if (endp != dvk_s && v >= 1 && v <= 15) diag_verify_only_k = (int)v;
+                    }
+                    const bool has_spec_loop = (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0);
+                    const int eff_cfg_k = has_spec_loop ? mgmodel.effective_batch_draft_k(1, mgmodel.draft_k) : 0;
+                    const auto lookup_res = ink::resolve_mg_e22_lookup_mode(
+                        lookup_env, /*is_greedy=*/true, mgmodel.df2.loaded,
+                        mgmodel.spec_ngram, mgmodel.max_slots, eff_cfg_k);
+                    const bool shadow_active = (lookup_res.effective == ink::MgLookupMode::Shadow);
+                    const auto trace_mode = trace_env.invalid ? ink::MgLookupTraceMode::Off : trace_env.mode;
+                    const bool e22_enabled = (shadow_active || trace_mode != ink::MgLookupTraceMode::Off || diag_verify_only_k > 0);
                     std::ofstream jf = open_jsonl();
                     emit_startup_jsonl(jf, eff_run_id);
+
+                    ink::MgDynamicEngramConfig engram_cfg;
+                    engram_cfg.orders = {4, 8, 16, 32};
+                    engram_cfg.max_k = std::clamp(eff_cfg_k > 0 ? eff_cfg_k : 7, 1, ink::kMgLookupMaxCandidate);
+                    engram_cfg.ring_capacity = 65536;
+                    engram_cfg.max_index_bytes = 8u * 1024u * 1024u;
+                    engram_cfg.cooldown_strikes = 2;
+                    engram_cfg.cooldown_tokens = 16;
+                    ink::MgDynamicEngramIndex engram_idx;
+                    bool manifest_written = false;
+                    std::string bin_sha_cached;
+                    if (e22_enabled && shadow_active) {
+                        (void)engram_idx.init(engram_cfg);
+                    }
+                    auto ensure_trace_manifest = [&]() {
+                        if (manifest_written || trace_mode == ink::MgLookupTraceMode::Off || trace_dir.empty()) return;
+                        std::error_code ec;
+                        std::filesystem::create_directories(trace_dir, ec);
+                        if (trace_mode == ink::MgLookupTraceMode::Replay) {
+                            std::filesystem::create_directories(trace_dir + "/token_streams", ec);
+                        }
+                        if (bin_sha_cached.empty()) bin_sha_cached = wg_self_exe_sha256();
+                        const auto sd = mgmodel.startup_diagnostics();
+                        ink::RuntimeProfile rp;
+                        mgmodel.fill_runtime_profile(rp);
+                        const bool is_dirty = (std::strstr(WARPGRID_VERSION, "dirty") != nullptr);
+                        const std::string model_rev = wg_sha256_file_hex(model_dir + "/config.json");
+                        const std::string asst_rev = dflash2_dir.empty() ? "" : wg_sha256_file_hex(dflash2_dir + "/config.json");
+                        const std::string tok_rev = wg_sha256_file_hex(model_dir + "/tokenizer.json");
+                        const std::string model_id = std::filesystem::path(model_dir).filename().string();
+                        const std::string asst_id = dflash2_dir.empty() ? "" : std::filesystem::path(dflash2_dir).filename().string();
+                        std::ofstream mf(trace_dir + "/manifest.json", std::ios::out | std::ios::trunc);
+                        if (mf.is_open()) {
+                            mf << "{"
+                               << "\"schema_version\":\"e22.v1\""
+                               << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
+                               << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
+                               << ",\"git_sha\":\"" << wg_json_escape(WARPGRID_VERSION) << "\""
+                               << ",\"dirty\":" << (is_dirty ? "true" : "false")
+                               << ",\"binary_sha\":\"" << wg_json_escape(bin_sha_cached) << "\""
+                               << ",\"model_id\":\"" << wg_json_escape(model_id) << "\""
+                               << ",\"model_revision\":" << (model_rev.empty() ? "null" : ("\"" + model_rev + "\""))
+                               << ",\"assistant_id\":" << (asst_id.empty() ? "null" : ("\"" + wg_json_escape(asst_id) + "\""))
+                               << ",\"assistant_revision\":" << (asst_rev.empty() ? "null" : ("\"" + asst_rev + "\""))
+                               << ",\"tokenizer_revision\":" << (tok_rev.empty() ? "null" : ("\"" + tok_rev + "\""))
+                               << ",\"quant_format\":\"" << wg_json_escape(sd.quant_format) << "\""
+                               << ",\"os\":\"" << wg_json_escape(wg_macos_os_string()) << "\""
+                               << ",\"gpu\":\"" << wg_json_escape(rp.gpu_name) << "\""
+                               << ",\"metal_std\":\"" << (sd.metal4_lib ? "metal4.0" : "metal3.1") << "\""
+                               << ",\"opt_profile_req\":\"" << wg_json_escape(sd.opt_profile_req) << "\""
+                               << ",\"opt_profile\":\"" << wg_json_escape(sd.opt_profile) << "\""
+                               << ",\"seed\":0"
+                               << ",\"warm_or_cold\":\"" << (bench_warmup > 0 ? "warm" : "cold") << "\""
+                               << ",\"execution_order\":{\"warmup\":" << bench_warmup << ",\"repeats\":" << bench_repeats
+                               << ",\"pair_id\":" << bench_pair_id << "}"
+                               << ",\"flags\":{\"draft_k\":" << mgmodel.draft_k
+                               << ",\"effective_k\":" << eff_cfg_k
+                               << ",\"dflash2_loaded\":" << (mgmodel.df2.loaded ? "true" : "false")
+                               << ",\"df2_fusion\":\"" << wg_json_escape(sd.df2_fusion) << "\""
+                               << ",\"packed_unpack\":\"" << wg_json_escape(sd.packed_unpack) << "\""
+                               << ",\"int4_fast\":\"" << wg_json_escape(sd.int4_fast) << "\""
+                               << ",\"verify_v2\":\"" << wg_json_escape(sd.verify_v2) << "\""
+                               << ",\"gpu_df2_verify\":\"" << wg_json_escape(sd.gpu_df2_verify) << "\""
+                               << ",\"lookup_req\":\"" << wg_json_escape(ink::mg_lookup_mode_name(lookup_env.mode)) << "\""
+                               << ",\"lookup_eff\":\"" << wg_json_escape(ink::mg_lookup_mode_name(lookup_res.effective)) << "\""
+                               << ",\"lookup_reason\":\"" << wg_json_escape(lookup_res.reason) << "\""
+                               << ",\"lookup_trace\":\"" << wg_json_escape(ink::mg_lookup_trace_mode_name(trace_mode)) << "\""
+                               << ",\"diag_verify_only_k\":" << diag_verify_only_k
+                               << ",\"env\":" << wg_warpgrid_env_json() << "}"
+                               << ",\"command\":[";
+                            for (int ai = 0; ai < argc; ++ai) {
+                                if (ai) mf << ',';
+                                mf << '"' << wg_json_escape(argv[ai]) << '"';
+                            }
+                            mf << "]"
+                               << ",\"engram_config\":{\"orders\":[4,8,16,32],\"max_k\":" << engram_cfg.max_k
+                               << ",\"ring_capacity\":" << engram_cfg.ring_capacity
+                               << ",\"max_index_bytes\":" << engram_cfg.max_index_bytes
+                               << ",\"cooldown_strikes\":" << engram_cfg.cooldown_strikes
+                               << ",\"cooldown_tokens\":" << engram_cfg.cooldown_tokens << "}"
+                               << "}\n";
+                        }
+                        manifest_written = true;
+                    };
+                    auto emit_prop_json = [&](std::ostream& os, const ink::MgLookupProposal& p) {
+                        os << "{\"hit\":" << (p.hit ? "true" : "false")
+                           << ",\"source\":\"" << wg_json_escape(p.source) << "\""
+                           << ",\"matched_n\":" << p.matched_n
+                           << ",\"key_start\":" << p.key_start
+                           << ",\"cont_pos\":" << p.cont_pos
+                           << ",\"avail\":" << p.avail
+                           << ",\"len\":" << p.len
+                           << ",\"support\":" << p.support
+                           << ",\"last_seen_pos\":" << p.last_seen_pos
+                           << ",\"origin\":\"" << ink::mg_match_origin_name(p.origin) << "\""
+                           << ",\"cooldown_active\":" << (p.cooldown_active ? "true" : "false")
+                           << ",\"tokens\":";
+                        wg_write_int32_array_json(os, p.tokens.data(), (size_t)std::max(0, p.len));
+                        os << "}";
+                    };
                     auto run_one_gen = [&](bool log_trial, int trial_idx, int pid) {
                         mgmodel.reset_cache(0);
                         mgmodel.spec_seed_history(0, nullptr, 0, true);
@@ -3262,22 +3414,68 @@ int main(int argc, char** argv) {
                         int32_t next_tok = mgmodel.forward_and_greedy(prompt_ids.data(), (int)prompt_ids.size(), 0, 0);
                         auto tp1 = std::chrono::steady_clock::now();
                         int pos = (int)prompt_ids.size();
+                        const int64_t prompt_len_i64 = (int64_t)prompt_ids.size();
                         std::vector<int32_t> gen_ids;
                         gen_ids.push_back(next_tok);
+
+                        bool shadow_ok = shadow_active;
+                        int64_t index_build_ns = 0;
+                        std::vector<int32_t> lookup_hist;
+                        if (shadow_ok) {
+                            auto ti0 = std::chrono::steady_clock::now();
+                            lookup_hist = prompt_ids;
+                            engram_idx.build_from_prompt(prompt_ids.data(), (int)prompt_ids.size());
+                            auto ti1 = std::chrono::steady_clock::now();
+                            index_build_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ti1 - ti0).count();
+                        }
+                        struct ShadowSummary {
+                            int64_t rounds = 0;
+                            int64_t ng_hits = 0, ng4_hits = 0, pr_hits = 0, eng1_hits = 0, eng3_hits = 0;
+                            int64_t origin_prompt = 0, origin_gen = 0, origin_boundary = 0;
+                            int64_t lookup_ns_sum = 0, lookup_ns_max = 0;
+                            int64_t chained_rounds = 0, verify_only_rounds = 0, pending_commits = 0;
+                            std::array<int64_t, 17> acc_hist{};
+                            std::array<int64_t, 17> reject_hist{};
+                        } ssum;
+                        struct E22RoundRec {
+                            int round_id = 0, pos = 0, kv_len = 0;
+                            int requested_k = 0, drafted_k = 0, verify_k = 0;
+                            int ctx_rem = 0, rem_out = 0;
+                            const char* source = "df2_chained";
+                            bool chained = false, pending_commit = false;
+                            int accepted_prefix = 0, committed_kv = 0, emitted_new = 0;
+                            int reject_index = -1; // -1 => null (full accept)
+                            int32_t first_reject_target_id = -1;
+                            int32_t anchor_id = -1;
+                            std::array<int32_t, 16> draft_ids{};
+                            std::array<int32_t, 16> verify_out_ids{};
+                            int64_t lookup_ns = 0, route_ns = 0;
+                            int64_t verify_only_ns = -1, chained_ns = -1;
+                            int64_t commit_host_ns = 0, round_wall_ns = 0;
+                            std::string stop_r = "none";
+                            std::string fallback_r;
+                            ink::MgLookupProposal p_ng, p_ng4, p_pr;
+                            std::array<ink::MgLookupProposal, 3> p_eng{};
+                            int n_eng = 0;
+                        };
+                        std::vector<E22RoundRec> e22_rounds;
+                        const bool capture_e22_rounds = (e22_enabled && log_trial && trace_mode == ink::MgLookupTraceMode::Replay && !trace_dir.empty());
+
                         auto td0 = std::chrono::steady_clock::now();
                         int gen_steps = 0;
                         int spec_rounds = 0;
                         int spec_accepted = 0;
                         std::string stop_reason = "length";
+                        std::string trial_fallback_note;
                         struct RoundRec {
                             int draft_k, verify_k, verify_m, accepted, committed, emitted;
                             double draft_ms, verify_ms, commit_ms, round_ms;
                             std::string stop_r;
                         };
                         std::vector<RoundRec> rounds;
-                        if (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0) {
+                        if (has_spec_loop) {
                             mgmodel.commit_dspark_context((int)prompt_ids.size(), 0, 0, 0);
-                            const int cfg_k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
+                            const int cfg_k = eff_cfg_k;
                             const auto pol_parsed = ink::muse_glimmer_parse_spec_policy_env(std::getenv("WARPGRID_MG_SPEC_POLICY"));
                             const auto pol_raw = (ink::MgSpecPolicy)pol_parsed.mode;
                             const bool is_fixed = (pol_raw == ink::MgSpecPolicy::Fixed || pol_raw == ink::MgSpecPolicy::Auto);
@@ -3301,49 +3499,110 @@ int main(int argc, char** argv) {
                                            ? dctrl.select_draft_k(cfg_k, rem_out, ctx_rem, mgmodel.df2.block_size, ink::kMaxDraftTokens - 1)
                                            : ink::mg_m3_clamp_adaptive_k(cfg_k, rem_out, ctx_rem, mgmodel.df2.block_size, ink::kMaxDraftTokens - 1));
                                 if (cur_dk <= 0) break;
+                                const int32_t round_anchor = next_tok;
                                 auto tr0 = std::chrono::steady_clock::now();
+
+                                int64_t r_lookup_ns = 0;
+                                bool had_pending = false;
+                                ink::MgLookupProposal p_ng, p_ng4, p_pr;
+                                std::array<ink::MgLookupProposal, 3> p_eng{};
+                                int n_eng = 0;
+                                std::string r_fallback;
+                                if (e22_enabled) {
+                                    had_pending = mgmodel.has_pending_dspark_commit();
+                                    if (shadow_ok) {
+                                        if (lookup_hist.size() != (size_t)pos || engram_idx.end_pos() != (int64_t)pos) {
+                                            shadow_ok = false;
+                                            r_fallback = "history_desync";
+                                            trial_fallback_note = "history_desync";
+                                        } else {
+                                            auto tl0 = std::chrono::steady_clock::now();
+                                            p_ng = ink::mg_lookup_ngram_full(lookup_hist, round_anchor, cur_dk, 2, 4, 1, prompt_len_i64);
+                                            p_ng4 = ink::mg_lookup_ngram_full(lookup_hist, round_anchor, cur_dk, 4, 4, 4, prompt_len_i64);
+                                            p_pr = ink::mg_lookup_prompt_only(lookup_hist, prompt_len_i64, round_anchor, cur_dk, 2, 4, 1);
+                                            n_eng = engram_idx.lookup_top3(round_anchor, cur_dk, p_eng.data(), 3, false);
+                                            auto tl1 = std::chrono::steady_clock::now();
+                                            r_lookup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tl1 - tl0).count();
+                                        }
+                                    }
+                                }
+
                                 int nd = 0;
                                 int vk = 0;
                                 double draft_ms = 0.0;
                                 double verify_ms = 0.0;
+                                int64_t r_chained_ns = -1;
+                                int64_t r_verify_only_ns = -1;
                                 bool did_chained = false;
-                                if (!use_vcap && mgmodel.df2.loaded && cur_dk >= 1 && cur_dk <= (int)drafts.size()) {
-                                    if (mgmodel.draft_and_verify_greedy_round(next_tok, pos, cur_dk, drafts.data(), vout.data(), 0)) {
-                                        nd = cur_dk;
-                                        vk = cur_dk;
-                                        did_chained = true;
-                                        auto tr_c = std::chrono::steady_clock::now();
-                                        verify_ms = std::chrono::duration<double, std::milli>(tr_c - tr0).count();
+                                const char* r_source = "df2_chained";
+                                auto te0 = e22_enabled ? std::chrono::steady_clock::now() : tr0;
+
+                                if (diag_verify_only_k > 0 && mgmodel.df2.loaded) {
+                                    const int dvk = std::min({diag_verify_only_k, cur_dk, (int)drafts.size(), ctx_rem});
+                                    if (dvk > 0) {
+                                        for (int i = 0; i < dvk; ++i) drafts[(size_t)i] = round_anchor;
+                                        nd = dvk;
+                                        vk = dvk;
+                                        vin[0] = round_anchor;
+                                        for (int i = 0; i < vk; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                                        auto tr_v0 = std::chrono::steady_clock::now();
+                                        mgmodel.forward_verify_greedy(vin.data(), vk + 1, pos, vout.data(), 0);
+                                        auto tr_v1 = std::chrono::steady_clock::now();
+                                        verify_ms = std::chrono::duration<double, std::milli>(tr_v1 - tr_v0).count();
+                                        r_verify_only_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tr_v1 - tr_v0).count();
+                                        r_source = "verify_only_diag";
                                     }
-                                }
-                                if (!did_chained) {
-                                    if (mgmodel.df2.loaded && use_vcap) {
-                                        mgmodel.draft_tokens(next_tok, pos, cur_dk, drafts.data(), 0, nullptr, q_dists.data());
-                                        nd = std::min(cur_dk, std::max(1, mgmodel.df2.block_size - 1));
-                                    } else {
-                                        nd = mgmodel.try_draft_tokens(next_tok, pos, cur_dk, drafts.data(), 0);
+                                } else {
+                                    if (!use_vcap && mgmodel.df2.loaded && cur_dk >= 1 && cur_dk <= (int)drafts.size()) {
+                                        if (mgmodel.draft_and_verify_greedy_round(round_anchor, pos, cur_dk, drafts.data(), vout.data(), 0)) {
+                                            nd = cur_dk;
+                                            vk = cur_dk;
+                                            did_chained = true;
+                                            auto tr_c = std::chrono::steady_clock::now();
+                                            verify_ms = std::chrono::duration<double, std::milli>(tr_c - te0).count();
+                                            if (e22_enabled) {
+                                                r_chained_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tr_c - te0).count();
+                                            }
+                                            r_source = "df2_chained";
+                                        }
                                     }
-                                    auto tr_d1 = std::chrono::steady_clock::now();
-                                    draft_ms = std::chrono::duration<double, std::milli>(tr_d1 - tr0).count();
-                                    if (nd <= 0) {
-                                        next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
-                                        mgmodel.commit_dspark_context(1, pos, 0, 0);
-                                        pos += 1;
-                                        gen_ids.push_back(next_tok);
-                                        ++gen_steps;
-                                        continue;
+                                    if (!did_chained) {
+                                        r_source = "df2_fallback";
+                                        if (mgmodel.df2.loaded && use_vcap) {
+                                            mgmodel.draft_tokens(round_anchor, pos, cur_dk, drafts.data(), 0, nullptr, q_dists.data());
+                                            nd = std::min(cur_dk, std::max(1, mgmodel.df2.block_size - 1));
+                                        } else {
+                                            nd = mgmodel.try_draft_tokens(round_anchor, pos, cur_dk, drafts.data(), 0);
+                                        }
+                                        auto tr_d1 = std::chrono::steady_clock::now();
+                                        draft_ms = std::chrono::duration<double, std::milli>(tr_d1 - te0).count();
+                                        if (nd <= 0) {
+                                            next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                                            mgmodel.commit_dspark_context(1, pos, 0, 0);
+                                            if (shadow_ok) {
+                                                lookup_hist.push_back(round_anchor);
+                                                engram_idx.append_token(round_anchor);
+                                            }
+                                            pos += 1;
+                                            gen_ids.push_back(next_tok);
+                                            ++gen_steps;
+                                            continue;
+                                        }
+                                        vk = nd;
+                                        if (mgmodel.df2.loaded && use_vcap && nd > 1) {
+                                            for (int i = 0; i < nd; ++i) confs[(size_t)i] = q_dists[(size_t)i].pre_conf;
+                                            vk = ink::mg_m3_select_verify_k(nd, rem_out, ctx_rem, confs.data(), pos, m3_cost);
+                                        }
+                                        vin[0] = round_anchor;
+                                        for (int i = 0; i < vk; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                                        auto tr_v0 = std::chrono::steady_clock::now();
+                                        mgmodel.forward_verify_greedy(vin.data(), vk + 1, pos, vout.data(), 0);
+                                        auto tr_v1 = std::chrono::steady_clock::now();
+                                        verify_ms = std::chrono::duration<double, std::milli>(tr_v1 - tr_v0).count();
+                                        if (e22_enabled) {
+                                            r_verify_only_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tr_v1 - tr_v0).count();
+                                        }
                                     }
-                                    vk = nd;
-                                    if (mgmodel.df2.loaded && use_vcap && nd > 1) {
-                                        for (int i = 0; i < nd; ++i) confs[(size_t)i] = q_dists[(size_t)i].pre_conf;
-                                        vk = ink::mg_m3_select_verify_k(nd, rem_out, ctx_rem, confs.data(), pos, m3_cost);
-                                    }
-                                    vin[0] = next_tok;
-                                    for (int i = 0; i < vk; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
-                                    auto tr_v0 = std::chrono::steady_clock::now();
-                                    mgmodel.forward_verify_greedy(vin.data(), vk + 1, pos, vout.data(), 0);
-                                    auto tr_v1 = std::chrono::steady_clock::now();
-                                    verify_ms = std::chrono::duration<double, std::milli>(tr_v1 - tr_v0).count();
                                 }
                                 int acc = 0;
                                 while (acc < vk && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
@@ -3353,6 +3612,20 @@ int main(int argc, char** argv) {
                                 mgmodel.commit_dspark_context(emitted_kv, pos, 0, 0);
                                 auto tr_c1 = std::chrono::steady_clock::now();
                                 const double commit_ms = std::chrono::duration<double, std::milli>(tr_c1 - tr_c0).count();
+                                const int64_t r_commit_ns = e22_enabled
+                                    ? std::chrono::duration_cast<std::chrono::nanoseconds>(tr_c1 - tr_c0).count()
+                                    : 0;
+                                if (shadow_ok) {
+                                    // Append committed inputs ONLY: anchor + drafts[0..acc-1].
+                                    // Never append rejected drafts or next round's anchor (vout[acc]).
+                                    lookup_hist.push_back(round_anchor);
+                                    engram_idx.append_token(round_anchor);
+                                    for (int i = 0; i < acc; ++i) {
+                                        lookup_hist.push_back(drafts[(size_t)i]);
+                                        engram_idx.append_token(drafts[(size_t)i]);
+                                    }
+                                }
+                                const int round_id_cur = spec_rounds;
                                 ++spec_rounds;
                                 spec_accepted += acc;
                                 int kept = 0;
@@ -3364,25 +3637,77 @@ int main(int argc, char** argv) {
                                     ++kept;
                                     if (tok.is_stop_token(dt)) { next_tok = dt; rstop = "eos"; stop_reason = "eos"; break; }
                                 }
-                                if (tok.is_stop_token(next_tok)) {
-                                    auto tr1 = std::chrono::steady_clock::now();
-                                    const double round_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
-                                    if (use_dctrl) dctrl.observe(cur_dk, vk, acc, kept, round_ms, cfg_k, m3_cost, pos);
-                                    pos += emitted_kv;
-                                    if (log_trial) rounds.push_back({cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop});
-                                    break;
-                                }
-                                next_tok = vout[(size_t)acc];
-                                if (gen_steps + 1 < bench_tokens) {
-                                    gen_ids.push_back(next_tok);
-                                    ++gen_steps;
-                                    ++kept;
+                                bool broke_eos = tok.is_stop_token(next_tok);
+                                if (!broke_eos) {
+                                    next_tok = vout[(size_t)acc];
+                                    if (gen_steps + 1 < bench_tokens) {
+                                        gen_ids.push_back(next_tok);
+                                        ++gen_steps;
+                                        ++kept;
+                                    }
                                 }
                                 auto tr1 = std::chrono::steady_clock::now();
                                 const double round_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
                                 if (use_dctrl) dctrl.observe(cur_dk, vk, acc, kept, round_ms, cfg_k, m3_cost, pos);
+                                if (e22_enabled && log_trial) {
+                                    ++ssum.rounds;
+                                    if (p_ng.hit) {
+                                        ++ssum.ng_hits;
+                                        if (p_ng.origin == ink::MgMatchOrigin::Prompt) ++ssum.origin_prompt;
+                                        else if (p_ng.origin == ink::MgMatchOrigin::Generated) ++ssum.origin_gen;
+                                        else if (p_ng.origin == ink::MgMatchOrigin::Boundary) ++ssum.origin_boundary;
+                                    }
+                                    if (p_ng4.hit) ++ssum.ng4_hits;
+                                    if (p_pr.hit) ++ssum.pr_hits;
+                                    if (n_eng > 0) ++ssum.eng1_hits;
+                                    if (n_eng > 0) ++ssum.eng3_hits;
+                                    ssum.lookup_ns_sum += r_lookup_ns;
+                                    ssum.lookup_ns_max = std::max(ssum.lookup_ns_max, r_lookup_ns);
+                                    if (did_chained) ++ssum.chained_rounds;
+                                    else ++ssum.verify_only_rounds;
+                                    if (had_pending) ++ssum.pending_commits;
+                                    ssum.acc_hist[(size_t)std::clamp(acc, 0, 16)]++;
+                                    if (acc < vk) ssum.reject_hist[(size_t)std::clamp(acc, 0, 16)]++;
+                                    if (capture_e22_rounds) {
+                                        E22RoundRec er;
+                                        er.round_id = round_id_cur;
+                                        er.pos = pos;
+                                        er.kv_len = pos;
+                                        er.requested_k = cur_dk;
+                                        er.drafted_k = nd;
+                                        er.verify_k = vk;
+                                        er.ctx_rem = ctx_rem;
+                                        er.rem_out = rem_out;
+                                        er.source = r_source;
+                                        er.chained = did_chained;
+                                        er.pending_commit = had_pending;
+                                        er.accepted_prefix = acc;
+                                        er.committed_kv = emitted_kv;
+                                        er.emitted_new = kept;
+                                        er.reject_index = (acc < vk) ? acc : -1;
+                                        er.first_reject_target_id = (acc < vk) ? vout[(size_t)acc] : -1;
+                                        er.anchor_id = round_anchor;
+                                        for (int i = 0; i < std::min(vk, 16); ++i) er.draft_ids[(size_t)i] = drafts[(size_t)i];
+                                        for (int i = 0; i < std::min(vk + 1, 16); ++i) er.verify_out_ids[(size_t)i] = vout[(size_t)i];
+                                        er.lookup_ns = r_lookup_ns;
+                                        er.route_ns = 0;
+                                        er.verify_only_ns = r_verify_only_ns;
+                                        er.chained_ns = r_chained_ns;
+                                        er.commit_host_ns = r_commit_ns;
+                                        er.round_wall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tr1 - tr0).count();
+                                        er.stop_r = rstop;
+                                        er.fallback_r = r_fallback;
+                                        er.p_ng = p_ng;
+                                        er.p_ng4 = p_ng4;
+                                        er.p_pr = p_pr;
+                                        er.p_eng = p_eng;
+                                        er.n_eng = n_eng;
+                                        e22_rounds.push_back(std::move(er));
+                                    }
+                                }
                                 pos += emitted_kv;
                                 if (log_trial) rounds.push_back({cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop});
+                                if (broke_eos) break;
                             }
                         } else {
                             for (int step = 1; step < bench_tokens; ++step) {
@@ -3395,8 +3720,10 @@ int main(int argc, char** argv) {
                         auto td1 = std::chrono::steady_clock::now();
                         if (!log_trial) return;
                         const auto diag = mgmodel.end_bench_trial();
-                        const double p_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
-                        const double d_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+                        const int64_t p_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tp1 - tp0).count();
+                        const int64_t d_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(td1 - td0).count();
+                        const double p_ms = (double)p_ns / 1e6;
+                        const double d_ms = (double)d_ns / 1e6;
                         const double w_ms = p_ms + d_ms;
                         const std::string out_sha = wg_sha256_bytes_hex(
                             gen_ids.data(), gen_ids.size() * sizeof(int32_t));
@@ -3425,10 +3752,7 @@ int main(int argc, char** argv) {
                                << ",\"fallback_reason\":\"" << wg_json_escape(diag.fallback_reason) << "\""
                                << "}\n";
                             emit_diag_jsonl(jf, eff_run_id, pid, case_id_s, trial_idx, diag,
-                                            (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0)
-                                                ? (mgmodel.effective_batch_draft_k(1, mgmodel.draft_k) + 1)
-                                                : 1,
-                                            pos);
+                                            has_spec_loop ? (eff_cfg_k + 1) : 1, pos);
                             for (const auto& rr : rounds) {
                                 jf << "{\"type\":\"spec_round\""
                                    << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
@@ -3451,6 +3775,148 @@ int main(int argc, char** argv) {
                                    << "}\n";
                             }
                             jf.flush();
+                        }
+                        if (e22_enabled && trace_mode != ink::MgLookupTraceMode::Off && !trace_dir.empty()) {
+                            ensure_trace_manifest();
+                            const std::string req_id = wg_sanitize_id(eff_run_id + "_" + case_id_s + "_p" + std::to_string(pid) + "_t" + std::to_string(trial_idx));
+                            const uint64_t rss_bytes = wg_peak_rss_bytes();
+                            const uint64_t peak_bytes = std::max<uint64_t>(diag.current_allocated_bytes, rss_bytes);
+                            std::ofstream rqf(trace_dir + "/requests.jsonl", std::ios::out | std::ios::app);
+                            if (rqf.is_open()) {
+                                rqf << "{\"schema_version\":\"e22.v1\""
+                                    << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
+                                    << ",\"request_id\":\"" << wg_json_escape(req_id) << "\""
+                                    << ",\"pair_id\":" << pid
+                                    << ",\"trial_idx\":" << trial_idx
+                                    << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
+                                    << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
+                                    << ",\"seed\":0"
+                                    << ",\"warm\":" << (bench_warmup > 0 ? "true" : "false")
+                                    << ",\"prompt_len\":" << prompt_ids.size()
+                                    << ",\"max_tokens\":" << bench_tokens
+                                    << ",\"emitted_new\":" << gen_steps
+                                    << ",\"gen_ids_len\":" << gen_ids.size()
+                                    << ",\"prompt_sha256\":\"" << prompt_sha << "\""
+                                    << ",\"token_sha256\":\"" << out_sha << "\""
+                                    << ",\"stop_reason\":\"" << stop_reason << "\""
+                                    << ",\"ttft_ms\":" << p_ms
+                                    << ",\"ttft_ns\":" << p_ns
+                                    << ",\"decode_wall_ns\":" << d_ns
+                                    << ",\"total_wall_ns\":" << (p_ns + index_build_ns + d_ns)
+                                    << ",\"index_build_ns\":" << index_build_ns
+                                    << ",\"index_allocated_bytes\":" << engram_idx.allocated_bytes()
+                                    << ",\"index_evictions\":" << engram_idx.evictions()
+                                    << ",\"current_allocated_bytes\":" << diag.current_allocated_bytes
+                                    << ",\"rss_max_bytes\":" << rss_bytes
+                                    << ",\"peak_bytes\":" << peak_bytes
+                                    << ",\"spec_rounds\":" << spec_rounds
+                                    << ",\"mean_accepted\":" << (spec_rounds > 0 ? (double)spec_accepted / (double)spec_rounds : 0.0)
+                                    << ",\"fallback_reason\":\"" << wg_json_escape(trial_fallback_note.empty() ? diag.fallback_reason : trial_fallback_note) << "\""
+                                    << ",\"lookup_req\":\"" << ink::mg_lookup_mode_name(lookup_env.mode) << "\""
+                                    << ",\"lookup_eff\":\"" << ink::mg_lookup_mode_name(lookup_res.effective) << "\""
+                                    << ",\"lookup_reason\":\"" << wg_json_escape(lookup_res.reason) << "\""
+                                    << ",\"lookup_trace\":\"" << ink::mg_lookup_trace_mode_name(trace_mode) << "\""
+                                    << ",\"diag_verify_only_k\":" << diag_verify_only_k
+                                    << ",\"summary\":{\"rounds\":" << ssum.rounds
+                                    << ",\"ng_hits\":" << ssum.ng_hits
+                                    << ",\"ng4_hits\":" << ssum.ng4_hits
+                                    << ",\"pr_hits\":" << ssum.pr_hits
+                                    << ",\"eng1_hits\":" << ssum.eng1_hits
+                                    << ",\"eng3_hits\":" << ssum.eng3_hits
+                                    << ",\"origin_prompt\":" << ssum.origin_prompt
+                                    << ",\"origin_gen\":" << ssum.origin_gen
+                                    << ",\"origin_boundary\":" << ssum.origin_boundary
+                                    << ",\"lookup_ns_sum\":" << ssum.lookup_ns_sum
+                                    << ",\"lookup_ns_max\":" << ssum.lookup_ns_max
+                                    << ",\"chained_rounds\":" << ssum.chained_rounds
+                                    << ",\"verify_only_rounds\":" << ssum.verify_only_rounds
+                                    << ",\"pending_commits\":" << ssum.pending_commits
+                                    << ",\"acc_hist\":[";
+                                for (size_t hi = 0; hi < ssum.acc_hist.size(); ++hi) {
+                                    if (hi) rqf << ',';
+                                    rqf << ssum.acc_hist[hi];
+                                }
+                                rqf << "],\"reject_hist\":[";
+                                for (size_t hi = 0; hi < ssum.reject_hist.size(); ++hi) {
+                                    if (hi) rqf << ',';
+                                    rqf << ssum.reject_hist[hi];
+                                }
+                                rqf << "]}}\n";
+                            }
+                            if (trace_mode == ink::MgLookupTraceMode::Replay) {
+                                std::ofstream tsf(trace_dir + "/token_streams/" + req_id + ".json", std::ios::out | std::ios::trunc);
+                                if (tsf.is_open()) {
+                                    tsf << "{\"schema_version\":\"e22.v1\""
+                                        << ",\"request_id\":\"" << wg_json_escape(req_id) << "\""
+                                        << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
+                                        << ",\"first_token\":" << (gen_ids.empty() ? -1 : gen_ids[0])
+                                        << ",\"emitted_new\":" << gen_steps
+                                        << ",\"stop_reason\":\"" << stop_reason << "\""
+                                        << ",\"prompt_sha256\":\"" << prompt_sha << "\""
+                                        << ",\"token_sha256\":\"" << out_sha << "\""
+                                        << ",\"prompt_ids\":";
+                                    wg_write_int32_array_json(tsf, prompt_ids.data(), prompt_ids.size());
+                                    tsf << ",\"output_ids\":";
+                                    wg_write_int32_array_json(tsf, gen_ids.data(), gen_ids.size());
+                                    tsf << "}\n";
+                                }
+                                if (!e22_rounds.empty()) {
+                                    std::ofstream rdf(trace_dir + "/rounds.jsonl", std::ios::out | std::ios::app);
+                                    if (rdf.is_open()) {
+                                        for (const auto& er : e22_rounds) {
+                                            rdf << "{\"request_id\":\"" << wg_json_escape(req_id) << "\""
+                                                << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
+                                                << ",\"round_id\":" << er.round_id
+                                                << ",\"pos\":" << er.pos
+                                                << ",\"kv_len\":" << er.kv_len
+                                                << ",\"requested_k\":" << er.requested_k
+                                                << ",\"drafted_k\":" << er.drafted_k
+                                                << ",\"verify_k\":" << er.verify_k
+                                                << ",\"ctx_rem\":" << er.ctx_rem
+                                                << ",\"rem_out\":" << er.rem_out
+                                                << ",\"source\":\"" << er.source << "\""
+                                                << ",\"chained\":" << (er.chained ? "true" : "false")
+                                                << ",\"matched_n\":0,\"support\":0"
+                                                << ",\"candidate_len\":" << er.drafted_k
+                                                << ",\"accepted_prefix\":" << er.accepted_prefix
+                                                << ",\"committed_kv\":" << er.committed_kv
+                                                << ",\"emitted_new\":" << er.emitted_new
+                                                << ",\"reject_index\":";
+                                            if (er.reject_index < 0) rdf << "null"; else rdf << er.reject_index;
+                                            rdf << ",\"first_reject_target_id\":";
+                                            if (er.reject_index < 0) rdf << "null"; else rdf << er.first_reject_target_id;
+                                            rdf << ",\"stop_reason\":\"" << er.stop_r << "\""
+                                                << ",\"anchor_id\":" << er.anchor_id
+                                                << ",\"draft_ids\":";
+                                            wg_write_int32_array_json(rdf, er.draft_ids.data(), (size_t)std::clamp(er.verify_k, 0, 16));
+                                            rdf << ",\"verify_out_ids\":";
+                                            wg_write_int32_array_json(rdf, er.verify_out_ids.data(), (size_t)std::clamp(er.verify_k + 1, 0, 16));
+                                            rdf << ",\"lookup_ns\":" << er.lookup_ns
+                                                << ",\"route_ns\":" << er.route_ns
+                                                << ",\"verify_only_ns\":";
+                                            if (er.verify_only_ns < 0) rdf << "null"; else rdf << er.verify_only_ns;
+                                            rdf << ",\"chained_ns\":";
+                                            if (er.chained_ns < 0) rdf << "null"; else rdf << er.chained_ns;
+                                            rdf << ",\"commit_host_ns\":" << er.commit_host_ns
+                                                << ",\"round_wall_ns\":" << er.round_wall_ns
+                                                << ",\"pending_commit\":" << (er.pending_commit ? "true" : "false")
+                                                << ",\"fallback_reason\":\"" << wg_json_escape(er.fallback_r) << "\""
+                                                << ",\"shadow\":{\"ngram_full\":";
+                                            emit_prop_json(rdf, er.p_ng);
+                                            rdf << ",\"ngram_4x4\":";
+                                            emit_prop_json(rdf, er.p_ng4);
+                                            rdf << ",\"prompt_only\":";
+                                            emit_prop_json(rdf, er.p_pr);
+                                            rdf << ",\"engram_top3\":[";
+                                            for (int ei = 0; ei < er.n_eng; ++ei) {
+                                                if (ei) rdf << ',';
+                                                emit_prop_json(rdf, er.p_eng[(size_t)ei]);
+                                            }
+                                            rdf << "]}}\n";
+                                        }
+                                    }
+                                }
+                            }
                         }
                         printf("Trial %d/%d Prompt (%zu tok): %.1f ms (%.1f tok/s) | Decode (%d tok): %.1f ms (%.1f tok/s%s)\n",
                                trial_idx + 1, bench_repeats, prompt_ids.size(), p_ms,

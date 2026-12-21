@@ -126,6 +126,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/spec_lookup.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
@@ -27921,6 +27922,271 @@ int main(int argc, char** argv) {
         in.packed_unpack_mode = 0;
         auto p_off = ink::muse_glimmer_resolve_exec_profile(in);
         EXPECT_TRUE(!p_off.packed_unpack_enabled && !p_off.lm_head_bn64_enabled);
+    });
+
+    run_test("muse_glimmer_e22_lookup_env_and_origin", []() {
+        auto p0 = ink::parse_mg_lookup_env(nullptr);
+        EXPECT_TRUE(p0.mode == ink::MgLookupMode::Off && !p0.explicit_set && !p0.invalid);
+        auto p1 = ink::parse_mg_lookup_env("  Shadow  ");
+        EXPECT_TRUE(p1.mode == ink::MgLookupMode::Shadow && p1.explicit_set && !p1.invalid);
+        auto p2 = ink::parse_mg_lookup_env("prompt");
+        EXPECT_TRUE(p2.mode == ink::MgLookupMode::Prompt && p2.explicit_set && !p2.invalid);
+        auto p3 = ink::parse_mg_lookup_env("DYNAMIC");
+        EXPECT_TRUE(p3.mode == ink::MgLookupMode::Dynamic && p3.explicit_set && !p3.invalid);
+        auto p4 = ink::parse_mg_lookup_env("hybrid");
+        EXPECT_TRUE(p4.mode == ink::MgLookupMode::Hybrid && p4.explicit_set && !p4.invalid);
+        auto pbad = ink::parse_mg_lookup_env("bogus");
+        EXPECT_TRUE(pbad.mode == ink::MgLookupMode::Off && pbad.invalid);
+
+        EXPECT_TRUE(ink::resolve_mg_e22_lookup_mode(p2, true, true, false, 1, 7).effective == ink::MgLookupMode::Shadow);
+        EXPECT_EQ(ink::resolve_mg_e22_lookup_mode(p2, true, true, false, 1, 7).reason, std::string("e22_shadow_only"));
+        EXPECT_EQ(ink::resolve_mg_e22_lookup_mode(p1, true, true, false, 1, 7).reason, std::string("ok"));
+        EXPECT_EQ(ink::resolve_mg_e22_lookup_mode(p1, false, true, false, 1, 7).reason, std::string("non_greedy"));
+        EXPECT_EQ(ink::resolve_mg_e22_lookup_mode(p1, true, false, false, 1, 7).reason, std::string("no_df2"));
+        EXPECT_EQ(ink::resolve_mg_e22_lookup_mode(p1, true, true, true, 1, 7).reason, std::string("spec_ngram_conflict"));
+        EXPECT_EQ(ink::resolve_mg_e22_lookup_mode(p1, true, true, false, 2, 7).reason, std::string("multi_slot"));
+        EXPECT_EQ(ink::resolve_mg_e22_lookup_mode(p1, true, true, false, 1, 0).reason, std::string("draft_k_disabled"));
+        EXPECT_EQ(ink::resolve_mg_e22_lookup_mode(pbad, true, true, false, 1, 7).reason, std::string("invalid_env"));
+
+        auto t0 = ink::parse_mg_lookup_trace_env(nullptr);
+        EXPECT_TRUE(t0.mode == ink::MgLookupTraceMode::Off && !t0.invalid);
+        EXPECT_TRUE(ink::parse_mg_lookup_trace_env(" summary ").mode == ink::MgLookupTraceMode::Summary);
+        EXPECT_TRUE(ink::parse_mg_lookup_trace_env("REPLAY").mode == ink::MgLookupTraceMode::Replay);
+        EXPECT_TRUE(ink::parse_mg_lookup_trace_env("nope").invalid);
+
+        EXPECT_TRUE(ink::classify_mg_match_origin(-1, 5, 10) == ink::MgMatchOrigin::None);
+        EXPECT_TRUE(ink::classify_mg_match_origin(2, 10, 10) == ink::MgMatchOrigin::Prompt);
+        EXPECT_TRUE(ink::classify_mg_match_origin(10, 15, 10) == ink::MgMatchOrigin::Generated);
+        EXPECT_TRUE(ink::classify_mg_match_origin(8, 12, 10) == ink::MgMatchOrigin::Boundary);
+
+        const int32_t src[5] = {10, 20, 99, 30, 40};
+        const int32_t stops[1] = {99};
+        int32_t dst[8] = {};
+        EXPECT_EQ(ink::clamp_mg_candidate(src, 5, 7, 10, 10, std::span<const int32_t>(stops, 1), dst, 8), 3);
+        EXPECT_TRUE(dst[0] == 10 && dst[1] == 20 && dst[2] == 99);
+        EXPECT_EQ(ink::clamp_mg_candidate(src, 5, 2, 10, 10, std::span<const int32_t>(stops, 1), dst, 8), 2);
+        EXPECT_EQ(ink::clamp_mg_candidate(src, 5, 7, 1, 10, std::span<const int32_t>(stops, 1), dst, 8), 1);
+        EXPECT_EQ(ink::clamp_mg_candidate(src, 5, 7, 10, 0, std::span<const int32_t>(stops, 1), dst, 8), 0);
+
+        ink::MgDynamicEngramIndex lazy_idx;
+        EXPECT_TRUE(!lazy_idx.initialized());
+        EXPECT_EQ(lazy_idx.allocated_bytes(), (size_t)0);
+    });
+
+    run_test("muse_glimmer_e22_engram_and_prompt_lookup_oracle", []() {
+        // 1. Exact spec §5.1 example: H=[1,2,3,4,8,9,10,11,1,2,3], anchor=4, k=4 -> [8,9,10,11].
+        {
+            const std::vector<int32_t> H = {1, 2, 3, 4, 8, 9, 10, 11, 1, 2, 3};
+            ink::MgDynamicEngramConfig cfg;
+            cfg.orders = {4, 8, 16, 32};
+            cfg.max_k = 4;
+            cfg.ring_capacity = 64;
+            cfg.max_index_bytes = 65536;
+            ink::MgDynamicEngramIndex idx;
+            EXPECT_TRUE(idx.init(cfg));
+            idx.build_from_prompt(H.data(), (int)H.size());
+            std::array<ink::MgLookupProposal, 3> out{};
+            int n = idx.lookup_top3(4, 4, out.data(), 3, false);
+            EXPECT_EQ(n, 1);
+            EXPECT_TRUE(out[0].hit && out[0].matched_n == 4 && out[0].len == 4);
+            EXPECT_TRUE(out[0].tokens[0] == 8 && out[0].tokens[1] == 9 && out[0].tokens[2] == 10 && out[0].tokens[3] == 11);
+            // Simulate Target=[8,9,99,...] -> accepted=2; commit [4,8,9] only.
+            idx.append_token(4);
+            idx.append_token(8);
+            idx.append_token(9);
+            idx.record_outcome(out[0], 2, idx.end_pos());
+            EXPECT_EQ(idx.end_pos(), (int64_t)14);
+        }
+
+        // 2. Parity with ink::ngram_lookup + prompt_only key/search separation.
+        {
+            std::mt19937 rng(2201u);
+            std::uniform_int_distribution<int32_t> td(1, 6);
+            for (int trial = 0; trial < 20; ++trial) {
+                std::vector<int32_t> hist(40);
+                for (auto& x : hist) x = td(rng);
+                int32_t anchor = td(rng);
+                int32_t ref[7] = {};
+                int avail = ink::ngram_lookup(hist, anchor, 7, 7, ref);
+                auto got = ink::mg_lookup_ngram_full(hist, anchor, 7, 2, 4, 1, 20);
+                EXPECT_EQ(got.hit ? got.len : 0, avail);
+                for (int i = 0; i < avail; ++i) EXPECT_EQ(got.tokens[(size_t)i], ref[i]);
+
+                // Prompt-only brute force check: key from suffix(hist+[anchor], n), search strictly < prompt_len.
+                const int plen = 20;
+                auto pr = ink::mg_lookup_prompt_only(hist, plen, anchor, 7, 2, 4, 1);
+                if (pr.hit) {
+                    EXPECT_TRUE(pr.key_start >= 0 && pr.cont_pos + pr.len <= plen);
+                    EXPECT_TRUE(pr.origin == ink::MgMatchOrigin::Prompt);
+                }
+            }
+            // Explicit prompt_only case where key spans boundary into generated part, match lies in prompt.
+            const std::vector<int32_t> H = {10, 20, 30, 40, 50, 60, 70, 10, 20, 30};
+            auto pr = ink::mg_lookup_prompt_only(H, 7, 40, 4, 2, 4, 1);
+            EXPECT_TRUE(pr.hit && pr.matched_n == 4 && pr.key_start == 0 && pr.len == 3);
+            EXPECT_TRUE(pr.tokens[0] == 50 && pr.tokens[1] == 60 && pr.tokens[2] == 70);
+        }
+
+        // 3. Forced hash collisions verify exact key tokens (no false hits).
+        {
+            ink::MgDynamicEngramConfig cfg;
+            cfg.orders = {4};
+            cfg.max_k = 4;
+            cfg.ring_capacity = 64;
+            cfg.max_index_bytes = 65536;
+            // Force ONLY [1,1,1,1], [2,2,2,2], and [1,1,1,9] to collide on the same bucket & hash.
+            cfg.hash_override = [](const int32_t* t, int n) -> uint64_t {
+                if (n == 4 && t[0] == 1 && t[1] == 1 && t[2] == 1 && (t[3] == 1 || t[3] == 9)) return 0x1234ULL;
+                if (n == 4 && t[0] == 2 && t[1] == 2 && t[2] == 2 && t[3] == 2) return 0x1234ULL;
+                uint64_t h = ink::mg_hash_key_init(n);
+                for (int i = 0; i < n; ++i) h = ink::mg_hash_key_step(h, t[i]);
+                return h;
+            };
+            ink::MgDynamicEngramIndex idx;
+            EXPECT_TRUE(idx.init(cfg));
+            const std::vector<int32_t> H = {1, 1, 1, 1, 77, 2, 2, 2, 2, 88, 1, 1, 1};
+            idx.build_from_prompt(H.data(), (int)H.size());
+            std::array<ink::MgLookupProposal, 3> out{};
+            EXPECT_EQ(idx.lookup_top3(1, 4, out.data(), 3, false), 1);
+            EXPECT_EQ(out[0].tokens[0], 77);
+            EXPECT_EQ(idx.lookup_top3(9, 4, out.data(), 3, false), 0);
+        }
+
+        // 4. 3 distinct continuations sorted deterministically + truncated tail NOT merged.
+        {
+            ink::MgDynamicEngramConfig cfg;
+            cfg.orders = {4};
+            cfg.max_k = 4;
+            cfg.ring_capacity = 128;
+            cfg.max_index_bytes = 65536;
+            ink::MgDynamicEngramIndex idx;
+            EXPECT_TRUE(idx.init(cfg));
+            // Key [1,2,3,4] followed by: [30,31,32,33] x1 (oldest), [1,2,3,99] x2, [20,21,22,23] x1,
+            // and trailing [1,2,3] (genuinely truncated len=3 tail, must NOT merge with [1,2,3,99]).
+            const std::vector<int32_t> H = {
+                1,2,3,4, 30,31,32,33,
+                1,2,3,4, 1,2,3,99,
+                1,2,3,4, 1,2,3,99,
+                1,2,3,4, 20,21,22,23,
+                1,2,3,4, 1,2,3
+            };
+            idx.build_from_prompt(H.data(), (int)H.size());
+            std::array<ink::MgLookupProposal, 3> out{};
+            int n = idx.lookup_top3(4, 4, out.data(), 3, false);
+            EXPECT_EQ(n, 3);
+            EXPECT_TRUE(out[0].support == 2 && out[0].len == 4 &&
+                        out[0].tokens[0] == 1 && out[0].tokens[1] == 2 &&
+                        out[0].tokens[2] == 3 && out[0].tokens[3] == 99);
+            // Trailing [1,2,3] is the newest support=1 occurrence and stays separate (len=3, raw_avail=3).
+            EXPECT_TRUE(out[1].support == 1 && out[1].len == 3 &&
+                        out[1].tokens[0] == 1 && out[1].tokens[1] == 2 && out[1].tokens[2] == 3);
+            EXPECT_TRUE(out[2].support == 1 && out[2].len == 4 && out[2].tokens[0] == 20);
+        }
+
+        // 5. Ring wraparound + small budget eviction + 2-strike / 16-token cooldown.
+        {
+            ink::MgDynamicEngramConfig cfg;
+            cfg.orders = {4};
+            cfg.max_k = 4;
+            cfg.ring_capacity = 32;
+            cfg.max_index_bytes = 4096; // tiny -> forces evictions
+            cfg.cooldown_strikes = 2;
+            cfg.cooldown_tokens = 16;
+            ink::MgDynamicEngramIndex idx;
+            EXPECT_TRUE(idx.init(cfg));
+            EXPECT_TRUE(idx.allocated_bytes() <= cfg.max_index_bytes);
+            for (int i = 0; i < 200; ++i) idx.append_token(i + 1);
+            EXPECT_TRUE(idx.evictions() > 0u);
+            // Check no stale reference returned after wraparound.
+            std::array<ink::MgLookupProposal, 3> out{};
+            EXPECT_EQ(idx.lookup_top3(999, 4, out.data(), 3, false), 0);
+
+            // Cooldown test on clean larger table.
+            cfg.ring_capacity = 128;
+            cfg.max_index_bytes = 65536;
+            EXPECT_TRUE(idx.init(cfg));
+            const std::vector<int32_t> H = {5,6,7,8, 42,43,44,45, 5,6,7};
+            idx.build_from_prompt(H.data(), (int)H.size());
+            EXPECT_EQ(idx.lookup_top3(8, 4, out.data(), 3, true), 1);
+            idx.record_outcome(out[0], 0, idx.end_pos()); // strike 1
+            EXPECT_EQ(idx.lookup_top3(8, 4, out.data(), 3, true), 1);
+            idx.record_outcome(out[0], 0, idx.end_pos()); // strike 2 -> cooldown 16 tokens
+            EXPECT_EQ(idx.lookup_top3(8, 4, out.data(), 3, true), 0);
+            EXPECT_EQ(idx.lookup_top3(8, 4, out.data(), 3, false), 1);
+            EXPECT_TRUE(out[0].cooldown_active);
+            for (int i = 0; i < 16; ++i) idx.append_token(900 + i);
+            idx.append_token(5); idx.append_token(6); idx.append_token(7);
+            EXPECT_EQ(idx.lookup_top3(8, 4, out.data(), 3, true), 1);
+            EXPECT_TRUE(!out[0].cooldown_active);
+        }
+
+        // 6. Brute-force oracle check on random token stream (orders={2,4}).
+        {
+            std::mt19937 rng(2206u);
+            std::uniform_int_distribution<int32_t> td(1, 3);
+            std::vector<int32_t> H;
+            ink::MgDynamicEngramConfig cfg;
+            cfg.orders = {2, 4};
+            cfg.max_k = 5;
+            cfg.ring_capacity = 256;
+            cfg.max_index_bytes = 262144;
+            ink::MgDynamicEngramIndex idx;
+            EXPECT_TRUE(idx.init(cfg));
+            for (int step = 0; step < 60; ++step) {
+                int32_t t = td(rng);
+                H.push_back(t);
+                idx.append_token(t);
+                int32_t anchor = td(rng);
+                std::array<ink::MgLookupProposal, 3> got{};
+                int ng = idx.lookup_top3(anchor, 5, got.data(), 3, false);
+
+                // Brute-force oracle over H for longest matching order in {4, 2}.
+                bool found = false;
+                for (int n : {4, 2}) {
+                    if ((int)H.size() < n - 1) continue;
+                    std::vector<int> occs;
+                    for (int ks = 0; ks + n < (int)H.size() + 1; ++ks) {
+                        if (ks + n >= (int)H.size()) continue; // need >=1 cont token
+                        bool ok = (H[(size_t)(ks + n - 1)] == anchor);
+                        for (int m = 0; ok && m < n - 1; ++m) {
+                            ok = (H[(size_t)(ks + m)] == H[H.size() - (size_t)(n - 1) + (size_t)m]);
+                        }
+                        if (ok) occs.push_back(ks + n);
+                    }
+                    if (occs.empty()) continue;
+                    // Keep last 10 occurrences matching index cap.
+                    if (occs.size() > 10) occs.erase(occs.begin(), occs.end() - 10);
+                    struct OG { std::vector<int32_t> toks; int sup = 0; int last = -1; };
+                    std::vector<OG> gs;
+                    for (int op : occs) {
+                        int len = std::min(5, (int)H.size() - op);
+                        std::vector<int32_t> cur(H.begin() + op, H.begin() + op + len);
+                        bool merged = false;
+                        for (auto& g : gs) {
+                            if (g.toks == cur) { ++g.sup; if (op > g.last) g.last = op; merged = true; break; }
+                        }
+                        if (!merged) gs.push_back({std::move(cur), 1, op});
+                    }
+                    std::sort(gs.begin(), gs.end(), [](const OG& a, const OG& b) {
+                        if (a.sup != b.sup) return a.sup > b.sup;
+                        return a.last > b.last;
+                    });
+                    int exp_n = std::min(3, (int)gs.size());
+                    EXPECT_EQ(ng, exp_n);
+                    for (int i = 0; i < exp_n; ++i) {
+                        EXPECT_EQ(got[(size_t)i].matched_n, n);
+                        EXPECT_EQ(got[(size_t)i].support, gs[(size_t)i].sup);
+                        EXPECT_EQ(got[(size_t)i].len, (int)gs[(size_t)i].toks.size());
+                        for (size_t j = 0; j < gs[(size_t)i].toks.size(); ++j) {
+                            EXPECT_EQ(got[(size_t)i].tokens[j], gs[(size_t)i].toks[j]);
+                        }
+                    }
+                    found = true;
+                    break;
+                }
+                if (!found) EXPECT_EQ(ng, 0);
+            }
+        }
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

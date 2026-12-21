@@ -5975,6 +5975,10 @@ void MuseGlimmerModel::commit_dspark_context_batch(
     }
 }
 
+bool MuseGlimmerModel::has_pending_dspark_commit() const {
+    return impl_ && impl_->pending_df2_commit.valid;
+}
+
 bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset) {
     if (impl_->df2_loaded || slot_id < 0 || slot_id >= max_slots) return false;
     auto& h = impl_->slot_ngram_hist[(size_t)slot_id];
