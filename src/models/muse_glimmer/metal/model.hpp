@@ -48,6 +48,7 @@ public:
         std::string attn_split_kv;
         std::string gqa_attn;
         std::string sg8_verify;
+        std::string gate_up_sg8;
         std::string prefill_gemm;
         std::string prefix_snaps;
         std::string resident_bf16;

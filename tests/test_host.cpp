@@ -27302,6 +27302,25 @@ int main(int argc, char** argv) {
             EXPECT_EQ(p_g4.splits_actual, 1u);
         }
     });
+    run_test("muse_glimmer_e9a_gate_up_sg8_env", []() {
+        for (const char* s : {(const char*)nullptr, "", "auto"}) {
+            auto r = ink::muse_glimmer_parse_gate_up_sg8_mode_env(s);
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgGateUpSg8Mode::Auto);
+        }
+        for (const char* s : {"off", "0", "false"}) {
+            auto r = ink::muse_glimmer_parse_gate_up_sg8_mode_env(s);
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgGateUpSg8Mode::Off);
+        }
+        EXPECT_EQ(ink::muse_glimmer_parse_gate_up_sg8_mode_env("1p").mode, (int)ink::MgGateUpSg8Mode::OnePlane);
+        EXPECT_EQ(ink::muse_glimmer_parse_gate_up_sg8_mode_env("2p").mode, (int)ink::MgGateUpSg8Mode::TwoPlane);
+        EXPECT_EQ(ink::muse_glimmer_parse_gate_up_sg8_mode_env("k128").mode, (int)ink::MgGateUpSg8Mode::K128);
+        EXPECT_EQ(ink::muse_glimmer_parse_gate_up_sg8_mode_env("dbuf").mode, (int)ink::MgGateUpSg8Mode::Dbuf);
+        EXPECT_EQ(ink::muse_glimmer_parse_gate_up_sg8_mode_env("sglocal").mode, (int)ink::MgGateUpSg8Mode::SgLocal);
+        for (const char* bad : {" 2p", "3p", "invalid", "on"}) {
+            auto r = ink::muse_glimmer_parse_gate_up_sg8_mode_env(bad);
+            EXPECT_TRUE(!r.valid && r.mode == (int)ink::MgGateUpSg8Mode::Auto);
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

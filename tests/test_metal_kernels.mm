@@ -65,6 +65,12 @@ struct E7TraceSnapshot {
     uint64_t wait_count = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
+    uint64_t gate_up_sg8_variant_calls[6] = {};
+};
+struct GateUpPsoInfo {
+    bool present = false;
+    size_t static_tg_mem_bytes = 0;
+    size_t max_threads_per_tg = 0;
 };
 struct RuntimeStateSnapshot {
     bool metal4_lib = false;
@@ -82,6 +88,9 @@ struct RuntimeStateSnapshot {
     double load_ms = 0.0;
     int attn_split_kv_mode = -1;
     int gqa_attn_mode = -1;
+    int gate_up_sg8_mode = -1;
+    int gate_up_sg8_resolved = 0;
+    GateUpPsoInfo gate_up_pso[6] = {};
 };
 E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m);
 RuntimeStateSnapshot inspect_runtime_state(const MuseGlimmerModel& m);
@@ -90,6 +99,12 @@ int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
                      const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
                      float gscale, uint16_t* h_y, uint32_t guard_elems,
                      uint16_t canary, bool dry_run);
+int run_gate_up_probe(MuseGlimmerModel& m, uint32_t M, uint32_t I, uint32_t D,
+                      const uint16_t* h_x,
+                      const uint8_t* h_g_fp4, const uint8_t* h_g_sc, float gsg,
+                      const uint8_t* h_u_fp4, const uint8_t* h_u_sc, float gsu,
+                      uint16_t* h_y, uint32_t guard_elems, uint16_t canary,
+                      MgGateUpSg8Mode mode_override);
 } // namespace mg_test_internal
 } // namespace ink
 
@@ -16482,6 +16497,324 @@ int main() {
                     EXPECT_TRUE(!rs_after.has_decode_splitkv && !rs_after.has_decode_reduce && !rs_after.has_gqa_reduce);
                     EXPECT_TRUE(rs_after.d_attn_part_ml_bytes == 0u && rs_after.d_attn_part_o_bytes == 0u);
                 }
+            }
+        });
+
+        run_test("muse_glimmer_metal_e9a_gate_up_sg8_variants", []() {
+            namespace fs = std::filesystem;
+            const fs::path base = fs::temp_directory_path() / "wg_test_mg_e9a_sg8";
+            struct Cleanup {
+                fs::path p;
+                ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+            } cl{base};
+            std::error_code ec;
+            fs::remove_all(base, ec);
+            fs::create_directories(base);
+
+            struct EnvGuard {
+                const char* key;
+                std::string old_val;
+                bool had_old = false;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* o = std::getenv(k)) { had_old = true; old_val = o; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() {
+                    if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key);
+                }
+            };
+            struct M31OverrideGuard {
+                M31OverrideGuard(const char* src_path) { ink::mg_test_internal::set_metal31_source_override(src_path); }
+                ~M31OverrideGuard() { ink::mg_test_internal::set_metal31_source_override(nullptr); }
+            };
+
+            auto bf16_to_f32 = [](uint16_t b) -> float {
+                uint32_t u = ((uint32_t)b) << 16;
+                float f; std::memcpy(&f, &u, 4);
+                return f;
+            };
+            auto f32_to_bf16 = [](float f) -> uint16_t {
+                uint32_t u; std::memcpy(&u, &f, 4);
+                return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            };
+            auto e2m1 = [](uint32_t n) -> float {
+                static const float lut[16] = {
+                    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+                };
+                return lut[n & 15u];
+            };
+            auto e4m3 = [](uint8_t b) -> float {
+                const int s = (b >> 7) & 1;
+                const int e = (b >> 3) & 15;
+                const int m = b & 7;
+                if (e == 15 && m == 7) return 0.0f;
+                float v = (e == 0) ? std::ldexp((float)m, -9) : std::ldexp(1.0f + (float)m / 8.0f, e - 7);
+                return s ? -v : v;
+            };
+            auto rel_l2 = [](const std::vector<float>& ref, const std::vector<float>& got) -> double {
+                double num = 0.0, den = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    double d = (double)got[i] - (double)ref[i];
+                    num += d * d;
+                    den += (double)ref[i] * (double)ref[i];
+                }
+                return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+            };
+
+            const int V = 256, D = 128, I = 256, Hq = 32, Hkv = 2, HD = 128;
+            const int Qdim = Hq * HD, KVdim = Hkv * HD;
+            std::mt19937 rng(20261223u);
+            std::uniform_int_distribution<int> bdist(0, 255);
+            std::uniform_real_distribution<float> xdist(-1.5f, 1.5f);
+
+            // Write tiny 2-layer synthetic model
+            {
+                std::ofstream cf(base / "config.json");
+                cf << R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":128,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})";
+            }
+            {
+                std::vector<uint8_t> pay;
+                std::string hdr = "{";
+                bool first = true;
+                auto add_tensor = [&](const std::string& name, const std::string& dtype,
+                                      const std::vector<int>& shape, const void* ptr, size_t nbytes) {
+                    while (pay.size() & 15u) pay.push_back(0u);
+                    size_t start = pay.size();
+                    const uint8_t* src = static_cast<const uint8_t*>(ptr);
+                    pay.insert(pay.end(), src, src + nbytes);
+                    if (!first) hdr += ',';
+                    first = false;
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+                    for (size_t i = 0; i < shape.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(shape[i]); }
+                    hdr += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(start + nbytes) + "]}";
+                };
+                auto add_bf16 = [&](const std::string& name, int n, float bias = 0.0f) {
+                    std::vector<uint16_t> w((size_t)n);
+                    for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(bias + 0.04f * std::sin((float)(i + 1) * 0.17f));
+                    add_tensor(name, "BF16", {n}, w.data(), w.size() * 2u);
+                };
+                auto add_nvfp4 = [&](const std::string& pref, int N, int K) {
+                    std::vector<uint8_t> fp4((size_t)N * (size_t)(K / 2));
+                    std::vector<uint8_t> sc((size_t)N * (size_t)(K / 16));
+                    for (auto& b : fp4) b = (uint8_t)bdist(rng);
+                    for (auto& b : sc) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                    float gs = 0.05f;
+                    add_tensor(pref + ".weight", "U8", {N, K / 2}, fp4.data(), fp4.size());
+                    add_tensor(pref + ".weight_scale", "F8_E4M3", {N, K / 16}, sc.data(), sc.size());
+                    add_tensor(pref + ".weight_scale_2", "F32", {1}, &gs, 4u);
+                };
+                add_nvfp4("model.language_model.embed_tokens", V, D);
+                add_nvfp4("lm_head", V, D);
+                add_bf16("model.language_model.norm.weight", D, 1.0f);
+                for (int l = 0; l < 2; ++l) {
+                    std::string lp = "model.language_model.layers." + std::to_string(l);
+                    add_bf16(lp + ".input_layernorm.weight", D, 1.0f);
+                    add_bf16(lp + ".post_attention_layernorm.weight", D, 0.0f);
+                    add_bf16(lp + ".pre_feedforward_layernorm.weight", D, 1.0f);
+                    add_bf16(lp + ".post_feedforward_layernorm.weight", D, 0.0f);
+                    add_nvfp4(lp + ".self_attn.q_proj", Qdim, D);
+                    add_nvfp4(lp + ".self_attn.k_proj", KVdim, D);
+                    add_nvfp4(lp + ".self_attn.v_proj", KVdim, D);
+                    add_nvfp4(lp + ".self_attn.gate_proj", Qdim, D);
+                    add_nvfp4(lp + ".self_attn.o_proj", D, Qdim);
+                    add_nvfp4(lp + ".mlp.gate_proj", I, D);
+                    add_nvfp4(lp + ".mlp.up_proj", I, D);
+                    add_nvfp4(lp + ".mlp.down_proj", D, I);
+                }
+                hdr += "}";
+                while (hdr.size() & 7u) hdr.push_back(' ');
+                std::ofstream sf(base / "model.safetensors", std::ios::binary);
+                uint64_t hlen = (uint64_t)hdr.size();
+                sf.write((const char*)&hlen, sizeof(hlen));
+                sf.write(hdr.data(), (std::streamsize)hdr.size());
+                sf.write((const char*)pay.data(), (std::streamsize)pay.size());
+            }
+
+            // Verify PSOs under both default (Metal 4.0) and Metal 3.1 override
+            auto check_psos = [](ink::MuseGlimmerModel& m) {
+                auto rs = ink::mg_test_internal::inspect_runtime_state(m);
+                const size_t expected_tg[6] = {0u, 7488u, 9792u, 10560u, 10880u, 7680u};
+                for (int i = 1; i <= 5; ++i) {
+                    EXPECT_TRUE(rs.gate_up_pso[i].present);
+                    EXPECT_TRUE(rs.gate_up_pso[i].max_threads_per_tg >= 128u);
+                    EXPECT_TRUE(rs.gate_up_pso[i].static_tg_mem_bytes <= 32768u);
+                    EXPECT_TRUE(rs.gate_up_pso[i].static_tg_mem_bytes >= expected_tg[i]);
+                    EXPECT_TRUE(rs.gate_up_pso[i].static_tg_mem_bytes <= expected_tg[i] + 512u);
+                }
+            };
+
+            EnvGuard e_auto("WARPGRID_MG_GATE_UP_SG8_MODE", "auto");
+            ink::MuseGlimmerModel m;
+            m.enable_prefix_snapshots = false;
+            m.load(base.string(), 1024, 512, 1);
+            check_psos(m);
+
+            // Direct kernel tests: FP64 SwiGLU oracle + bit-exact parity vs 1p + canary guard
+            const uint16_t kCanary = 0x7E5Au;
+            const uint32_t kGuard = 64u;
+            const uint32_t inter_list[] = {32u, 64u, 96u, 100u};
+            const uint32_t k_list[] = {16u, 48u, 64u, 80u, 128u, 144u, 256u};
+            const uint32_t m_list[] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 16u};
+            const ink::MgGateUpSg8Mode vars[5] = {
+                ink::MgGateUpSg8Mode::OnePlane,
+                ink::MgGateUpSg8Mode::TwoPlane,
+                ink::MgGateUpSg8Mode::K128,
+                ink::MgGateUpSg8Mode::Dbuf,
+                ink::MgGateUpSg8Mode::SgLocal
+            };
+
+            // Full parity + FP64 check on M=4..8 across shapes
+            for (uint32_t inter : inter_list) {
+                for (uint32_t K : k_list) {
+                    const size_t fp4_n = (size_t)inter * (size_t)(K / 2u);
+                    const size_t sc_n = (size_t)inter * (size_t)(K / 16u);
+                    std::vector<uint8_t> gfp4(fp4_n), gsc(sc_n), ufp4(fp4_n), usc(sc_n);
+                    for (size_t i = 0; i < fp4_n; ++i) {
+                        gfp4[i] = (uint8_t)bdist(rng);
+                        ufp4[i] = (uint8_t)bdist(rng);
+                    }
+                    // Include zeros, subnormals, signs, normal scales, and extreme scale on edge cases
+                    for (size_t i = 0; i < sc_n; ++i) {
+                        gsc[i] = (uint8_t)(0x24u + (bdist(rng) % 0x20u));
+                        usc[i] = (uint8_t)(0x20u + (bdist(rng) % 0x22u));
+                    }
+                    if (inter == 32u && K == 64u) {
+                        gsc[0] = 0x00u; // zero scale
+                        usc[0] = 0x48u; // larger scale
+                        gfp4[0] = 0x80u; // -0 / 0
+                    }
+                    const float gsg = 0.0625f;
+                    const float gsu = 0.1125f;
+
+                    for (uint32_t M : m_list) {
+                        // Skip non-SG8 M on redundant odd shapes to keep test fast; still test all M on 64x128 & 100x80
+                        const bool check_all_m = ((inter == 64u && K == 128u) || (inter == 100u && K == 80u));
+                        if (!check_all_m && (M < 4u || M > 8u)) continue;
+
+                        std::vector<uint16_t> x((size_t)M * (size_t)K);
+                        for (auto& v : x) v = f32_to_bf16(xdist(rng));
+
+                        const size_t y_elems = (size_t)M * (size_t)inter + kGuard;
+                        std::vector<uint16_t> y_ref1p(y_elems, kCanary);
+                        if (M >= 4u && M <= 8u) {
+                            int picked_1p = ink::mg_test_internal::run_gate_up_probe(
+                                m, M, inter, K, x.data(), gfp4.data(), gsc.data(), gsg,
+                                ufp4.data(), usc.data(), gsu, y_ref1p.data(), kGuard, kCanary,
+                                ink::MgGateUpSg8Mode::OnePlane);
+                            EXPECT_TRUE(picked_1p == (int)ink::MgGateUpSg8Mode::OnePlane);
+                            for (uint32_t g = 0; g < kGuard; ++g) EXPECT_TRUE(y_ref1p[(size_t)M * inter + g] == kCanary);
+
+                            // FP64 oracle
+                            if (M == 4u || M == 8u || (inter == 100u && K == 80u)) {
+                                std::vector<float> ref_f((size_t)M * (size_t)inter);
+                                std::vector<float> got_f((size_t)M * (size_t)inter);
+                                for (uint32_t r = 0; r < M; ++r) {
+                                    for (uint32_t n = 0; n < inter; ++n) {
+                                        double ag = 0.0, au = 0.0;
+                                        for (uint32_t k = 0; k < K; ++k) {
+                                            double xv = (double)bf16_to_f32(x[(size_t)r * K + k]);
+                                            uint32_t grp = k >> 4u;
+                                            uint32_t idx = k & 15u;
+                                            uint8_t gb = gfp4[(size_t)n * (K / 2u) + (k >> 1u)];
+                                            uint8_t ub = ufp4[(size_t)n * (K / 2u) + (k >> 1u)];
+                                            uint32_t gn = (idx & 1u) ? (gb >> 4u) : (gb & 15u);
+                                            uint32_t un = (idx & 1u) ? (ub >> 4u) : (ub & 15u);
+                                            double wgv = (double)e2m1(gn) * (double)e4m3(gsc[(size_t)n * (K / 16u) + grp]) * (double)gsg;
+                                            double wuv = (double)e2m1(un) * (double)e4m3(usc[(size_t)n * (K / 16u) + grp]) * (double)gsu;
+                                            ag += xv * wgv;
+                                            au += xv * wuv;
+                                        }
+                                        double sw = (ag / (1.0 + std::exp(-ag))) * au;
+                                        ref_f[(size_t)r * inter + n] = (float)sw;
+                                        got_f[(size_t)r * inter + n] = bf16_to_f32(y_ref1p[(size_t)r * inter + n]);
+                                    }
+                                }
+                                EXPECT_TRUE(rel_l2(ref_f, got_f) < 5e-3);
+                            }
+
+                            // Bit-exact equality across all 4 new SG8 variants vs 1p
+                            for (int vi = 1; vi < 5; ++vi) {
+                                std::vector<uint16_t> y_cand(y_elems, kCanary);
+                                int picked = ink::mg_test_internal::run_gate_up_probe(
+                                    m, M, inter, K, x.data(), gfp4.data(), gsc.data(), gsg,
+                                    ufp4.data(), usc.data(), gsu, y_cand.data(), kGuard, kCanary, vars[vi]);
+                                EXPECT_TRUE(picked == (int)vars[vi]);
+                                for (size_t i = 0; i < (size_t)M * (size_t)inter; ++i) {
+                                    EXPECT_TRUE(y_cand[i] == y_ref1p[i]);
+                                }
+                                for (uint32_t g = 0; g < kGuard; ++g) {
+                                    EXPECT_TRUE(y_cand[(size_t)M * inter + g] == kCanary);
+                                }
+                            }
+                        } else {
+                            // M <= 3 or M >= 9: must NOT dispatch any SG8 variant
+                            std::vector<uint16_t> y_out(y_elems, kCanary);
+                            int picked = ink::mg_test_internal::run_gate_up_probe(
+                                m, M, inter, K, x.data(), gfp4.data(), gsc.data(), gsg,
+                                ufp4.data(), usc.data(), gsu, y_out.data(), kGuard, kCanary,
+                                ink::MgGateUpSg8Mode::SgLocal);
+                            EXPECT_TRUE(picked == -1);
+                            for (uint32_t g = 0; g < kGuard; ++g) {
+                                EXPECT_TRUE(y_out[(size_t)M * inter + g] == kCanary);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Mode=off must bypass SG8 on M=8
+            {
+                std::vector<uint16_t> x(8u * 128u, f32_to_bf16(0.25f));
+                std::vector<uint8_t> fp4(64u * 64u, 0x22u), sc(64u * 8u, 0x38u);
+                std::vector<uint16_t> y(8u * 64u + kGuard, kCanary);
+                int picked = ink::mg_test_internal::run_gate_up_probe(
+                    m, 8u, 64u, 128u, x.data(), fp4.data(), sc.data(), 0.1f,
+                    fp4.data(), sc.data(), 0.1f, y.data(), kGuard, kCanary,
+                    ink::MgGateUpSg8Mode::Off);
+                EXPECT_TRUE(picked == -1);
+            }
+
+            // Synthetic 2-layer forward_verify_greedy parity across L={4,6,8} for all 5 variants
+            for (int L : {4, 6, 8}) {
+                std::vector<int32_t> toks((size_t)L);
+                for (int i = 0; i < L; ++i) toks[(size_t)i] = (5 + i * 17) % V;
+                std::vector<int32_t> ref_out((size_t)L, -1);
+                {
+                    EnvGuard eg("WARPGRID_MG_GATE_UP_SG8_MODE", "1p");
+                    m.load(base.string(), 1024, 512, 1);
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    m.forward_verify_greedy(toks.data(), L, 0, ref_out.data(), 0);
+                    auto e7 = ink::mg_test_internal::read_e7_trace(m);
+                    EXPECT_TRUE(e7.gate_up_sg8_variant_calls[1] == 2u);
+                }
+                const char* names[4] = {"2p", "k128", "dbuf", "sglocal"};
+                for (int vi = 0; vi < 4; ++vi) {
+                    EnvGuard eg("WARPGRID_MG_GATE_UP_SG8_MODE", names[vi]);
+                    m.load(base.string(), 1024, 512, 1);
+                    std::vector<int32_t> got((size_t)L, -2);
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    m.forward_verify_greedy(toks.data(), L, 0, got.data(), 0);
+                    auto e7 = ink::mg_test_internal::read_e7_trace(m);
+                    EXPECT_TRUE(e7.gate_up_sg8_variant_calls[vi + 2] == 2u);
+                    EXPECT_TRUE(got == ref_out);
+                }
+            }
+
+            // Metal 3.1 portability check (no DF2)
+            {
+                M31OverrideGuard m31("src/models/muse_glimmer/metal/kernels.metal");
+                EnvGuard eg("WARPGRID_MG_GATE_UP_SG8_MODE", "sglocal");
+                ink::MuseGlimmerModel m31_mod;
+                m31_mod.enable_prefix_snapshots = false;
+                m31_mod.load(base.string(), 1024, 512, 1);
+                check_psos(m31_mod);
+                std::vector<int32_t> toks = {1, 3, 5, 7, 9, 11, 13, 15};
+                std::vector<int32_t> out(8, -1);
+                ink::mg_test_internal::begin_silent_trace(m31_mod);
+                m31_mod.forward_verify_greedy(toks.data(), 8, 0, out.data(), 0);
+                auto e7 = ink::mg_test_internal::read_e7_trace(m31_mod);
+                EXPECT_TRUE(e7.gate_up_sg8_variant_calls[5] == 2u);
             }
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);

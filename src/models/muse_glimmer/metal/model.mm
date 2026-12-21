@@ -333,6 +333,10 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_gemm64 = nil;
     id<MTLComputePipelineState> p_linear_sg8 = nil;
     id<MTLComputePipelineState> p_gate_up_sg8 = nil;
+    id<MTLComputePipelineState> p_gate_up_sg8_2p = nil;
+    id<MTLComputePipelineState> p_gate_up_sg8_k128 = nil;
+    id<MTLComputePipelineState> p_gate_up_sg8_dbuf = nil;
+    id<MTLComputePipelineState> p_gate_up_sg8_sglocal = nil;
     id<MTLComputePipelineState> p_qkvg_sg8 = nil;
     id<MTLComputePipelineState> p_lm_sg8 = nil;
     id<MTLComputePipelineState> p_splitk_reduce = nil;
@@ -522,6 +526,7 @@ struct MuseGlimmerModel::Impl {
     int attn_split_kv_mode = -1;
     int gqa_attn_mode = -1;
     int sg8_mode = -1;
+    MgGateUpSg8Mode gate_up_sg8_mode = MgGateUpSg8Mode::Auto;
     int prefill_gemm_mode = -1;
     int prefix_snaps_mode = -1;
     bool trace_dispatch = false;
@@ -550,6 +555,7 @@ struct MuseGlimmerModel::Impl {
     uint64_t linear_caller_m8[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
     uint64_t qkvg_sg8_calls = 0;
     uint64_t gate_up_sg8_calls = 0;
+    uint64_t gate_up_sg8_variant_calls[6] = {};
     uint64_t lm_head_sg8_calls = 0;
     uint64_t qkvg_mpp32_calls = 0;
     uint64_t qkvg_mpp64_calls = 0;
@@ -610,6 +616,7 @@ struct MuseGlimmerModel::Impl {
         std::memset(linear_caller_m8, 0, sizeof(linear_caller_m8));
         qkvg_sg8_calls = 0;
         gate_up_sg8_calls = 0;
+        std::memset(gate_up_sg8_variant_calls, 0, sizeof(gate_up_sg8_variant_calls));
         lm_head_sg8_calls = 0;
         qkvg_mpp32_calls = 0;
         qkvg_mpp64_calls = 0;
@@ -761,9 +768,15 @@ struct MuseGlimmerModel::Impl {
                     (unsigned long long)blit_bytes);
         }
         if (qkvg_sg8_calls > 0 || gate_up_sg8_calls > 0 || lm_head_sg8_calls > 0) {
-            fprintf(stderr, "[mg-trace] sg8_fused: qkvg=%llu gate_up=%llu lm_head=%llu\n",
+            fprintf(stderr,
+                    "[mg-trace] sg8_fused: qkvg=%llu gate_up=%llu(1p=%llu,2p=%llu,k128=%llu,dbuf=%llu,sglocal=%llu) lm_head=%llu\n",
                     (unsigned long long)qkvg_sg8_calls,
                     (unsigned long long)gate_up_sg8_calls,
+                    (unsigned long long)gate_up_sg8_variant_calls[1],
+                    (unsigned long long)gate_up_sg8_variant_calls[2],
+                    (unsigned long long)gate_up_sg8_variant_calls[3],
+                    (unsigned long long)gate_up_sg8_variant_calls[4],
+                    (unsigned long long)gate_up_sg8_variant_calls[5],
                     (unsigned long long)lm_head_sg8_calls);
         }
         if (qkvg_mpp32_calls > 0 || qkvg_mpp64_calls > 0 || qkvg_deq_sg8_calls > 0 ||
@@ -1456,6 +1469,29 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
+    id<MTLComputePipelineState> gate_up_sg8_pso_for(MgGateUpSg8Mode m) const {
+        switch (m) {
+            case MgGateUpSg8Mode::OnePlane: return p_gate_up_sg8;
+            case MgGateUpSg8Mode::TwoPlane: return p_gate_up_sg8_2p;
+            case MgGateUpSg8Mode::K128: return p_gate_up_sg8_k128;
+            case MgGateUpSg8Mode::Dbuf: return p_gate_up_sg8_dbuf;
+            case MgGateUpSg8Mode::SgLocal: return p_gate_up_sg8_sglocal;
+            default: return nil;
+        }
+    }
+
+    MgGateUpSg8Mode resolve_gate_up_sg8_variant() const {
+        if (sg8_mode == 0 || gate_up_sg8_mode == MgGateUpSg8Mode::Off) {
+            return MgGateUpSg8Mode::Off;
+        }
+        MgGateUpSg8Mode want = (gate_up_sg8_mode == MgGateUpSg8Mode::Auto)
+            ? MgGateUpSg8Mode::OnePlane
+            : gate_up_sg8_mode;
+        if (gate_up_sg8_pso_for(want) != nil) return want;
+        if (p_gate_up_sg8 != nil) return MgGateUpSg8Mode::OnePlane;
+        return MgGateUpSg8Mode::Off;
+    }
+
     void encode_gate_up(id<MTLComputeCommandEncoder> enc, uint32_t M,
                         const MetalLayerWeights& lw, uint32_t I, uint32_t D) {
         if (M <= 3u) {
@@ -1470,11 +1506,14 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 3u) / 4u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (sg8_mode != 0 && M <= 8u && I > 0u && D > 0u && (D & 15u) == 0u &&
-                   p_gate_up_sg8 != nil) {
-            if (trace_dispatch) gate_up_sg8_calls++;
+        } else if (const MgGateUpSg8Mode sg8_var = resolve_gate_up_sg8_variant();
+                   sg8_var != MgGateUpSg8Mode::Off && M <= 8u && I > 0u && D > 0u && (D & 15u) == 0u) {
+            if (trace_dispatch) {
+                gate_up_sg8_calls++;
+                gate_up_sg8_variant_calls[(size_t)sg8_var]++;
+            }
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
-            [enc setComputePipelineState:p_gate_up_sg8];
+            [enc setComputePipelineState:gate_up_sg8_pso_for(sg8_var)];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
@@ -1896,6 +1935,10 @@ struct MuseGlimmerModel::Impl {
         p_gemm64 = nil;
         p_linear_sg8 = nil;
         p_gate_up_sg8 = nil;
+        p_gate_up_sg8_2p = nil;
+        p_gate_up_sg8_k128 = nil;
+        p_gate_up_sg8_dbuf = nil;
+        p_gate_up_sg8_sglocal = nil;
         p_qkvg_sg8 = nil;
         p_lm_sg8 = nil;
         p_splitk_reduce = nil;
@@ -1960,6 +2003,7 @@ struct MuseGlimmerModel::Impl {
         d.sg8_verify = (sg8_mode == -1) ? "auto"
                      : (sg8_mode == 0) ? "off"
                      : std::to_string(sg8_mode);
+        d.gate_up_sg8 = mg_gate_up_sg8_mode_name(resolve_gate_up_sg8_variant());
         d.prefill_gemm = (prefill_gemm_mode == -1) ? "auto"
                        : (prefill_gemm_mode == 0) ? "off"
                        : "on";
@@ -2511,6 +2555,16 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     } else {
         impl_->trace_dispatch = false;
     }
+    {
+        const char* guev = std::getenv("WARPGRID_MG_GATE_UP_SG8_MODE");
+        const auto parsed = muse_glimmer_parse_gate_up_sg8_mode_env(guev);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_GATE_UP_SG8_MODE='%s'; keeping default auto\n",
+                    guev);
+        }
+        impl_->gate_up_sg8_mode = (MgGateUpSg8Mode)parsed.mode;
+    }
     cfg = MuseGlimmerConfig::load(model_dir + "/config.json");
     impl_->logit_softcap = cfg.final_logit_softcapping;
     cfg.final_logit_softcapping = 0.0f;
@@ -2632,6 +2686,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     if (impl_->sg8_mode != 0) {
         impl_->p_linear_sg8 = impl_->make_pso_optional("mg_nvfp4_linear_sg8");
         impl_->p_gate_up_sg8 = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8");
+        impl_->p_gate_up_sg8_2p = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8_2p");
+        impl_->p_gate_up_sg8_k128 = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8_k128");
+        impl_->p_gate_up_sg8_dbuf = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8_dbuf");
+        impl_->p_gate_up_sg8_sglocal = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8_sglocal");
         impl_->p_qkvg_sg8 = impl_->make_pso_optional("mg_nvfp4_qkvg_sg8");
         impl_->p_lm_sg8 = impl_->make_pso_optional("mg_nvfp4_lm_head_sg8");
         impl_->p_splitk_reduce = impl_->make_pso_optional("mg_splitk_reduce_bf16");
@@ -2694,11 +2752,16 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         std::string psnaps_str = (impl_->prefix_snaps_mode == -1) ? "auto"
                                : (impl_->prefix_snaps_mode == 0) ? "off"
                                : std::to_string(impl_->prefix_snaps_mode);
+        const auto gu_eff = impl_->resolve_gate_up_sg8_variant();
+        id<MTLComputePipelineState> gu_pso = impl_->gate_up_sg8_pso_for(gu_eff);
+        const size_t gu_tg_mem = (gu_pso != nil) ? (size_t)[gu_pso staticThreadgroupMemoryLength] : 0u;
+        const size_t gu_max_thr = (gu_pso != nil) ? (size_t)[gu_pso maxTotalThreadsPerThreadgroup] : 0u;
         impl_->pso_summary_str = opt_summary;
         fprintf(stderr,
-                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s sg8_verify=%s prefill_gemm=%s trace=%d prefix_snaps=%s optional=[%s]\n",
+                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s sg8_verify=%s gate_up_sg8=%s(req=%s,tg_mem=%zu,max_thr=%zu) prefill_gemm=%s trace=%d prefix_snaps=%s optional=[%s]\n",
                 precompiled, impl_->linear_multi_m_max, splitkv_str.c_str(), gqa_str.c_str(), sg8_str.c_str(),
-                pgemm_str.c_str(), impl_->trace_dispatch ? 1 : 0, psnaps_str.c_str(), opt_summary.c_str());
+                mg_gate_up_sg8_mode_name(gu_eff), mg_gate_up_sg8_mode_name(impl_->gate_up_sg8_mode),
+                gu_tg_mem, gu_max_thr, pgemm_str.c_str(), impl_->trace_dispatch ? 1 : 0, psnaps_str.c_str(), opt_summary.c_str());
     }
 
     st.open(model_dir);
@@ -4374,6 +4437,13 @@ struct E7TraceSnapshot {
     uint64_t wait_count = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
+    uint64_t gate_up_sg8_variant_calls[6] = {};
+};
+
+struct GateUpPsoInfo {
+    bool present = false;
+    size_t static_tg_mem_bytes = 0;
+    size_t max_threads_per_tg = 0;
 };
 
 struct RuntimeStateSnapshot {
@@ -4392,6 +4462,9 @@ struct RuntimeStateSnapshot {
     double load_ms = 0.0;
     int attn_split_kv_mode = -1;
     int gqa_attn_mode = -1;
+    int gate_up_sg8_mode = -1;
+    int gate_up_sg8_resolved = 0;
+    GateUpPsoInfo gate_up_pso[6] = {};
 };
 
 E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m) {
@@ -4412,6 +4485,7 @@ E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m) {
     s.gpu_cb_ms = impl->gpu_cb_ms;
     const size_t n_copy = std::min<size_t>((size_t)MgAttnFallback::Count, 16u);
     for (size_t i = 0; i < n_copy; ++i) s.attn_fallback_counts[i] = impl->attn_fallback_counts[i];
+    for (size_t i = 0; i < 6u; ++i) s.gate_up_sg8_variant_calls[i] = impl->gate_up_sg8_variant_calls[i];
     return s;
 }
 
@@ -4433,7 +4507,83 @@ RuntimeStateSnapshot inspect_runtime_state(const MuseGlimmerModel& m) {
     s.load_ms = impl->model_load_s * 1e3;
     s.attn_split_kv_mode = impl->attn_split_kv_mode;
     s.gqa_attn_mode = impl->gqa_attn_mode;
+    s.gate_up_sg8_mode = (int)impl->gate_up_sg8_mode;
+    s.gate_up_sg8_resolved = (int)impl->resolve_gate_up_sg8_variant();
+    for (int i = 1; i <= 5; ++i) {
+        id<MTLComputePipelineState> pso = impl->gate_up_sg8_pso_for((MgGateUpSg8Mode)i);
+        if (pso != nil) {
+            s.gate_up_pso[i].present = true;
+            s.gate_up_pso[i].static_tg_mem_bytes = (size_t)[pso staticThreadgroupMemoryLength];
+            s.gate_up_pso[i].max_threads_per_tg = (size_t)[pso maxTotalThreadsPerThreadgroup];
+        }
+    }
     return s;
+}
+
+int run_gate_up_probe(MuseGlimmerModel& m, uint32_t M, uint32_t I, uint32_t D,
+                      const uint16_t* h_x,
+                      const uint8_t* h_g_fp4, const uint8_t* h_g_sc, float gsg,
+                      const uint8_t* h_u_fp4, const uint8_t* h_u_sc, float gsu,
+                      uint16_t* h_y, uint32_t guard_elems, uint16_t canary,
+                      MgGateUpSg8Mode mode_override) {
+    auto* impl = MgTestAccess::impl(m);
+    const auto saved_mode = impl->gate_up_sg8_mode;
+    id<MTLBuffer> saved_norm = impl->d_norm;
+    id<MTLBuffer> saved_act = impl->d_mlp_act;
+    id<MTLBuffer> saved_mg = impl->d_mlp_gate;
+    id<MTLBuffer> saved_mu = impl->d_mlp_up;
+    impl->gate_up_sg8_mode = mode_override;
+    begin_silent_trace(m);
+    int picked_var = -1;
+    @autoreleasepool {
+        const size_t x_bytes = (size_t)M * (size_t)D * 2u;
+        const size_t fp4_bytes = (size_t)I * (size_t)(D / 2u);
+        const size_t sc_bytes = (size_t)I * (size_t)(D / 16u);
+        const size_t y_elems = (size_t)M * (size_t)I + (size_t)guard_elems;
+        id<MTLBuffer> bX = impl->alloc_shared(x_bytes);
+        id<MTLBuffer> bGf = impl->alloc_shared(fp4_bytes);
+        id<MTLBuffer> bGs = impl->alloc_shared(sc_bytes);
+        id<MTLBuffer> bUf = impl->alloc_shared(fp4_bytes);
+        id<MTLBuffer> bUs = impl->alloc_shared(sc_bytes);
+        id<MTLBuffer> bY = impl->alloc_shared(y_elems * 2u);
+        id<MTLBuffer> bMg = impl->alloc_private((size_t)M * (size_t)I * 2u);
+        id<MTLBuffer> bMu = impl->alloc_private((size_t)M * (size_t)I * 2u);
+        std::memcpy(bX.contents, h_x, x_bytes);
+        std::memcpy(bGf.contents, h_g_fp4, fp4_bytes);
+        std::memcpy(bGs.contents, h_g_sc, sc_bytes);
+        std::memcpy(bUf.contents, h_u_fp4, fp4_bytes);
+        std::memcpy(bUs.contents, h_u_sc, sc_bytes);
+        std::fill_n((uint16_t*)bY.contents, y_elems, canary);
+        MetalLayerWeights lw;
+        lw.mlp_gate_proj = MetalNvfp4Weight{bGf, bGs, I, D, gsg};
+        lw.mlp_up_proj = MetalNvfp4Weight{bUf, bUs, I, D, gsu};
+        impl->d_norm = bX;
+        impl->d_mlp_act = bY;
+        impl->d_mlp_gate = bMg;
+        impl->d_mlp_up = bMu;
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        impl->encode_gate_up(enc, M, lw, I, D);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        impl->record_cb_completed(cb);
+        impl->d_norm = saved_norm;
+        impl->d_mlp_act = saved_act;
+        impl->d_mlp_gate = saved_mg;
+        impl->d_mlp_up = saved_mu;
+        impl->gate_up_sg8_mode = saved_mode;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error(std::string("Metal gate_up probe failed: ") +
+                                     (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+        }
+        std::memcpy(h_y, bY.contents, y_elems * 2u);
+    }
+    auto e7 = read_e7_trace(m);
+    for (int i = 1; i <= 5; ++i) {
+        if (e7.gate_up_sg8_variant_calls[i] == 1u) picked_var = i;
+    }
+    return picked_var;
 }
 
 void fill_attn_scratch_nan(MuseGlimmerModel& m) {
