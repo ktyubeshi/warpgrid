@@ -57,6 +57,7 @@ public:
         std::string prefix_blit_coalesce;
         std::string kv_only_prefill;
         std::string resident_bf16;
+        std::string quant_format;
         std::string pso_summary;
         std::string fallback_reason;
         uint64_t dequant_calls = 0;

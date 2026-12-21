@@ -271,6 +271,7 @@ struct MetalNvfp4Weight {
     uint32_t N = 0;
     uint32_t K = 0;
     float gscale = 1.0f;
+    bool is_int4 = false;
 };
 
 struct MetalLayerWeights {
@@ -373,6 +374,43 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_qkvg_sg8 = nil;
     id<MTLComputePipelineState> p_lm_sg8 = nil;
     id<MTLComputePipelineState> p_splitk_reduce = nil;
+    struct Int4PsoBank {
+        id<MTLComputePipelineState> p_embed = nil;
+        id<MTLComputePipelineState> p_gemv1 = nil;
+        id<MTLComputePipelineState> p_gemvm[9] = {};
+        id<MTLComputePipelineState> p_qkvg1 = nil;
+        id<MTLComputePipelineState> p_qkvgm[9] = {};
+        id<MTLComputePipelineState> p_gu1 = nil;
+        id<MTLComputePipelineState> p_gum[9] = {};
+        id<MTLComputePipelineState> p_lm1 = nil;
+        id<MTLComputePipelineState> p_lmm[9] = {};
+        id<MTLComputePipelineState> p_dequant_bf16 = nil;
+        id<MTLComputePipelineState> p_dequant_qkvg = nil;
+        id<MTLComputePipelineState> p_gemm = nil;
+        id<MTLComputePipelineState> p_gemm16 = nil;
+        id<MTLComputePipelineState> p_gemm16_splitk = nil;
+        id<MTLComputePipelineState> p_gemm32 = nil;
+        id<MTLComputePipelineState> p_gemm32_splitk4 = nil;
+        id<MTLComputePipelineState> p_gemm64 = nil;
+        id<MTLComputePipelineState> p_qkvg16 = nil;
+        id<MTLComputePipelineState> p_qkvg32 = nil;
+        id<MTLComputePipelineState> p_qkvg64 = nil;
+        id<MTLComputePipelineState> p_gate_up16 = nil;
+        id<MTLComputePipelineState> p_gate_up32 = nil;
+        id<MTLComputePipelineState> p_gate_up64 = nil;
+        id<MTLComputePipelineState> p_linear_sg8 = nil;
+        id<MTLComputePipelineState> p_gate_up_sg8 = nil;
+        id<MTLComputePipelineState> p_gate_up_sg8_2p = nil;
+        id<MTLComputePipelineState> p_gate_up_sg8_k128 = nil;
+        id<MTLComputePipelineState> p_gate_up_sg8_dbuf = nil;
+        id<MTLComputePipelineState> p_gate_up_sg8_sglocal = nil;
+        id<MTLComputePipelineState> p_qkvg_sg8 = nil;
+        id<MTLComputePipelineState> p_lm_sg8 = nil;
+        id<MTLComputePipelineState> p_lm_mpp32 = nil;
+    } int4_psos;
+    bool int4_psos_ready = false;
+    bool has_int4_weights = false;
+    bool has_nvfp4_weights = false;
     id<MTLComputePipelineState> p_gemm32 = nil;
     id<MTLComputePipelineState> p_copy_bf16 = nil;
     id<MTLComputePipelineState> p_swiglu = nil;
@@ -902,9 +940,18 @@ struct MuseGlimmerModel::Impl {
     }
 
     id<MTLComputePipelineState> make_pso(const char* name) {
-        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+        NSString* ns = [NSString stringWithUTF8String:name];
+        id<MTLFunction> fn = [lib newFunctionWithName:ns];
         if (!fn) throw std::runtime_error(std::string("Missing Metal kernel: ") + name);
         NSError* err = nil;
+        if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
+            MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+            bool b1 = false;
+            [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+            fn = [lib newFunctionWithName:ns constantValues:cv error:&err];
+            if (!fn) throw std::runtime_error(std::string("Metal specialized function failed for ") + name + ": " +
+                                              (err ? err.localizedDescription.UTF8String : "unknown"));
+        }
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) {
             throw std::runtime_error(std::string("Metal PSO failed for ") + name + ": " +
@@ -914,12 +961,24 @@ struct MuseGlimmerModel::Impl {
     }
 
     id<MTLComputePipelineState> make_pso_optional(const char* name) {
-        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+        NSString* ns = [NSString stringWithUTF8String:name];
+        id<MTLFunction> fn = [lib newFunctionWithName:ns];
         if (!fn) {
             optional_pso_status.push_back({name, false, "missing_function"});
             return nil;
         }
         NSError* err = nil;
+        if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
+            MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+            bool b1 = false;
+            [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+            fn = [lib newFunctionWithName:ns constantValues:cv error:&err];
+            if (!fn) {
+                optional_pso_status.push_back({name, false,
+                                               err ? err.localizedDescription.UTF8String : "specialize_error"});
+                return nil;
+            }
+        }
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) {
             optional_pso_status.push_back({name, false,
@@ -933,6 +992,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> make_pso_u32(const char* name, uint32_t c0) {
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
         [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:0];
+        bool b1 = false;
+        [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
                                        constantValues:cv
@@ -944,6 +1005,96 @@ struct MuseGlimmerModel::Impl {
                                      (err ? err.localizedDescription.UTF8String : "unknown"));
         }
         return pso;
+    }
+
+    id<MTLComputePipelineState> make_pso_fc1(const char* name, bool is_int4, bool optional_ok = false) {
+        if (!is_int4) return optional_ok ? make_pso_optional(name) : make_pso(name);
+        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+        bool b1 = true;
+        [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+        NSError* err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
+                                       constantValues:cv
+                                                error:&err];
+        if (!fn) {
+            if (optional_ok) return nil;
+            throw std::runtime_error(std::string("Missing INT4 Metal kernel: ") + name);
+        }
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) {
+            if (optional_ok) return nil;
+            throw std::runtime_error(std::string("INT4 Metal PSO failed for ") + name + ": " +
+                                     (err ? err.localizedDescription.UTF8String : "unknown"));
+        }
+        return pso;
+    }
+
+    id<MTLComputePipelineState> make_pso_u32_fc1(const char* name, uint32_t c0, bool is_int4) {
+        if (!is_int4) return make_pso_u32(name, c0);
+        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+        [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:0];
+        bool b1 = true;
+        [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+        NSError* err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
+                                       constantValues:cv
+                                                error:&err];
+        if (!fn) throw std::runtime_error(std::string("Missing INT4 Metal kernel: ") + name);
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) {
+            throw std::runtime_error(std::string("INT4 Metal PSO failed for ") + name + ": " +
+                                     (err ? err.localizedDescription.UTF8String : "unknown"));
+        }
+        return pso;
+    }
+
+    void ensure_int4_psos() {
+        if (int4_psos_ready) return;
+        int4_psos.p_embed = make_pso_fc1("mg_embed_norm_nvfp4", true);
+        int4_psos.p_gemv1 = make_pso_fc1("mg_nvfp4_gemv_t1", true);
+        int4_psos.p_qkvg1 = make_pso_fc1("mg_nvfp4_gemv_qkvg_t1", true);
+        int4_psos.p_gu1 = make_pso_fc1("mg_nvfp4_gate_up_swiglu_t1", true);
+        int4_psos.p_lm1 = make_pso_fc1("mg_nvfp4_lm_head_softcap_t1", true);
+        for (uint32_t m = 2u; m <= 8u; ++m) {
+            int4_psos.p_gemvm[m] = make_pso_u32_fc1("mg_nvfp4_gemv_multi_m", m, true);
+            int4_psos.p_qkvgm[m] = make_pso_u32_fc1("mg_nvfp4_gemv_qkvg_multi_m", m, true);
+            int4_psos.p_gum[m] = make_pso_u32_fc1("mg_nvfp4_gate_up_swiglu_multi_m", m, true);
+            int4_psos.p_lmm[m] = make_pso_u32_fc1("mg_nvfp4_lm_head_softcap_multi_m", m, true);
+        }
+        int4_psos.p_dequant_bf16 = make_pso_fc1("mg_dequant_nvfp4_bf16", true, true);
+        int4_psos.p_gemm = make_pso_fc1("mg_nvfp4_gemm_mpp", true);
+        int4_psos.p_gemm16 = make_pso_fc1("mg_nvfp4_gemm_mpp16", true, true);
+        int4_psos.p_gemm16_splitk = make_pso_fc1("mg_nvfp4_gemm_mpp16_splitk", true, true);
+        int4_psos.p_qkvg16 = make_pso_fc1("mg_nvfp4_qkvg_mpp16", true, true);
+        int4_psos.p_gate_up16 = make_pso_fc1("mg_nvfp4_gate_up_swiglu_mpp16", true, true);
+        int4_psos.p_gemm32 = make_pso_fc1("mg_nvfp4_gemm_mpp32", true);
+        int4_psos.p_lm_mpp32 = make_pso_fc1("mg_nvfp4_lm_head_mpp32", true);
+        if (sg8_mode != 0) {
+            int4_psos.p_linear_sg8 = make_pso_fc1("mg_nvfp4_linear_sg8", true, true);
+            int4_psos.p_gate_up_sg8 = make_pso_fc1("mg_nvfp4_gate_up_swiglu_sg8", true, true);
+            int4_psos.p_gate_up_sg8_2p = make_pso_fc1("mg_nvfp4_gate_up_swiglu_sg8_2p", true, true);
+            int4_psos.p_gate_up_sg8_k128 = make_pso_fc1("mg_nvfp4_gate_up_swiglu_sg8_k128", true, true);
+            int4_psos.p_gate_up_sg8_dbuf = make_pso_fc1("mg_nvfp4_gate_up_swiglu_sg8_dbuf", true, true);
+            int4_psos.p_gate_up_sg8_sglocal = make_pso_fc1("mg_nvfp4_gate_up_swiglu_sg8_sglocal", true, true);
+            int4_psos.p_qkvg_sg8 = make_pso_fc1("mg_nvfp4_qkvg_sg8", true, true);
+            int4_psos.p_lm_sg8 = make_pso_fc1("mg_nvfp4_lm_head_sg8", true, true);
+        }
+        if (prefill_gemm_mode != 0) {
+            int4_psos.p_qkvg32 = make_pso_fc1("mg_nvfp4_qkvg_mpp32", true, true);
+            int4_psos.p_gate_up32 = make_pso_fc1("mg_nvfp4_gate_up_swiglu_mpp32", true, true);
+            int4_psos.p_gemm32_splitk4 = make_pso_fc1("mg_nvfp4_gemm_mpp32_splitk4", true, true);
+            int4_psos.p_qkvg64 = make_pso_fc1("mg_nvfp4_qkvg_mpp64", true, true);
+            int4_psos.p_gate_up64 = make_pso_fc1("mg_nvfp4_gate_up_swiglu_mpp64", true, true);
+            int4_psos.p_gemm64 = make_pso_fc1("mg_nvfp4_gemm_mpp64", true, true);
+            int4_psos.p_dequant_qkvg = make_pso_fc1("mg_dequant_qkvg_nvfp4_bf16", true, true);
+        }
+        int4_psos_ready = true;
+    }
+
+    const char* quant_format_name() const {
+        if (has_int4_weights && has_nvfp4_weights) return "mixed";
+        if (has_int4_weights) return "int4";
+        return "nvfp4";
     }
 
     id<MTLBuffer> alloc_shared(size_t bytes) {
@@ -972,6 +1123,53 @@ struct MuseGlimmerModel::Impl {
     }
 
     MetalNvfp4Weight load_nvfp4(SafetensorsFile& st, const std::string& prefix, uint32_t N, uint32_t K) {
+        const std::string wp_name = prefix + ".weight_packed";
+        if (st.has(wp_name)) {
+            const std::string sc_name = prefix + ".weight_scale";
+            const std::string of_name = prefix + ".weight_offset";
+            if (!st.has(sc_name) || !st.has(of_name)) {
+                throw std::runtime_error("Missing INT4 tensor components for " + prefix);
+            }
+            if ((K % 256u) != 0u) {
+                throw std::runtime_error("INT4 group_size=256 requires K % 256 == 0 for " + prefix);
+            }
+            const auto& wi = st.info(wp_name);
+            const auto& sci = st.info(sc_name);
+            const auto& ofi = st.info(of_name);
+            if (wi.dtype != "U8") {
+                throw std::runtime_error("Expected U8 INT4 weight_packed for " + wp_name + ", got " + wi.dtype);
+            }
+            if (sci.dtype != "F16" || ofi.dtype != "F16") {
+                throw std::runtime_error("Expected F16 scale/offset for INT4 " + prefix + ", got " +
+                                         sci.dtype + "/" + ofi.dtype);
+            }
+            const size_t exp_w = (size_t)N * (size_t)(K / 2u);
+            const size_t n_grp = (size_t)N * (size_t)(K / 256u);
+            const size_t exp_s = n_grp * sizeof(uint16_t);
+            if (wi.nbytes != exp_w || sci.nbytes != exp_s || ofi.nbytes != exp_s) {
+                throw std::runtime_error("Unexpected INT4 byte size for " + prefix);
+            }
+            MetalNvfp4Weight w;
+            w.N = N;
+            w.K = K;
+            w.gscale = 1.0f;
+            w.is_int4 = true;
+            w.fp4 = alloc_shared(wi.nbytes);
+            st.read_into(wp_name, w.fp4.contents, wi.nbytes);
+            std::vector<uint16_t> tmp_sc(n_grp);
+            std::vector<uint16_t> tmp_off(n_grp);
+            st.read_into(sc_name, tmp_sc.data(), exp_s);
+            st.read_into(of_name, tmp_off.data(), exp_s);
+            w.sc = alloc_shared(n_grp * sizeof(uint32_t));
+            uint32_t* dst = reinterpret_cast<uint32_t*>(w.sc.contents);
+            for (size_t i = 0; i < n_grp; ++i) {
+                dst[i] = (uint32_t)tmp_sc[i] | ((uint32_t)tmp_off[i] << 16u);
+            }
+            weight_bytes_total += wi.nbytes + sci.nbytes + ofi.nbytes;
+            has_int4_weights = true;
+            ensure_int4_psos();
+            return w;
+        }
         const std::string w_name = prefix + ".weight";
         const std::string sc_name = prefix + ".weight_scale";
         const std::string gs_name = prefix + ".weight_scale_2";
@@ -1003,6 +1201,7 @@ struct MuseGlimmerModel::Impl {
             throw std::runtime_error("Unsupported weight_scale_2 dtype " + gsi.dtype + " for " + gs_name);
         }
         weight_bytes_total += wi.nbytes + sci.nbytes;
+        has_nvfp4_weights = true;
         return w;
     }
 
@@ -1041,18 +1240,20 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
-    bool has_e5_bf16_gemm() const {
-        return p_dequant_bf16 != nil && p_bf16_gemm128_sg8 != nil &&
+    bool has_e5_bf16_gemm(bool i4 = false) const {
+        id<MTLComputePipelineState> dq = i4 ? int4_psos.p_dequant_bf16 : p_dequant_bf16;
+        return dq != nil && p_bf16_gemm128_sg8 != nil &&
                p_bf16_gemm64_sg8 != nil && p_bf16_gemm32_sg4 != nil;
     }
 
-    bool has_e5_bf16_qkvg() const {
-        return p_dequant_qkvg != nil && p_bf16_qkvg128_sg8 != nil &&
+    bool has_e5_bf16_qkvg(bool i4 = false) const {
+        id<MTLComputePipelineState> dq = i4 ? int4_psos.p_dequant_qkvg : p_dequant_qkvg;
+        return dq != nil && p_bf16_qkvg128_sg8 != nil &&
                p_bf16_qkvg64_sg8 != nil && p_bf16_qkvg32_sg4 != nil;
     }
 
-    bool has_e5_bf16_swiglu_ep() const {
-        return has_e5_bf16_gemm() && p_bf16_swiglu_ep128_sg8 != nil &&
+    bool has_e5_bf16_swiglu_ep(bool i4 = false) const {
+        return has_e5_bf16_gemm(i4) && p_bf16_swiglu_ep128_sg8 != nil &&
                p_bf16_swiglu_ep64_sg8 != nil && p_bf16_swiglu_ep32_sg4 != nil;
     }
 
@@ -1182,10 +1383,22 @@ struct MuseGlimmerModel::Impl {
                        id<MTLBuffer> A, const MetalNvfp4Weight& W, id<MTLBuffer> C,
                        LinearCaller caller = LinearCaller::Other,
                        id<MTLBuffer> resident_bf16 = nil) {
+        const bool i4 = W.is_int4;
+        const bool k_ok_q = !i4 || ((W.K & 255u) == 0u);
+        id<MTLComputePipelineState> l_gemv1 = i4 ? int4_psos.p_gemv1 : p_gemv1;
+        id<MTLComputePipelineState> l_gemvm = i4 ? int4_psos.p_gemvm[M <= 8u ? M : 0u] : p_gemvm[M <= 8u ? M : 0u];
+        id<MTLComputePipelineState> l_linear_sg8 = i4 ? int4_psos.p_linear_sg8 : p_linear_sg8;
+        id<MTLComputePipelineState> l_gemm32_splitk4 = i4 ? int4_psos.p_gemm32_splitk4 : p_gemm32_splitk4;
+        id<MTLComputePipelineState> l_gemm32 = i4 ? int4_psos.p_gemm32 : p_gemm32;
+        id<MTLComputePipelineState> l_gemm64 = i4 ? int4_psos.p_gemm64 : p_gemm64;
+        id<MTLComputePipelineState> l_dequant_bf16 = i4 ? int4_psos.p_dequant_bf16 : p_dequant_bf16;
+        id<MTLComputePipelineState> l_gemm16_splitk = i4 ? int4_psos.p_gemm16_splitk : p_gemm16_splitk;
+        id<MTLComputePipelineState> l_gemm16 = i4 ? int4_psos.p_gemm16 : p_gemm16;
+        id<MTLComputePipelineState> l_gemm = i4 ? int4_psos.p_gemm : p_gemm;
         MgNvfp4GemvParams gp{M, W.N, W.K, W.gscale};
         if (M == 1u) {
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Gemv1, M);
-            [enc setComputePipelineState:p_gemv1];
+            [enc setComputePipelineState:l_gemv1];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
             [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1193,9 +1406,9 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 7u) / 8u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (M >= 2u && M <= linear_multi_m_max && M <= 8u && p_gemvm[M] != nil) {
+        } else if (M >= 2u && M <= linear_multi_m_max && M <= 8u && l_gemvm != nil) {
             if (trace_dispatch) record_linear_trace(caller, LinearPath::MultiM, M);
-            [enc setComputePipelineState:p_gemvm[M]];
+            [enc setComputePipelineState:l_gemvm];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
             [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1204,7 +1417,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 3u) / 4u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (sg8_mode != 0 && M >= 4u && M <= 8u && W.N > 0u && W.K > 0u &&
-                   (W.K & 15u) == 0u && p_linear_sg8 != nil) {
+                   (W.K & 15u) == 0u && k_ok_q && l_linear_sg8 != nil) {
             const uint32_t tg_n = (W.N + 31u) / 32u;
             uint32_t splits = choose_sg8_splits(tg_n, W.K);
             if (splits > 1u && p_splitk_reduce == nil) splits = 1u;
@@ -1214,7 +1427,7 @@ struct MuseGlimmerModel::Impl {
                 record_linear_trace(caller, splits > 1u ? LinearPath::Sg8SplitK : LinearPath::Sg8, M);
             }
             MgSg8LinearParams sp{M, W.N, W.K, W.gscale, splits, st};
-            [enc setComputePipelineState:p_linear_sg8];
+            [enc setComputePipelineState:l_linear_sg8];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
             [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1234,13 +1447,13 @@ struct MuseGlimmerModel::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
-                   W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && p_gemm32 != nil) {
+                   W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && k_ok_q && l_gemm32 != nil) {
             if (M <= kPrefillMpp32SplitkMax && W.K >= 16384u && W.N <= 8192u &&
                 (((size_t)M * (size_t)W.N) & 3u) == 0u &&
-                p_gemm32_splitk4 != nil && p_splitk4_reduce != nil) {
+                l_gemm32_splitk4 != nil && p_splitk4_reduce != nil) {
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp32SplitK, M);
                 ensure_splitk_floats(4u * (size_t)M * (size_t)W.N);
-                [enc setComputePipelineState:p_gemm32_splitk4];
+                [enc setComputePipelineState:l_gemm32_splitk4];
                 [enc setBuffer:A offset:0 atIndex:0];
                 [enc setBuffer:W.fp4 offset:0 atIndex:1];
                 [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1258,7 +1471,7 @@ struct MuseGlimmerModel::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp32, M);
-                [enc setComputePipelineState:p_gemm32];
+                [enc setComputePipelineState:l_gemm32];
                 [enc setBuffer:A offset:0 atIndex:0];
                 [enc setBuffer:W.fp4 offset:0 atIndex:1];
                 [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1268,9 +1481,9 @@ struct MuseGlimmerModel::Impl {
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
-                   W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && p_gemm64 != nil) {
+                   W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && k_ok_q && l_gemm64 != nil) {
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp64, M);
-            [enc setComputePipelineState:p_gemm64];
+            [enc setComputePipelineState:l_gemm64];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
             [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1279,7 +1492,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
-                   W.N > 0u && W.K > 0u && (W.K & 15u) == 0u && has_e5_bf16_gemm()) {
+                   W.N > 0u && W.K > 0u && (W.K & 15u) == 0u && k_ok_q && has_e5_bf16_gemm(i4)) {
             const size_t need_bytes = (size_t)W.N * (size_t)W.K * 2u;
             if (resident_bf16_active && caller == LinearCaller::TargetMlpDn &&
                 resident_bf16 != nil && resident_bf16.length >= need_bytes) {
@@ -1294,7 +1507,7 @@ struct MuseGlimmerModel::Impl {
                 }
                 ensure_w_deq_bytes(need_bytes);
                 const uint64_t nblks = (uint64_t)W.N * (uint64_t)(W.K >> 4u);
-                [enc setComputePipelineState:p_dequant_bf16];
+                [enc setComputePipelineState:l_dequant_bf16];
                 [enc setBuffer:W.fp4 offset:0 atIndex:0];
                 [enc setBuffer:W.sc offset:0 atIndex:1];
                 [enc setBuffer:d_w_deq offset:0 atIndex:2];
@@ -1303,15 +1516,15 @@ struct MuseGlimmerModel::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 encode_bf16_gemm_adaptive(enc, A, d_w_deq, C, M, W.N, W.K);
             }
-        } else if (M <= 32u && p_gemm16 != nil) {
-            if (W.K >= 16384u && W.N <= 8192u && p_gemm16_splitk != nil && p_splitk4_reduce != nil) {
+        } else if (M <= 32u && l_gemm16 != nil) {
+            if (W.K >= 16384u && W.N <= 8192u && l_gemm16_splitk != nil && p_splitk4_reduce != nil) {
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp16SplitK, M);
                 const size_t need = 4u * (size_t)M * (size_t)W.N * sizeof(float);
                 if (need > d_splitk_cap) {
                     d_splitk_buf = alloc_private(need);
                     d_splitk_cap = need;
                 }
-                [enc setComputePipelineState:p_gemm16_splitk];
+                [enc setComputePipelineState:l_gemm16_splitk];
                 [enc setBuffer:A offset:0 atIndex:0];
                 [enc setBuffer:W.fp4 offset:0 atIndex:1];
                 [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1329,7 +1542,7 @@ struct MuseGlimmerModel::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp16, M);
-                [enc setComputePipelineState:p_gemm16];
+                [enc setComputePipelineState:l_gemm16];
                 [enc setBuffer:A offset:0 atIndex:0];
                 [enc setBuffer:W.fp4 offset:0 atIndex:1];
                 [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1340,7 +1553,7 @@ struct MuseGlimmerModel::Impl {
             }
         } else if (M < 96u) {
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp32, M);
-            [enc setComputePipelineState:p_gemm32];
+            [enc setComputePipelineState:l_gemm32];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
             [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1348,7 +1561,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (M >= 256u && p_dequant_bf16 != nil && p_bf16_gemm128 != nil) {
+        } else if (M >= 256u && l_dequant_bf16 != nil && p_bf16_gemm128 != nil) {
             if (trace_dispatch) {
                 record_linear_trace(caller, LinearPath::DeqBf16Mpp128, M);
                 dequant_calls++;
@@ -1361,7 +1574,7 @@ struct MuseGlimmerModel::Impl {
                 d_w_deq_cap = need;
             }
             const uint32_t nblks = W.N * (W.K >> 4u);
-            [enc setComputePipelineState:p_dequant_bf16];
+            [enc setComputePipelineState:l_dequant_bf16];
             [enc setBuffer:W.fp4 offset:0 atIndex:0];
             [enc setBuffer:W.sc offset:0 atIndex:1];
             [enc setBuffer:d_w_deq offset:0 atIndex:2];
@@ -1378,7 +1591,7 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp128, M);
-            [enc setComputePipelineState:p_gemm];
+            [enc setComputePipelineState:l_gemm];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
             [enc setBuffer:W.sc offset:0 atIndex:2];
@@ -1391,13 +1604,30 @@ struct MuseGlimmerModel::Impl {
 
     void encode_qkvg(id<MTLComputeCommandEncoder> enc, uint32_t M,
                      const MetalLayerWeights& lw, uint32_t Qdim, uint32_t KVdim, uint32_t D) {
+        const bool i4 = lw.q_proj.is_int4;
+        const bool same_fmt = (lw.k_proj.is_int4 == i4 && lw.v_proj.is_int4 == i4 && lw.gate_proj.is_int4 == i4);
+        const bool k_ok_q = same_fmt && (!i4 || ((D & 255u) == 0u));
+        if (!k_ok_q) {
+            encode_linear(enc, M, d_norm, lw.q_proj, d_q);
+            encode_linear(enc, M, d_norm, lw.k_proj, d_k);
+            encode_linear(enc, M, d_norm, lw.v_proj, d_v);
+            encode_linear(enc, M, d_norm, lw.gate_proj, d_gate);
+            return;
+        }
+        id<MTLComputePipelineState> l_qkvg1 = i4 ? int4_psos.p_qkvg1 : p_qkvg1;
+        id<MTLComputePipelineState> l_qkvgm = i4 ? int4_psos.p_qkvgm[M <= 8u ? M : 0u] : p_qkvgm[M <= 8u ? M : 0u];
+        id<MTLComputePipelineState> l_qkvg_sg8 = i4 ? int4_psos.p_qkvg_sg8 : p_qkvg_sg8;
+        id<MTLComputePipelineState> l_qkvg32 = i4 ? int4_psos.p_qkvg32 : p_qkvg32;
+        id<MTLComputePipelineState> l_qkvg64 = i4 ? int4_psos.p_qkvg64 : p_qkvg64;
+        id<MTLComputePipelineState> l_dequant_qkvg = i4 ? int4_psos.p_dequant_qkvg : p_dequant_qkvg;
+        id<MTLComputePipelineState> l_qkvg16 = i4 ? int4_psos.p_qkvg16 : p_qkvg16;
         if (M <= 3u) {
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
                 lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
             };
             uint32_t total_N = Qdim + KVdim + KVdim + Qdim;
-            [enc setComputePipelineState:(M == 1u ? p_qkvg1 : p_qkvgm[M])];
+            [enc setComputePipelineState:(M == 1u ? l_qkvg1 : l_qkvgm)];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.q_proj.sc offset:0 atIndex:2];
@@ -1416,7 +1646,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (sg8_mode != 0 && M <= 8u && D > 0u && (D & 15u) == 0u &&
-                   (Qdim + KVdim) > 0u && p_qkvg_sg8 != nil) {
+                   (Qdim + KVdim) > 0u && l_qkvg_sg8 != nil) {
             const uint32_t tq = (Qdim + 31u) / 32u;
             const uint32_t tk = (KVdim + 31u) / 32u;
             const uint32_t tg_total = tq + tk + tk + tq;
@@ -1435,7 +1665,7 @@ struct MuseGlimmerModel::Impl {
                 lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale,
                 splits, 0u, stq, stk, stk, stq, off_q, off_k, off_v, off_g
             };
-            [enc setComputePipelineState:p_qkvg_sg8];
+            [enc setComputePipelineState:l_qkvg_sg8];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.q_proj.sc offset:0 atIndex:2];
@@ -1470,7 +1700,7 @@ struct MuseGlimmerModel::Impl {
                 encode_red(d_gate, M * Qdim, stq, off_g);
             }
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
-                   D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && p_qkvg32 != nil) {
+                   D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && l_qkvg32 != nil) {
             if (trace_dispatch) qkvg_mpp32_calls++;
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
@@ -1478,7 +1708,7 @@ struct MuseGlimmerModel::Impl {
             };
             uint32_t tgx = (Qdim + 63u) / 64u + (KVdim + 63u) / 64u +
                            (KVdim + 63u) / 64u + (Qdim + 63u) / 64u;
-            [enc setComputePipelineState:p_qkvg32];
+            [enc setComputePipelineState:l_qkvg32];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.q_proj.sc offset:0 atIndex:2];
@@ -1496,7 +1726,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(tgx, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
-                   D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && p_qkvg64 != nil) {
+                   D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && l_qkvg64 != nil) {
             if (trace_dispatch) qkvg_mpp64_calls++;
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
@@ -1504,7 +1734,7 @@ struct MuseGlimmerModel::Impl {
             };
             uint32_t tgx = (Qdim + 63u) / 64u + (KVdim + 63u) / 64u +
                            (KVdim + 63u) / 64u + (Qdim + 63u) / 64u;
-            [enc setComputePipelineState:p_qkvg64];
+            [enc setComputePipelineState:l_qkvg64];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.q_proj.sc offset:0 atIndex:2];
@@ -1522,7 +1752,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(tgx, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
-                   D > 0u && Qdim > 0u && KVdim > 0u && (D & 15u) == 0u && has_e5_bf16_qkvg()) {
+                   D > 0u && Qdim > 0u && KVdim > 0u && (D & 15u) == 0u && has_e5_bf16_qkvg(i4)) {
             if (trace_dispatch) {
                 qkvg_deq_sg8_calls++;
                 dequant_calls++;
@@ -1535,7 +1765,7 @@ struct MuseGlimmerModel::Impl {
                 M, D, Qdim, KVdim, KVdim, Qdim, 0u, 0u,
                 lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
             };
-            [enc setComputePipelineState:p_dequant_qkvg];
+            [enc setComputePipelineState:l_dequant_qkvg];
             [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:0];
             [enc setBuffer:lw.q_proj.sc offset:0 atIndex:1];
             [enc setBuffer:lw.k_proj.fp4 offset:0 atIndex:2];
@@ -1549,13 +1779,13 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             encode_bf16_qkvg_adaptive(enc, M, Qdim, KVdim, D, lw);
-        } else if (M <= 32u && p_qkvg16 != nil) {
+        } else if (M <= 32u && l_qkvg16 != nil) {
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
                 lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
             };
             uint32_t total_N = Qdim + KVdim + KVdim + Qdim;
-            [enc setComputePipelineState:p_qkvg16];
+            [enc setComputePipelineState:l_qkvg16];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.q_proj.sc offset:0 atIndex:2];
@@ -1580,7 +1810,17 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
-    id<MTLComputePipelineState> gate_up_sg8_pso_for(MgGateUpSg8Mode m) const {
+    id<MTLComputePipelineState> gate_up_sg8_pso_for(MgGateUpSg8Mode m, bool is_int4 = false) const {
+        if (is_int4) {
+            switch (m) {
+                case MgGateUpSg8Mode::OnePlane: return int4_psos.p_gate_up_sg8;
+                case MgGateUpSg8Mode::TwoPlane: return int4_psos.p_gate_up_sg8_2p;
+                case MgGateUpSg8Mode::K128: return int4_psos.p_gate_up_sg8_k128;
+                case MgGateUpSg8Mode::Dbuf: return int4_psos.p_gate_up_sg8_dbuf;
+                case MgGateUpSg8Mode::SgLocal: return int4_psos.p_gate_up_sg8_sglocal;
+                default: return nil;
+            }
+        }
         switch (m) {
             case MgGateUpSg8Mode::OnePlane: return p_gate_up_sg8;
             case MgGateUpSg8Mode::TwoPlane: return p_gate_up_sg8_2p;
@@ -1591,23 +1831,46 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
-    MgGateUpSg8Mode resolve_gate_up_sg8_variant() const {
+    MgGateUpSg8Mode resolve_gate_up_sg8_variant(bool is_int4 = false) const {
         if (sg8_mode == 0 || gate_up_sg8_mode == MgGateUpSg8Mode::Off) {
             return MgGateUpSg8Mode::Off;
         }
         MgGateUpSg8Mode want = (gate_up_sg8_mode == MgGateUpSg8Mode::Auto)
             ? MgGateUpSg8Mode::OnePlane
             : gate_up_sg8_mode;
-        if (gate_up_sg8_pso_for(want) != nil) return want;
-        if (p_gate_up_sg8 != nil) return MgGateUpSg8Mode::OnePlane;
+        if (gate_up_sg8_pso_for(want, is_int4) != nil) return want;
+        id<MTLComputePipelineState> fallback = is_int4 ? int4_psos.p_gate_up_sg8 : p_gate_up_sg8;
+        if (fallback != nil) return MgGateUpSg8Mode::OnePlane;
         return MgGateUpSg8Mode::Off;
     }
 
     void encode_gate_up(id<MTLComputeCommandEncoder> enc, uint32_t M,
                         const MetalLayerWeights& lw, uint32_t I, uint32_t D) {
+        const bool i4 = lw.mlp_gate_proj.is_int4;
+        const bool k_ok_q = (lw.mlp_up_proj.is_int4 == i4) && (!i4 || ((D & 255u) == 0u));
+        if (!k_ok_q) {
+            encode_linear(enc, M, d_norm, lw.mlp_gate_proj, d_mlp_gate);
+            encode_linear(enc, M, d_norm, lw.mlp_up_proj, d_mlp_up);
+            MgSwigluParams sp{M * I};
+            [enc setComputePipelineState:p_swiglu];
+            [enc setBuffer:d_mlp_gate offset:0 atIndex:0];
+            [enc setBuffer:d_mlp_up offset:0 atIndex:1];
+            [enc setBuffer:d_mlp_act offset:0 atIndex:2];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+            uint32_t n4 = (M * I + 3u) / 4u;
+            [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
+        id<MTLComputePipelineState> l_gu1 = i4 ? int4_psos.p_gu1 : p_gu1;
+        id<MTLComputePipelineState> l_gum = i4 ? int4_psos.p_gum[M <= 8u ? M : 0u] : p_gum[M <= 8u ? M : 0u];
+        id<MTLComputePipelineState> l_gate_up32 = i4 ? int4_psos.p_gate_up32 : p_gate_up32;
+        id<MTLComputePipelineState> l_gate_up64 = i4 ? int4_psos.p_gate_up64 : p_gate_up64;
+        id<MTLComputePipelineState> l_dequant_bf16 = i4 ? int4_psos.p_dequant_bf16 : p_dequant_bf16;
+        id<MTLComputePipelineState> l_gate_up16 = i4 ? int4_psos.p_gate_up16 : p_gate_up16;
         if (M <= 3u) {
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
-            [enc setComputePipelineState:(M == 1u ? p_gu1 : p_gum[M])];
+            [enc setComputePipelineState:(M == 1u ? l_gu1 : l_gum)];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
@@ -1617,14 +1880,14 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 3u) / 4u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (const MgGateUpSg8Mode sg8_var = resolve_gate_up_sg8_variant();
+        } else if (const MgGateUpSg8Mode sg8_var = resolve_gate_up_sg8_variant(i4);
                    sg8_var != MgGateUpSg8Mode::Off && M <= 8u && I > 0u && D > 0u && (D & 15u) == 0u) {
             if (trace_dispatch) {
                 gate_up_sg8_calls++;
                 gate_up_sg8_variant_calls[(size_t)sg8_var]++;
             }
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
-            [enc setComputePipelineState:gate_up_sg8_pso_for(sg8_var)];
+            [enc setComputePipelineState:gate_up_sg8_pso_for(sg8_var, i4)];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
@@ -1635,10 +1898,10 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
-                   I > 0u && D > 0u && (D & 63u) == 0u && p_gate_up32 != nil) {
+                   I > 0u && D > 0u && (D & 63u) == 0u && l_gate_up32 != nil) {
             if (trace_dispatch) gate_up_mpp32_calls++;
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
-            [enc setComputePipelineState:p_gate_up32];
+            [enc setComputePipelineState:l_gate_up32];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
@@ -1649,10 +1912,10 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((I + 63u) / 64u, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
-                   I > 0u && D > 0u && (D & 63u) == 0u && p_gate_up64 != nil) {
+                   I > 0u && D > 0u && (D & 63u) == 0u && l_gate_up64 != nil) {
             if (trace_dispatch) gate_up_mpp64_calls++;
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
-            [enc setComputePipelineState:p_gate_up64];
+            [enc setComputePipelineState:l_gate_up64];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
@@ -1663,7 +1926,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((I + 63u) / 64u, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
-                   I > 0u && D > 0u && (D & 15u) == 0u && has_e5_bf16_swiglu_ep()) {
+                   I > 0u && D > 0u && (D & 15u) == 0u && has_e5_bf16_swiglu_ep(i4)) {
             const size_t need_bytes = (size_t)I * (size_t)D * 2u;
             if (resident_bf16_active && lw.ffn_bf16_ready() &&
                 lw.mlp_gate_bf16.length >= need_bytes && lw.mlp_up_bf16.length >= need_bytes) {
@@ -1679,7 +1942,7 @@ struct MuseGlimmerModel::Impl {
                 ensure_w_deq_bytes(need_bytes);
                 const uint64_t nblks = (uint64_t)I * (uint64_t)(D >> 4u);
                 MgNvfp4GemvParams gp_g{M, I, D, lw.mlp_gate_proj.gscale};
-                [enc setComputePipelineState:p_dequant_bf16];
+                [enc setComputePipelineState:l_dequant_bf16];
                 [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:0];
                 [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:1];
                 [enc setBuffer:d_w_deq offset:0 atIndex:2];
@@ -1689,7 +1952,7 @@ struct MuseGlimmerModel::Impl {
                 encode_bf16_gemm_adaptive(enc, d_norm, d_w_deq, d_mlp_gate, M, I, D);
 
                 MgNvfp4GemvParams gp_u{M, I, D, lw.mlp_up_proj.gscale};
-                [enc setComputePipelineState:p_dequant_bf16];
+                [enc setComputePipelineState:l_dequant_bf16];
                 [enc setBuffer:lw.mlp_up_proj.fp4 offset:0 atIndex:0];
                 [enc setBuffer:lw.mlp_up_proj.sc offset:0 atIndex:1];
                 [enc setBuffer:d_w_deq offset:0 atIndex:2];
@@ -1698,9 +1961,9 @@ struct MuseGlimmerModel::Impl {
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 encode_bf16_swiglu_ep_adaptive(enc, d_norm, d_w_deq, d_mlp_gate, d_mlp_act, M, I, D);
             }
-        } else if (M <= 32u && p_gate_up16 != nil) {
+        } else if (M <= 32u && l_gate_up16 != nil) {
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
-            [enc setComputePipelineState:p_gate_up16];
+            [enc setComputePipelineState:l_gate_up16];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
@@ -1753,13 +2016,18 @@ struct MuseGlimmerModel::Impl {
                             float out_mult_override = -1.0f, float softcap_override = -1.0f) {
         const uint32_t V = (uint32_t)cfg.vocab_size;
         const uint32_t D = (uint32_t)cfg.hidden_size;
+        const bool i4 = lm_head.is_int4;
+        const bool k_ok_q = !i4 || ((D & 255u) == 0u);
         const float om = (out_mult_override >= 0.0f) ? out_mult_override : cfg.output_multiplier;
         const float sc = (softcap_override >= 0.0f) ? softcap_override : logit_softcap;
+        id<MTLComputePipelineState> l_lm_sg8 = i4 ? int4_psos.p_lm_sg8 : p_lm_sg8;
+        id<MTLComputePipelineState> l_lm_mpp32 = i4 ? int4_psos.p_lm_mpp32 : p_lm_mpp32;
+        id<MTLComputePipelineState> l_lm1 = i4 ? int4_psos.p_lm1 : p_lm1;
         if (sg8_mode != 0 && n_logits >= 4u && n_logits <= 8u && V > 0u && D > 0u &&
-            (D & 15u) == 0u && p_lm_sg8 != nil) {
+            (D & 15u) == 0u && k_ok_q && l_lm_sg8 != nil) {
             if (trace_dispatch) lm_head_sg8_calls++;
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
-            [enc setComputePipelineState:p_lm_sg8];
+            [enc setComputePipelineState:l_lm_sg8];
             [enc setBuffer:x_buf offset:0 atIndex:0];
             [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
             [enc setBuffer:lm_head.sc offset:0 atIndex:2];
@@ -1771,7 +2039,7 @@ struct MuseGlimmerModel::Impl {
         }
         if (n_logits >= 4u) {
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
-            [enc setComputePipelineState:p_lm_mpp32];
+            [enc setComputePipelineState:l_lm_mpp32];
             [enc setBuffer:x_buf offset:0 atIndex:0];
             [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
             [enc setBuffer:lm_head.sc offset:0 atIndex:2];
@@ -1785,7 +2053,7 @@ struct MuseGlimmerModel::Impl {
         while (off < n_logits) {
             uint32_t bm = std::min<uint32_t>(8u, n_logits - off);
             MgLmHeadParams lp{bm, V, D, lm_head.gscale, om, sc};
-            [enc setComputePipelineState:(bm == 1u ? p_lm1 : p_lmm[bm])];
+            [enc setComputePipelineState:(bm == 1u ? l_lm1 : (i4 ? int4_psos.p_lmm[bm] : p_lmm[bm]))];
             [enc setBuffer:x_buf offset:(size_t)off * (size_t)D * 2u atIndex:0];
             [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
             [enc setBuffer:lm_head.sc offset:0 atIndex:2];
@@ -2116,6 +2384,8 @@ struct MuseGlimmerModel::Impl {
         p_attn_gqa_devq64 = nil;
         p_attn_gqa_reduce = nil;
         p_df2_select_top16 = nil;
+        int4_psos = {};
+        int4_psos_ready = false;
         for (auto& s : test_saved_e5_pso) s = nil;
         for (auto& s : test_saved_e6_pso) s = nil;
         d_attn_part_ml = nil;
@@ -2196,6 +2466,7 @@ struct MuseGlimmerModel::Impl {
                                : "on";
         d.kv_only_prefill = mg_kv_only_prefill_mode_name(kv_only_prefill_mode);
         d.resident_bf16 = resident_bf16_active ? "ffn" : "off";
+        d.quant_format = quant_format_name();
         d.pso_summary = pso_summary_str;
         d.fallback_reason = last_fallback_reason;
         d.dequant_calls = dequant_calls;
@@ -2357,7 +2628,7 @@ struct MuseGlimmerModel::Impl {
         for (uint32_t i = 1u; i < B; ++i) tids[i] = df2_mask_id;
 
         MgEmbedParams ep{B, D, (uint32_t)cfg.vocab_size, embed_tokens.gscale, -1.0f};
-        [enc setComputePipelineState:p_embed];
+        [enc setComputePipelineState:(embed_tokens.is_int4 ? int4_psos.p_embed : p_embed)];
         [enc setBuffer:df2_tok_ids offset:0 atIndex:0];
         [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
         [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
@@ -2515,7 +2786,7 @@ struct MuseGlimmerModel::Impl {
         const uint32_t V = (uint32_t)cfg.vocab_size;
 
                 MgEmbedParams ep{T, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
-                [enc setComputePipelineState:p_embed];
+                [enc setComputePipelineState:(embed_tokens.is_int4 ? int4_psos.p_embed : p_embed)];
                 [enc setBuffer:d_tokens offset:0 atIndex:0];
                 [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
                 [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
@@ -2672,7 +2943,7 @@ struct MuseGlimmerModel::Impl {
 
         run_timed(prof.embed_ms, [&](id<MTLComputeCommandEncoder> enc) {
             MgEmbedParams ep{T, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
-            [enc setComputePipelineState:p_embed];
+            [enc setComputePipelineState:(embed_tokens.is_int4 ? int4_psos.p_embed : p_embed)];
             [enc setBuffer:d_tokens offset:0 atIndex:0];
             [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
             [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
@@ -2809,7 +3080,7 @@ struct MuseGlimmerModel::Impl {
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
             MgEmbedParams ep{B, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
-            [enc setComputePipelineState:p_embed];
+            [enc setComputePipelineState:(embed_tokens.is_int4 ? int4_psos.p_embed : p_embed)];
             [enc setBuffer:d_tokens offset:0 atIndex:0];
             [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
             [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
@@ -3352,7 +3623,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     }
 
     st.open(model_dir);
-    const std::string lm_prefix = st.has("model.language_model.embed_tokens.weight")
+    const std::string lm_prefix = (st.has("model.language_model.embed_tokens.weight") ||
+                                   st.has("model.language_model.embed_tokens.weight_packed"))
                                       ? "model.language_model"
                                       : "model";
 
@@ -3730,7 +4002,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                                 return false;
                             }
                             MgNvfp4GemvParams gp{1u, w.N, w.K, w.gscale};
-                            [enc setComputePipelineState:impl_->p_dequant_bf16];
+                            [enc setComputePipelineState:(w.is_int4 ? impl_->int4_psos.p_dequant_bf16 : impl_->p_dequant_bf16)];
                             [enc setBuffer:w.fp4 offset:0 atIndex:0];
                             [enc setBuffer:w.sc offset:0 atIndex:1];
                             [enc setBuffer:dst offset:0 atIndex:2];
@@ -4757,7 +5029,7 @@ void MuseGlimmerModel::draft_tokens(
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
         MgEmbedParams ep{B, D, (uint32_t)cfg.vocab_size, impl_->embed_tokens.gscale, -1.0f};
-        [enc setComputePipelineState:impl_->p_embed];
+        [enc setComputePipelineState:(impl_->embed_tokens.is_int4 ? impl_->int4_psos.p_embed : impl_->p_embed)];
         [enc setBuffer:impl_->df2_tok_ids offset:0 atIndex:0];
         [enc setBuffer:impl_->embed_tokens.fp4 offset:0 atIndex:1];
         [enc setBuffer:impl_->embed_tokens.sc offset:0 atIndex:2];
@@ -5568,6 +5840,8 @@ bool verify_resident_bf16_layer_bits(MuseGlimmerModel& m, int layer_idx, uint64_
     if (!lw.ffn_bf16_ready() || impl->p_dequant_bf16 == nil) return false;
     auto check_one = [&](const MetalNvfp4Weight& w, id<MTLBuffer> res_buf) -> bool {
         if (!res_buf || w.N == 0u || w.K == 0u || (w.K & 15u) != 0u) return false;
+        id<MTLComputePipelineState> dq_pso = w.is_int4 ? impl->int4_psos.p_dequant_bf16 : impl->p_dequant_bf16;
+        if (dq_pso == nil) return false;
         const size_t n_elems = (size_t)w.N * (size_t)w.K;
         const size_t n_bytes = n_elems * 2u;
         if (res_buf.length < n_bytes) return false;
@@ -5578,7 +5852,7 @@ bool verify_resident_bf16_layer_bits(MuseGlimmerModel& m, int layer_idx, uint64_
             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
             MgNvfp4GemvParams gp{1u, w.N, w.K, w.gscale};
             const uint64_t nblks = (uint64_t)w.N * (uint64_t)(w.K >> 4u);
-            [enc setComputePipelineState:impl->p_dequant_bf16];
+            [enc setComputePipelineState:dq_pso];
             [enc setBuffer:w.fp4 offset:0 atIndex:0];
             [enc setBuffer:w.sc offset:0 atIndex:1];
             [enc setBuffer:ref_buf offset:0 atIndex:2];
@@ -5872,6 +6146,83 @@ void run_attn_t1_gqa16_probe(MuseGlimmerModel& m, uint32_t start_pos, uint32_t k
         }
         std::memcpy(h_out, bOut.contents, o_elems * 2u);
     }
+}
+
+void run_int4_dequant_probe(MuseGlimmerModel& m, uint32_t N, uint32_t K,
+                            const uint8_t* h_packed, const uint32_t* h_sc_off_h2,
+                            uint16_t* h_out_bf16) {
+    auto* impl = MgTestAccess::impl(m);
+    impl->ensure_int4_psos();
+    @autoreleasepool {
+        const size_t w_bytes = (size_t)N * (size_t)(K / 2u);
+        const size_t s_bytes = (size_t)N * (size_t)(K / 256u) * sizeof(uint32_t);
+        const size_t o_bytes = (size_t)N * (size_t)K * sizeof(uint16_t);
+        id<MTLBuffer> bW = impl->alloc_shared(w_bytes);
+        id<MTLBuffer> bS = impl->alloc_shared(s_bytes);
+        id<MTLBuffer> bO = impl->alloc_shared(o_bytes);
+        std::memcpy(bW.contents, h_packed, w_bytes);
+        std::memcpy(bS.contents, h_sc_off_h2, s_bytes);
+        MgNvfp4GemvParams gp{1u, N, K, 1.0f};
+        const uint64_t nblks = (uint64_t)N * (uint64_t)(K >> 4u);
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:impl->int4_psos.p_dequant_bf16];
+        [enc setBuffer:bW offset:0 atIndex:0];
+        [enc setBuffer:bS offset:0 atIndex:1];
+        [enc setBuffer:bO offset:0 atIndex:2];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error("INT4 dequant probe failed");
+        }
+        std::memcpy(h_out_bf16, bO.contents, o_bytes);
+    }
+}
+
+int run_int4_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
+                          const uint16_t* h_x, const uint8_t* h_packed, const uint32_t* h_sc_off_h2,
+                          uint16_t* h_y, uint32_t guard_elems, uint16_t canary) {
+    auto* impl = MgTestAccess::impl(m);
+    impl->ensure_int4_psos();
+    begin_silent_trace(m);
+    @autoreleasepool {
+        const size_t x_bytes = (size_t)M * (size_t)K * 2u;
+        const size_t w_bytes = (size_t)N * (size_t)(K / 2u);
+        const size_t s_bytes = (size_t)N * (size_t)(K / 256u) * sizeof(uint32_t);
+        const size_t y_elems = (size_t)M * (size_t)N + (size_t)guard_elems;
+        id<MTLBuffer> bA = impl->alloc_shared(x_bytes);
+        id<MTLBuffer> bW = impl->alloc_shared(w_bytes);
+        id<MTLBuffer> bS = impl->alloc_shared(s_bytes);
+        id<MTLBuffer> bC = impl->alloc_shared(y_elems * 2u);
+        std::memcpy(bA.contents, h_x, x_bytes);
+        std::memcpy(bW.contents, h_packed, w_bytes);
+        std::memcpy(bS.contents, h_sc_off_h2, s_bytes);
+        std::fill_n((uint16_t*)bC.contents, y_elems, canary);
+        MetalNvfp4Weight w{bW, bS, N, K, 1.0f, true};
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        impl->encode_linear(enc, M, bA, w, bC);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error(std::string("INT4 linear probe failed: ") +
+                                     (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+        }
+        std::memcpy(h_y, bC.contents, y_elems * 2u);
+    }
+    DispatchSnapshot snap = read_trace(m);
+    int picked = -1;
+    uint64_t total = 0;
+    for (int p = 0; p < 12; ++p) {
+        total += snap.linear_by_path[p];
+        if (snap.linear_by_path[p] == 1u) picked = p;
+    }
+    return (total == 1u) ? picked : -1;
 }
 
 } // namespace mg_test_internal
