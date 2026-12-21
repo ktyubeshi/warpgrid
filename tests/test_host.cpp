@@ -27608,6 +27608,17 @@ int main(int argc, char** argv) {
         dc.observe(cur, cur, cur, cur + 1, 35.0, 7, cm, 1024);
         EXPECT_EQ(dc.select_draft_k(7, 100, 100, 16, 15), 7);
     });
+
+    run_test("muse_glimmer_e14_gpu_df2_verify_env", []() {
+        for (const char* s : {(const char*)nullptr, "", "auto"}) {
+            auto r = ink::muse_glimmer_parse_gpu_df2_verify_env(s);
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgGpuDf2VerifyMode::Auto);
+        }
+        EXPECT_EQ(ink::muse_glimmer_parse_gpu_df2_verify_env("off").mode, (int)ink::MgGpuDf2VerifyMode::Off);
+        EXPECT_EQ(ink::muse_glimmer_parse_gpu_df2_verify_env("selector").mode, (int)ink::MgGpuDf2VerifyMode::Selector);
+        EXPECT_EQ(ink::muse_glimmer_parse_gpu_df2_verify_env("chained").mode, (int)ink::MgGpuDf2VerifyMode::Chained);
+        EXPECT_TRUE(!ink::muse_glimmer_parse_gpu_df2_verify_env("bogus").valid);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

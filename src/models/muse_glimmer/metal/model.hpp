@@ -76,6 +76,8 @@ public:
         uint64_t kv_only_chunks = 0;
         uint64_t last_layer_kv_stop_chunks = 0;
         uint64_t last_layer_kv_proj_chunks = 0;
+        uint64_t df2_gpu_selector_calls = 0;
+        uint64_t df2_chained_round_calls = 0;
         uint32_t splits_req_min = 0;
         uint32_t splits_req_max = 0;
         uint32_t splits_act_min = 0;
@@ -147,6 +149,9 @@ public:
                             DraftTokenDist* h_out_q = nullptr);
 
     void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0);
+    bool draft_and_verify_greedy_round(int32_t anchor_tok, int start_pos, int k,
+                                       int32_t* h_out_drafts, int32_t* h_out_verify,
+                                       int slot_id = 0);
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, int32_t* h_out_tokens);

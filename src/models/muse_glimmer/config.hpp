@@ -1123,4 +1123,46 @@ struct MgM3DraftLengthController {
     }
 };
 
+
+enum class MgGpuDf2VerifyMode : int8_t {
+    Auto = -1,
+    Off = 0,
+    Selector = 1,
+    Chained = 2
+};
+
+inline const char* mg_gpu_df2_verify_mode_name(MgGpuDf2VerifyMode m) {
+    switch (m) {
+        case MgGpuDf2VerifyMode::Auto: return "auto";
+        case MgGpuDf2VerifyMode::Off: return "off";
+        case MgGpuDf2VerifyMode::Selector: return "selector";
+        case MgGpuDf2VerifyMode::Chained: return "chained";
+    }
+    return "off";
+}
+
+inline MgEnvParseResult muse_glimmer_parse_gpu_df2_verify_env(const char* ev) {
+    MgEnvParseResult r{(int)MgGpuDf2VerifyMode::Auto, true, false};
+    if (!ev || ev[0] == '\0' || std::strcmp(ev, "auto") == 0) {
+        r.mode = (int)MgGpuDf2VerifyMode::Auto;
+        return r;
+    }
+    if (std::strcmp(ev, "off") == 0 || std::strcmp(ev, "0") == 0 || std::strcmp(ev, "false") == 0) {
+        r.mode = (int)MgGpuDf2VerifyMode::Off;
+        return r;
+    }
+    if (std::strcmp(ev, "selector") == 0 || std::strcmp(ev, "1") == 0) {
+        r.mode = (int)MgGpuDf2VerifyMode::Selector;
+        return r;
+    }
+    if (std::strcmp(ev, "chained") == 0 || std::strcmp(ev, "on") == 0 || std::strcmp(ev, "2") == 0 ||
+        std::strcmp(ev, "true") == 0) {
+        r.mode = (int)MgGpuDf2VerifyMode::Chained;
+        return r;
+    }
+    r.mode = (int)MgGpuDf2VerifyMode::Auto;
+    r.valid = false;
+    return r;
+}
+
 }

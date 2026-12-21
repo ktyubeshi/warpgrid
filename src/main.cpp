@@ -3103,6 +3103,8 @@ int main(int argc, char** argv) {
                    << ",\"blit_calls\":" << d.blit_calls
                    << ",\"blit_bytes\":" << d.blit_bytes
                    << ",\"wait_count\":" << d.wait_count
+                   << ",\"df2_gpu_selector_calls\":" << d.df2_gpu_selector_calls
+                   << ",\"df2_chained_round_calls\":" << d.df2_chained_round_calls
                    << ",\"gpu_cb_ms\":" << d.gpu_cb_ms
                    << ",\"attn_gqa_sram32\":" << d.attn_gqa_sram32
                    << ",\"attn_gqa_devq64\":" << d.attn_gqa_devq64
@@ -3288,33 +3290,48 @@ int main(int argc, char** argv) {
                                 if (cur_dk <= 0) break;
                                 auto tr0 = std::chrono::steady_clock::now();
                                 int nd = 0;
-                                if (mgmodel.df2.loaded && use_vcap) {
-                                    mgmodel.draft_tokens(next_tok, pos, cur_dk, drafts.data(), 0, nullptr, q_dists.data());
-                                    nd = std::min(cur_dk, std::max(1, mgmodel.df2.block_size - 1));
-                                } else {
-                                    nd = mgmodel.try_draft_tokens(next_tok, pos, cur_dk, drafts.data(), 0);
+                                int vk = 0;
+                                double draft_ms = 0.0;
+                                double verify_ms = 0.0;
+                                bool did_chained = false;
+                                if (!use_vcap && mgmodel.df2.loaded && cur_dk >= 1 && cur_dk <= (int)drafts.size()) {
+                                    if (mgmodel.draft_and_verify_greedy_round(next_tok, pos, cur_dk, drafts.data(), vout.data(), 0)) {
+                                        nd = cur_dk;
+                                        vk = cur_dk;
+                                        did_chained = true;
+                                        auto tr_c = std::chrono::steady_clock::now();
+                                        verify_ms = std::chrono::duration<double, std::milli>(tr_c - tr0).count();
+                                    }
                                 }
-                                auto tr_d1 = std::chrono::steady_clock::now();
-                                const double draft_ms = std::chrono::duration<double, std::milli>(tr_d1 - tr0).count();
-                                if (nd <= 0) {
-                                    next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
-                                    mgmodel.commit_dspark_context(1, pos, 0, 0);
-                                    pos += 1;
-                                    gen_ids.push_back(next_tok);
-                                    ++gen_steps;
-                                    continue;
+                                if (!did_chained) {
+                                    if (mgmodel.df2.loaded && use_vcap) {
+                                        mgmodel.draft_tokens(next_tok, pos, cur_dk, drafts.data(), 0, nullptr, q_dists.data());
+                                        nd = std::min(cur_dk, std::max(1, mgmodel.df2.block_size - 1));
+                                    } else {
+                                        nd = mgmodel.try_draft_tokens(next_tok, pos, cur_dk, drafts.data(), 0);
+                                    }
+                                    auto tr_d1 = std::chrono::steady_clock::now();
+                                    draft_ms = std::chrono::duration<double, std::milli>(tr_d1 - tr0).count();
+                                    if (nd <= 0) {
+                                        next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                                        mgmodel.commit_dspark_context(1, pos, 0, 0);
+                                        pos += 1;
+                                        gen_ids.push_back(next_tok);
+                                        ++gen_steps;
+                                        continue;
+                                    }
+                                    vk = nd;
+                                    if (mgmodel.df2.loaded && use_vcap && nd > 1) {
+                                        for (int i = 0; i < nd; ++i) confs[(size_t)i] = q_dists[(size_t)i].pre_conf;
+                                        vk = ink::mg_m3_select_verify_k(nd, rem_out, ctx_rem, confs.data(), pos, m3_cost);
+                                    }
+                                    vin[0] = next_tok;
+                                    for (int i = 0; i < vk; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                                    auto tr_v0 = std::chrono::steady_clock::now();
+                                    mgmodel.forward_verify_greedy(vin.data(), vk + 1, pos, vout.data(), 0);
+                                    auto tr_v1 = std::chrono::steady_clock::now();
+                                    verify_ms = std::chrono::duration<double, std::milli>(tr_v1 - tr_v0).count();
                                 }
-                                int vk = nd;
-                                if (mgmodel.df2.loaded && use_vcap && nd > 1) {
-                                    for (int i = 0; i < nd; ++i) confs[(size_t)i] = q_dists[(size_t)i].pre_conf;
-                                    vk = ink::mg_m3_select_verify_k(nd, rem_out, ctx_rem, confs.data(), pos, m3_cost);
-                                }
-                                vin[0] = next_tok;
-                                for (int i = 0; i < vk; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
-                                auto tr_v0 = std::chrono::steady_clock::now();
-                                mgmodel.forward_verify_greedy(vin.data(), vk + 1, pos, vout.data(), 0);
-                                auto tr_v1 = std::chrono::steady_clock::now();
-                                const double verify_ms = std::chrono::duration<double, std::milli>(tr_v1 - tr_v0).count();
                                 int acc = 0;
                                 while (acc < vk && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
                                 int emitted_kv = acc + 1;

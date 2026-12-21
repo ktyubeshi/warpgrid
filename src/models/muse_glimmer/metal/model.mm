@@ -187,6 +187,15 @@ struct MgAttnGqaParams {
 };
 static_assert(sizeof(MgAttnGqaParams) == 56, "MgAttnGqaParams layout");
 
+struct MgDf2SelectParams {
+    uint32_t nd;
+    uint32_t sel_rank;
+    uint32_t vocab_size;
+    int32_t anchor_tok;
+    uint32_t write_verify_tokens;
+};
+static_assert(sizeof(MgDf2SelectParams) == 20, "MgDf2SelectParams layout");
+
 struct MgSg8LinearParams {
     uint32_t M;
     uint32_t N;
@@ -383,6 +392,7 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_df2_attn = nil;
     id<MTLComputePipelineState> p_df2_topk16_split = nil;
     id<MTLComputePipelineState> p_df2_topk16_merge = nil;
+    id<MTLComputePipelineState> p_df2_select_top16 = nil;
 
     MetalNvfp4Weight embed_tokens;
     MetalNvfp4Weight lm_head;
@@ -470,6 +480,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLBuffer> df2_part_i = nil;
     id<MTLBuffer> df2_top_v = nil;
     id<MTLBuffer> df2_top_i = nil;
+    id<MTLBuffer> df2_sel_drafts = nil;
+    id<MTLBuffer> df2_sel_pre_conf = nil;
 
     struct StageProfile {
         double embed_ms = 0.0;
@@ -551,6 +563,7 @@ struct MuseGlimmerModel::Impl {
     int prefix_blit_coalesce_mode = -1;
     bool prefix_blit_coalesce_enabled = false;
     int kv_only_prefill_mode = -1;
+    MgGpuDf2VerifyMode gpu_df2_verify_mode = MgGpuDf2VerifyMode::Auto;
     bool trace_dispatch = false;
     bool trace_printed = false;
     std::vector<int> full_layer_ids;
@@ -614,6 +627,8 @@ struct MuseGlimmerModel::Impl {
     uint64_t blit_calls = 0;
     uint64_t blit_bytes = 0;
     uint64_t wait_count = 0;
+    uint64_t df2_gpu_selector_calls = 0;
+    uint64_t df2_chained_round_calls = 0;
     double gpu_cb_ms = 0.0;
     bool saved_trace_dispatch = false;
     bool bench_trial_active = false;
@@ -680,6 +695,8 @@ struct MuseGlimmerModel::Impl {
         blit_calls = 0;
         blit_bytes = 0;
         wait_count = 0;
+        df2_gpu_selector_calls = 0;
+        df2_chained_round_calls = 0;
         gpu_cb_ms = 0.0;
         verify_calls = 0;
         std::memset(verify_L_hist, 0, sizeof(verify_L_hist));
@@ -2021,6 +2038,7 @@ struct MuseGlimmerModel::Impl {
         p_attn_gqa_sram32 = nil;
         p_attn_gqa_devq64 = nil;
         p_attn_gqa_reduce = nil;
+        p_df2_select_top16 = nil;
         for (auto& s : test_saved_e5_pso) s = nil;
         for (auto& s : test_saved_e6_pso) s = nil;
         d_attn_part_ml = nil;
@@ -2104,6 +2122,8 @@ struct MuseGlimmerModel::Impl {
         d.blit_calls = blit_calls;
         d.blit_bytes = blit_bytes;
         d.wait_count = wait_count;
+        d.df2_gpu_selector_calls = df2_gpu_selector_calls;
+        d.df2_chained_round_calls = df2_chained_round_calls;
         d.gpu_cb_ms = gpu_cb_ms;
         d.attn_gqa_sram32 = attn_gqa_sram32_calls;
         d.attn_gqa_devq64 = attn_gqa_devq64_calls;
@@ -2172,13 +2192,182 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
-    void run_forward_single_slot(const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
-                                 uint32_t slot_id, MgOutputNeed need, bool do_prof,
-                                 uint32_t aux_row_offset = 0u) {
+
+    int encode_df2_draft_to_topk(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
+                                 int32_t anchor_tok, int anchor_pos, int num_draft, int slot_id) {
+        const uint32_t B = (uint32_t)std::min(num_draft + 1, df2_block);
+        const int nd = (int)B - 1;
+        const uint32_t D = (uint32_t)df2_hidden;
+        const uint32_t I = (uint32_t)df2_inter;
+        const uint32_t kv_dim = (uint32_t)(df2_kv_heads * df2_head_dim);
+        const uint32_t dyn_dim = 4u * (D / (uint32_t)df2_group_size);
+        const size_t slot_kv_off = (size_t)slot_id * (size_t)df2_kv_cap * (size_t)kv_dim * 2u;
+
+        int32_t* tids = reinterpret_cast<int32_t*>(df2_tok_ids.contents);
+        tids[0] = anchor_tok;
+        for (uint32_t i = 1u; i < B; ++i) tids[i] = df2_mask_id;
+
+        MgEmbedParams ep{B, D, (uint32_t)cfg.vocab_size, embed_tokens.gscale, -1.0f};
+        [enc setComputePipelineState:p_embed];
+        [enc setBuffer:df2_tok_ids offset:0 atIndex:0];
+        [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
+        [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
+        [enc setBuffer:df2_res offset:0 atIndex:3];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        Df2RmsParams erp{B, D, df2_eps};
+        for (int i = 0; i < df2_num_layers; ++i) {
+            const auto& dlw = df2_layers[(size_t)i];
+            [enc setComputePipelineState:p_df2_rmsnorm];
+            [enc setBuffer:df2_res offset:0 atIndex:0];
+            [enc setBuffer:dlw.input_ln offset:0 atIndex:1];
+            [enc setBuffer:df2_x offset:0 atIndex:2];
+            [enc setBytes:&erp length:sizeof(erp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_bf16_linear(enc, df2_x, dlw.attn_conv_proj, df2_dyn, B, dyn_dim, D);
+            Df2ConvParams cv0{B, D, (uint32_t)df2_group_size, 0u};
+            [enc setComputePipelineState:p_df2_conv];
+            [enc setBuffer:df2_x offset:0 atIndex:0];
+            [enc setBuffer:dlw.attn_conv_base offset:0 atIndex:1];
+            [enc setBuffer:df2_dyn offset:0 atIndex:2];
+            [enc setBuffer:df2_xc offset:0 atIndex:3];
+            [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_linear(enc, B, df2_xc, dlw.q_proj, df2_q, LinearCaller::Df2Draft);
+            encode_linear(enc, B, df2_xc, dlw.k_proj, df2_k, LinearCaller::Df2Draft);
+            encode_linear(enc, B, df2_xc, dlw.v_proj, df2_v, LinearCaller::Df2Draft);
+
+            Df2QkRopeParams qrp_q{(uint32_t)anchor_pos, B, (uint32_t)df2_heads,
+                                  (uint32_t)df2_head_dim, df2_rope_theta, df2_eps};
+            [enc setComputePipelineState:p_df2_qk_rope];
+            [enc setBuffer:df2_q offset:0 atIndex:0];
+            [enc setBuffer:dlw.q_norm offset:0 atIndex:1];
+            [enc setBytes:&qrp_q length:sizeof(qrp_q) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)df2_heads, B, 1)
+                threadsPerThreadgroup:MTLSizeMake((uint32_t)(df2_head_dim / 2), 1, 1)];
+
+            Df2QkRopeParams qrp_k{(uint32_t)anchor_pos, B, (uint32_t)df2_kv_heads,
+                                  (uint32_t)df2_head_dim, df2_rope_theta, df2_eps};
+            [enc setComputePipelineState:p_df2_qk_rope];
+            [enc setBuffer:df2_k offset:0 atIndex:0];
+            [enc setBuffer:dlw.k_norm offset:0 atIndex:1];
+            [enc setBytes:&qrp_k length:sizeof(qrp_k) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)df2_kv_heads, B, 1)
+                threadsPerThreadgroup:MTLSizeMake((uint32_t)(df2_head_dim / 2), 1, 1)];
+
+            Df2DraftAttnParams dap{(uint32_t)anchor_pos, B, (uint32_t)df2_kv_cap, 1u,
+                                   (uint32_t)df2_window, (uint32_t)df2_heads,
+                                   (uint32_t)df2_kv_heads, (uint32_t)df2_head_dim};
+            [enc setComputePipelineState:p_df2_attn];
+            [enc setBuffer:df2_q offset:0 atIndex:0];
+            [enc setBuffer:df2_k offset:0 atIndex:1];
+            [enc setBuffer:df2_v offset:0 atIndex:2];
+            [enc setBuffer:df2_k_cache[(size_t)i] offset:slot_kv_off atIndex:3];
+            [enc setBuffer:df2_v_cache[(size_t)i] offset:slot_kv_off atIndex:4];
+            [enc setBuffer:df2_attn_out offset:0 atIndex:5];
+            [enc setBytes:&dap length:sizeof(dap) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)df2_heads, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            encode_linear(enc, B, df2_attn_out, dlw.o_proj, df2_proj_out, LinearCaller::Df2Draft);
+
+            Df2ConvParams cv1{B, D, (uint32_t)df2_group_size, 1u};
+            [enc setComputePipelineState:p_df2_conv];
+            [enc setBuffer:df2_proj_out offset:0 atIndex:0];
+            [enc setBuffer:dlw.attn_conv_base offset:(size_t)2u * (size_t)D * 2u atIndex:1];
+            [enc setBuffer:df2_dyn offset:0 atIndex:2];
+            [enc setBuffer:df2_xc offset:0 atIndex:3];
+            [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:p_df2_add_rmsnorm];
+            [enc setBuffer:df2_xc offset:0 atIndex:0];
+            [enc setBuffer:df2_res offset:0 atIndex:1];
+            [enc setBuffer:dlw.post_ln offset:0 atIndex:2];
+            [enc setBuffer:df2_x offset:0 atIndex:3];
+            [enc setBytes:&erp length:sizeof(erp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_bf16_linear(enc, df2_x, dlw.mlp_conv_proj, df2_dyn, B, dyn_dim, D);
+            [enc setComputePipelineState:p_df2_conv];
+            [enc setBuffer:df2_x offset:0 atIndex:0];
+            [enc setBuffer:dlw.mlp_conv_base offset:0 atIndex:1];
+            [enc setBuffer:df2_dyn offset:0 atIndex:2];
+            [enc setBuffer:df2_xc offset:0 atIndex:3];
+            [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encode_linear(enc, B, df2_xc, dlw.gate_proj, df2_mlp_g, LinearCaller::Df2Draft);
+            encode_linear(enc, B, df2_xc, dlw.up_proj, df2_mlp_u, LinearCaller::Df2Draft);
+            {
+                MgSwigluParams sp{B * I};
+                uint32_t n4 = (B * I + 3u) / 4u;
+                [enc setComputePipelineState:p_swiglu];
+                [enc setBuffer:df2_mlp_g offset:0 atIndex:0];
+                [enc setBuffer:df2_mlp_u offset:0 atIndex:1];
+                [enc setBuffer:df2_mlp_g offset:0 atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+            encode_linear(enc, B, df2_mlp_g, dlw.down_proj, df2_proj_out, LinearCaller::Df2Draft);
+
+            [enc setComputePipelineState:p_df2_conv];
+            [enc setBuffer:df2_proj_out offset:0 atIndex:0];
+            [enc setBuffer:dlw.mlp_conv_base offset:(size_t)2u * (size_t)D * 2u atIndex:1];
+            [enc setBuffer:df2_dyn offset:0 atIndex:2];
+            [enc setBuffer:df2_xc offset:0 atIndex:3];
+            [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
+            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            Q4ElemParams ap{B * D};
+            [enc setComputePipelineState:p_bf16_add_inplace];
+            [enc setBuffer:df2_res offset:0 atIndex:0];
+            [enc setBuffer:df2_xc offset:0 atIndex:1];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((B * D + 255u) / 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+
+        Df2RmsParams nrp{(uint32_t)nd, D, df2_eps};
+        [enc setComputePipelineState:p_df2_rmsnorm];
+        [enc setBuffer:df2_res offset:(size_t)D * 2u atIndex:0];
+        [enc setBuffer:df2_final_norm offset:0 atIndex:1];
+        [enc setBuffer:df2_x offset:0 atIndex:2];
+        [enc setBytes:&nrp length:sizeof(nrp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        encode_lm_head_buf(enc, df2_x, df2_logits_f32, (uint32_t)nd, cfg, 1.0f, 0.0f);
+        encode_bf16_linear(enc, df2_x, df2_sel_hproj, df2_h_sel, (uint32_t)nd, (uint32_t)df2_sel_rank, D);
+
+        Df2TopKSplitParams tksp{(uint32_t)nd, (uint32_t)cfg.vocab_size, 32u};
+        [enc setComputePipelineState:p_df2_topk16_split];
+        [enc setBuffer:df2_logits_f32 offset:0 atIndex:0];
+        [enc setBuffer:df2_part_v offset:0 atIndex:1];
+        [enc setBuffer:df2_part_i offset:0 atIndex:2];
+        [enc setBytes:&tksp length:sizeof(tksp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(32u, (uint32_t)nd, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        [enc setComputePipelineState:p_df2_topk16_merge];
+        [enc setBuffer:df2_part_v offset:0 atIndex:0];
+        [enc setBuffer:df2_part_i offset:0 atIndex:1];
+        [enc setBuffer:df2_top_v offset:0 atIndex:2];
+        [enc setBuffer:df2_top_i offset:0 atIndex:3];
+        [enc setBytes:&tksp length:sizeof(tksp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        return nd;
+    }
+
+    void encode_forward_single_slot_enc(id<MTLComputeCommandEncoder> enc,
+                                        const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
+                                        uint32_t slot_id, MgOutputNeed need,
+                                        uint32_t aux_row_offset = 0u) {
         const bool all_logits = (need == MgOutputNeed::AllLogits || need == MgOutputNeed::AllGreedy);
         const bool want_output = (need != MgOutputNeed::KvOnly);
         const bool do_argmax = (need == MgOutputNeed::LastGreedy || need == MgOutputNeed::AllGreedy);
-        if (trace_dispatch && !want_output) kv_only_chunks++;
         const uint32_t D = (uint32_t)cfg.hidden_size;
         const uint32_t I = (uint32_t)cfg.intermediate_size;
         const uint32_t Hq = (uint32_t)cfg.num_attention_heads;
@@ -2187,11 +2376,6 @@ struct MuseGlimmerModel::Impl {
         const uint32_t Qdim = Hq * HD;
         const uint32_t KVdim = Hkv * HD;
         const uint32_t V = (uint32_t)cfg.vocab_size;
-
-        if (!do_prof) {
-            @autoreleasepool {
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
                 MgEmbedParams ep{T, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
                 [enc setComputePipelineState:p_embed];
@@ -2299,7 +2483,29 @@ struct MuseGlimmerModel::Impl {
                         encode_argmax(enc, n_logits, V);
                     }
                 }
+    }
 
+    void run_forward_single_slot(const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
+                                 uint32_t slot_id, MgOutputNeed need, bool do_prof,
+                                 uint32_t aux_row_offset = 0u) {
+        const bool all_logits = (need == MgOutputNeed::AllLogits || need == MgOutputNeed::AllGreedy);
+        const bool want_output = (need != MgOutputNeed::KvOnly);
+        const bool do_argmax = (need == MgOutputNeed::LastGreedy || need == MgOutputNeed::AllGreedy);
+        if (trace_dispatch && !want_output) kv_only_chunks++;
+        const uint32_t D = (uint32_t)cfg.hidden_size;
+        const uint32_t I = (uint32_t)cfg.intermediate_size;
+        const uint32_t Hq = (uint32_t)cfg.num_attention_heads;
+        const uint32_t Hkv = (uint32_t)cfg.num_key_value_heads;
+        const uint32_t HD = (uint32_t)cfg.head_dim;
+        const uint32_t Qdim = Hq * HD;
+        const uint32_t KVdim = Hkv * HD;
+        const uint32_t V = (uint32_t)cfg.vocab_size;
+
+        if (!do_prof) {
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                encode_forward_single_slot_enc(enc, cfg, T, start_pos, slot_id, need, aux_row_offset);
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
@@ -2771,6 +2977,16 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
         impl_->kv_only_prefill_mode = parsed.mode;
     }
+    {
+        const char* gv = std::getenv("WARPGRID_MG_GPU_DF2_VERIFY");
+        const auto parsed = muse_glimmer_parse_gpu_df2_verify_env(gv);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_GPU_DF2_VERIFY='%s'; keeping default auto\n",
+                    gv);
+        }
+        impl_->gpu_df2_verify_mode = (MgGpuDf2VerifyMode)parsed.mode;
+    }
     cfg = MuseGlimmerConfig::load(model_dir + "/config.json");
     impl_->logit_softcap = cfg.final_logit_softcapping;
     cfg.final_logit_softcapping = 0.0f;
@@ -3126,6 +3342,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_df2_attn = impl_->make_pso("dflash2_block_attn_kernel");
         impl_->p_df2_topk16_split = impl_->make_pso("dflash2_topk16_split_kernel");
         impl_->p_df2_topk16_merge = impl_->make_pso("dflash2_topk16_merge_kernel");
+        impl_->p_df2_select_top16 = impl_->make_pso_optional("mg_df2_select_top16_greedy");
 
         SafetensorsFile df2_st;
         df2_st.open(dflash2_dir);
@@ -3199,6 +3416,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->df2_part_i = impl_->alloc_private(max_B * 32u * 16u * sizeof(int32_t));
         impl_->df2_top_v = impl_->alloc_shared(max_B * 16u * sizeof(float));
         impl_->df2_top_i = impl_->alloc_shared(max_B * 16u * sizeof(int32_t));
+        impl_->df2_sel_drafts = impl_->alloc_shared(max_B * sizeof(int32_t));
+        impl_->df2_sel_pre_conf = impl_->alloc_shared(max_B * sizeof(float));
 
         impl_->df2_loaded = true;
         df2.loaded = true;
@@ -4519,10 +4738,47 @@ void MuseGlimmerModel::draft_tokens(
         [enc setBytes:&tksp length:sizeof(tksp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        const bool use_gpu_sel = (sel_params == nullptr &&
+                                  (impl_->gpu_df2_verify_mode == MgGpuDf2VerifyMode::Selector ||
+                                   impl_->gpu_df2_verify_mode == MgGpuDf2VerifyMode::Chained) &&
+                                  impl_->p_df2_select_top16 != nil &&
+                                  impl_->df2_sel_rank > 0 && impl_->df2_sel_rank <= 512);
+        if (use_gpu_sel) {
+            MgDf2SelectParams sp{(uint32_t)nd, (uint32_t)impl_->df2_sel_rank,
+                                 (uint32_t)cfg.vocab_size, anchor_tok, 0u};
+            [enc setComputePipelineState:impl_->p_df2_select_top16];
+            [enc setBuffer:impl_->df2_top_v offset:0 atIndex:0];
+            [enc setBuffer:impl_->df2_top_i offset:0 atIndex:1];
+            [enc setBuffer:impl_->df2_h_sel offset:0 atIndex:2];
+            [enc setBuffer:impl_->df2_sel_pred_cb offset:0 atIndex:3];
+            [enc setBuffer:impl_->df2_sel_succ_cb offset:0 atIndex:4];
+            [enc setBuffer:impl_->df2_sel_drafts offset:0 atIndex:5];
+            [enc setBuffer:impl_->df2_sel_drafts offset:0 atIndex:6];
+            [enc setBuffer:impl_->df2_sel_pre_conf offset:0 atIndex:7];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (impl_->trace_dispatch) impl_->df2_gpu_selector_calls++;
+        }
+
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         impl_->record_cb_completed(cb);
+
+        if (use_gpu_sel) {
+            const int32_t* gd = reinterpret_cast<const int32_t*>(impl_->df2_sel_drafts.contents);
+            const float* gc = reinterpret_cast<const float*>(impl_->df2_sel_pre_conf.contents);
+            std::memcpy(h_out_drafts, gd, (size_t)nd * sizeof(int32_t));
+            if (h_out_q) {
+                for (int pos = 0; pos < nd; ++pos) {
+                    h_out_q[pos].count = 1;
+                    h_out_q[pos].ids[0] = gd[pos];
+                    h_out_q[pos].probs[0] = 1.0f;
+                    h_out_q[pos].pre_conf = gc[pos];
+                }
+            }
+            return;
+        }
 
         const float* top_v = reinterpret_cast<const float*>(impl_->df2_top_v.contents);
         const int32_t* top_i = reinterpret_cast<const int32_t*>(impl_->df2_top_i.contents);
@@ -4578,6 +4834,66 @@ void MuseGlimmerModel::draft_tokens_batch(
                      h_sel_params ? &h_sel_params[b] : nullptr,
                      h_out_q ? (h_out_q + (size_t)b * (size_t)num_draft) : nullptr);
     }
+}
+
+bool MuseGlimmerModel::draft_and_verify_greedy_round(
+    int32_t anchor_tok, int start_pos, int k,
+    int32_t* h_out_drafts, int32_t* h_out_verify, int slot_id) {
+    if (impl_->gpu_df2_verify_mode != MgGpuDf2VerifyMode::Chained ||
+        !impl_->df2_loaded || spec_ngram || profile_stages ||
+        slot_id != 0 || k < 1 || k >= impl_->df2_block ||
+        (k + 1) > std::max(max_slots, 16) ||
+        (k + 1) > std::max(max_batch_tokens, std::max(max_slots, 16)) ||
+        impl_->df2_sel_rank <= 0 || impl_->df2_sel_rank > 512 ||
+        impl_->p_df2_select_top16 == nil ||
+        !h_out_drafts || !h_out_verify) {
+        return false;
+    }
+    @autoreleasepool {
+        auto vt0 = impl_->trace_dispatch ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
+        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        const int nd = impl_->encode_df2_draft_to_topk(enc, cfg, anchor_tok, start_pos, k, slot_id);
+        MgDf2SelectParams sp{(uint32_t)nd, (uint32_t)impl_->df2_sel_rank,
+                             (uint32_t)cfg.vocab_size, anchor_tok, 1u};
+        [enc setComputePipelineState:impl_->p_df2_select_top16];
+        [enc setBuffer:impl_->df2_top_v offset:0 atIndex:0];
+        [enc setBuffer:impl_->df2_top_i offset:0 atIndex:1];
+        [enc setBuffer:impl_->df2_h_sel offset:0 atIndex:2];
+        [enc setBuffer:impl_->df2_sel_pred_cb offset:0 atIndex:3];
+        [enc setBuffer:impl_->df2_sel_succ_cb offset:0 atIndex:4];
+        [enc setBuffer:impl_->df2_sel_drafts offset:0 atIndex:5];
+        [enc setBuffer:impl_->d_tokens offset:0 atIndex:6];
+        [enc setBuffer:impl_->df2_sel_pre_conf offset:0 atIndex:7];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        // Single-encoder serial dispatch guarantees d_tokens written above is visible to Target p_embed.
+        impl_->encode_forward_single_slot_enc(enc, cfg, (uint32_t)(nd + 1), (uint32_t)start_pos,
+                                              (uint32_t)slot_id, MgOutputNeed::AllGreedy, 0u);
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        impl_->record_cb_completed(cb);
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error(std::string("Metal chained draft+verify command buffer failed: ") +
+                                     (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+        }
+        std::memcpy(h_out_drafts, impl_->df2_sel_drafts.contents, (size_t)nd * sizeof(int32_t));
+        std::memcpy(h_out_verify, impl_->d_out_ids.contents, (size_t)(nd + 1) * sizeof(int32_t));
+        if (impl_->trace_dispatch) {
+            impl_->df2_gpu_selector_calls++;
+            impl_->df2_chained_round_calls++;
+            impl_->verify_wall_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - vt0).count();
+            impl_->verify_calls++;
+            impl_->verify_L_hist[(size_t)std::clamp(nd + 1, 0, 17)]++;
+        }
+    }
+    return true;
 }
 
 void MuseGlimmerModel::forward_verify_greedy(
@@ -4965,6 +5281,8 @@ struct E7TraceSnapshot {
     uint64_t blit_calls = 0;
     uint64_t blit_bytes = 0;
     uint64_t wait_count = 0;
+    uint64_t df2_gpu_selector_calls = 0;
+    uint64_t df2_chained_round_calls = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
     uint64_t gate_up_sg8_variant_calls[6] = {};
@@ -5023,6 +5341,8 @@ E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m) {
     s.blit_calls = impl->blit_calls;
     s.blit_bytes = impl->blit_bytes;
     s.wait_count = impl->wait_count;
+    s.df2_gpu_selector_calls = impl->df2_gpu_selector_calls;
+    s.df2_chained_round_calls = impl->df2_chained_round_calls;
     s.gpu_cb_ms = impl->gpu_cb_ms;
     s.gqa_balanced_split_calls = impl->gqa_balanced_split_calls;
     s.snapshot_save_ms = impl->snapshot_save_ms;
@@ -5209,6 +5529,52 @@ void fill_attn_scratch_nan(MuseGlimmerModel& m) {
         [bl endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+    }
+}
+
+void run_df2_select_probe(MuseGlimmerModel& m, uint32_t nd, uint32_t sel_rank, uint32_t vocab,
+                          int32_t anchor_tok, const float* h_top_v, const int32_t* h_top_i,
+                          const uint16_t* h_h_sel, const uint16_t* h_pred_cb, const uint16_t* h_succ_cb,
+                          int32_t* h_out_drafts, int32_t* h_out_verify_toks, float* h_out_conf) {
+    auto* impl = MgTestAccess::impl(m);
+    id<MTLComputePipelineState> pso = impl->make_pso("mg_df2_select_top16_greedy");
+    @autoreleasepool {
+        id<MTLBuffer> bTv = impl->alloc_shared((size_t)nd * 16u * sizeof(float));
+        id<MTLBuffer> bTi = impl->alloc_shared((size_t)nd * 16u * sizeof(int32_t));
+        id<MTLBuffer> bHs = impl->alloc_shared((size_t)nd * sel_rank * 2u);
+        id<MTLBuffer> bPr = impl->alloc_shared((size_t)vocab * sel_rank * 2u);
+        id<MTLBuffer> bSu = impl->alloc_shared((size_t)vocab * sel_rank * 2u);
+        id<MTLBuffer> bOd = impl->alloc_shared((size_t)nd * sizeof(int32_t));
+        id<MTLBuffer> bOv = impl->alloc_shared((size_t)(nd + 1u) * sizeof(int32_t));
+        id<MTLBuffer> bOc = impl->alloc_shared((size_t)nd * sizeof(float));
+        std::memcpy(bTv.contents, h_top_v, (size_t)nd * 16u * sizeof(float));
+        std::memcpy(bTi.contents, h_top_i, (size_t)nd * 16u * sizeof(int32_t));
+        std::memcpy(bHs.contents, h_h_sel, (size_t)nd * sel_rank * 2u);
+        std::memcpy(bPr.contents, h_pred_cb, (size_t)vocab * sel_rank * 2u);
+        std::memcpy(bSu.contents, h_succ_cb, (size_t)vocab * sel_rank * 2u);
+        MgDf2SelectParams sp{nd, sel_rank, vocab, anchor_tok, 1u};
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bTv offset:0 atIndex:0];
+        [enc setBuffer:bTi offset:0 atIndex:1];
+        [enc setBuffer:bHs offset:0 atIndex:2];
+        [enc setBuffer:bPr offset:0 atIndex:3];
+        [enc setBuffer:bSu offset:0 atIndex:4];
+        [enc setBuffer:bOd offset:0 atIndex:5];
+        [enc setBuffer:bOv offset:0 atIndex:6];
+        [enc setBuffer:bOc offset:0 atIndex:7];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error("mg_df2_select_top16_greedy probe failed");
+        }
+        std::memcpy(h_out_drafts, bOd.contents, (size_t)nd * sizeof(int32_t));
+        std::memcpy(h_out_verify_toks, bOv.contents, (size_t)(nd + 1u) * sizeof(int32_t));
+        std::memcpy(h_out_conf, bOc.contents, (size_t)nd * sizeof(float));
     }
 }
 
