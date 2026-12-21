@@ -16595,6 +16595,149 @@ int main() {
                 }
             }
         });
+        run_test("muse_glimmer_metal_e14_chained_round", []() {
+            namespace fs = std::filesystem;
+            const fs::path base = fs::temp_directory_path() / "wg_test_mg_e14_chain";
+            const fs::path df2_dir = base / "df2";
+            struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cl{base};
+            std::error_code ec; fs::remove_all(base, ec); fs::create_directories(df2_dir);
+            struct EnvGuard {
+                const char* key; std::string old_val; bool had_old = false;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* o = std::getenv(k)) { had_old = true; old_val = o; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            const int V = 256, D = 128, I = 256, Hq = 32, Hkv = 2, HD = 128;
+            std::mt19937 rng(20261231u); std::uniform_int_distribution<int> bdist(0, 255);
+            auto write_st = [&](const fs::path& dir, const std::string& cfg_json, auto&& populate) {
+                { std::ofstream cf(dir / "config.json"); cf << cfg_json; }
+                std::vector<uint8_t> pay; std::string hdr = "{"; bool first = true;
+                auto add_t = [&](const std::string& name, const std::string& dt, const std::vector<int>& sh, const void* ptr, size_t nb) {
+                    while (pay.size() & 15u) pay.push_back(0u);
+                    size_t st = pay.size(); pay.insert(pay.end(), (const uint8_t*)ptr, (const uint8_t*)ptr + nb);
+                    if (!first) hdr += ','; first = false;
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                    for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(sh[i]); }
+                    hdr += "],\"data_offsets\":[" + std::to_string(st) + "," + std::to_string(st + nb) + "]}";
+                };
+                auto add_bf16 = [&](const std::string& name, int n, float bias = 0.0f) {
+                    std::vector<uint16_t> w((size_t)n);
+                    for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(bias + 0.04f * std::sin((float)(i + 1) * 0.19f));
+                    add_t(name, "BF16", {n}, w.data(), w.size() * 2u);
+                };
+                auto add_bf16_sh = [&](const std::string& name, const std::vector<int>& sh, float sc = 0.03f) {
+                    int n = 1; for (int d : sh) n *= d;
+                    std::vector<uint16_t> w((size_t)n);
+                    for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(sc * std::cos((float)(i + 1) * 0.13f));
+                    add_t(name, "BF16", sh, w.data(), w.size() * 2u);
+                };
+                auto add_fp4 = [&](const std::string& pref, int N, int K) {
+                    std::vector<uint8_t> f((size_t)N * (K / 2)), s((size_t)N * (K / 16));
+                    for (auto& b : f) b = (uint8_t)bdist(rng); for (auto& b : s) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                    float gs = 0.05f;
+                    add_t(pref + ".weight", "U8", {N, K / 2}, f.data(), f.size());
+                    add_t(pref + ".weight_scale", "F8_E4M3", {N, K / 16}, s.data(), s.size());
+                    add_t(pref + ".weight_scale_2", "F32", {1}, &gs, 4u);
+                };
+                populate(add_bf16, add_bf16_sh, add_fp4);
+                hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+            };
+            write_st(base,
+                R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":128,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})",
+                [&](auto& ab, auto&, auto& af) {
+                    af("model.language_model.embed_tokens", V, D); af("lm_head", V, D); ab("model.language_model.norm.weight", D, 1.0f);
+                    for (int l = 0; l < 2; ++l) {
+                        std::string lp = "model.language_model.layers." + std::to_string(l);
+                        ab(lp + ".input_layernorm.weight", D, 1.0f); ab(lp + ".post_attention_layernorm.weight", D, 0.0f);
+                        ab(lp + ".pre_feedforward_layernorm.weight", D, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", D, 0.0f);
+                        af(lp + ".self_attn.q_proj", Hq * HD, D); af(lp + ".self_attn.k_proj", Hkv * HD, D);
+                        af(lp + ".self_attn.v_proj", Hkv * HD, D); af(lp + ".self_attn.gate_proj", Hq * HD, D);
+                        af(lp + ".self_attn.o_proj", D, Hq * HD);
+                        af(lp + ".mlp.gate_proj", I, D); af(lp + ".mlp.up_proj", I, D); af(lp + ".mlp.down_proj", D, I);
+                    }
+                });
+            write_st(df2_dir,
+                R"({"num_hidden_layers":1,"hidden_size":128,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"intermediate_size":256,"rms_norm_eps":1e-5,"sliding_window":128,"rope_theta":500000.0,"dflash_config":{"block_size":8,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1]}})",
+                [&](auto& ab, auto& abs, auto& af) {
+                    af("fc", D, D); ab("hidden_norm.weight", D, 1.0f); ab("norm.weight", D, 1.0f);
+                    abs("candidate_selector.hidden_projection.weight", {16, D});
+                    abs("candidate_selector.predecessor_codebook", {V, 16});
+                    abs("candidate_selector.successor_codebook", {V, 16});
+                    std::string lp = "layers.0";
+                    ab(lp + ".input_layernorm.weight", D, 1.0f); ab(lp + ".post_attention_layernorm.weight", D, 1.0f);
+                    ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                    abs(lp + ".attention_conv.base_kernel", {D, 4});
+                    abs(lp + ".attention_conv.kernel_projection.weight", {4 * (D / 16), D});
+                    abs(lp + ".mlp_conv.base_kernel", {D, 4});
+                    abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (D / 16), D});
+                    af(lp + ".self_attn.q_proj", 512, D); af(lp + ".self_attn.k_proj", 256, D);
+                    af(lp + ".self_attn.v_proj", 256, D); af(lp + ".self_attn.o_proj", D, 512);
+                    af(lp + ".mlp.gate_proj", I, D); af(lp + ".mlp.up_proj", I, D); af(lp + ".mlp.down_proj", D, I);
+                });
+
+            std::vector<int32_t> prompt = {5, 11, 23, 37, 41, 53, 67, 71, 89, 97};
+            auto run_traj = [&](const char* mode, int k, uint64_t& waits, uint64_t& gpu_sel, uint64_t& chained,
+                                std::vector<int32_t>& traj) {
+                EnvGuard eg("WARPGRID_MG_GPU_DF2_VERIFY", mode);
+                ink::MuseGlimmerModel m;
+                m.enable_prefix_snapshots = false;
+                m.dflash2_dir = df2_dir.string();
+                m.draft_k = k;
+                m.load(base.string(), 2048, 512, 2);
+                m.reset_cache(0);
+                int32_t anchor = m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0, 0);
+                m.commit_dspark_context((int)prompt.size(), 0, 0, 0);
+                int pos = (int)prompt.size();
+                traj = {anchor};
+                std::vector<int32_t> drafts((size_t)k), vin((size_t)(k + 1)), vout((size_t)(k + 1));
+                ink::mg_test_internal::begin_silent_trace(m);
+                if (std::string(mode) == "chained") {
+                    EXPECT_TRUE(!m.draft_and_verify_greedy_round(anchor, pos, k, drafts.data(), vout.data(), 1));
+                    EXPECT_TRUE(!m.draft_and_verify_greedy_round(anchor, pos, 0, drafts.data(), vout.data(), 0));
+                }
+                for (int r = 0; r < 5; ++r) {
+                    bool did = m.draft_and_verify_greedy_round(anchor, pos, k, drafts.data(), vout.data(), 0);
+                    if (std::string(mode) == "chained") {
+                        EXPECT_TRUE(did);
+                    } else {
+                        EXPECT_TRUE(!did);
+                        m.draft_tokens(anchor, pos, k, drafts.data(), 0);
+                        vin[0] = anchor;
+                        for (int i = 0; i < k; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                        m.forward_verify_greedy(vin.data(), k + 1, pos, vout.data(), 0);
+                    }
+                    int acc = 0;
+                    while (acc < k && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
+                    for (int i = 0; i < acc; ++i) traj.push_back(drafts[(size_t)i]);
+                    anchor = vout[(size_t)acc];
+                    traj.push_back(anchor);
+                    m.commit_dspark_context(acc + 1, pos, 0, 0);
+                    pos += acc + 1;
+                }
+                auto tr = ink::mg_test_internal::read_e7_trace(m);
+                waits = tr.wait_count;
+                gpu_sel = tr.df2_gpu_selector_calls;
+                chained = tr.df2_chained_round_calls;
+            };
+            uint64_t w_off = 0, gs_off = 0, ch_off = 0;
+            uint64_t w_sel = 0, gs_sel = 0, ch_sel = 0;
+            uint64_t w_ch = 0, gs_ch = 0, ch_ch = 0;
+            std::vector<int32_t> t_off, t_sel, t_ch;
+            run_traj("off", 7, w_off, gs_off, ch_off, t_off);
+            run_traj("selector", 7, w_sel, gs_sel, ch_sel, t_sel);
+            run_traj("chained", 7, w_ch, gs_ch, ch_ch, t_ch);
+            EXPECT_TRUE(t_off == t_sel);
+            EXPECT_TRUE(t_off == t_ch);
+            EXPECT_TRUE(gs_off == 0u && ch_off == 0u);
+            EXPECT_TRUE(gs_sel == 5u && ch_sel == 0u);
+            EXPECT_TRUE(gs_ch == 5u && ch_ch == 5u);
+            // wait_count drops by 5 (1 wait saved per round: draft+verify combined into 1 CB)
+            EXPECT_TRUE(w_ch + 5u == w_off);
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }

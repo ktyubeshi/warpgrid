@@ -997,8 +997,21 @@ class OpenAIServer : public HttpServerBase {
                 static const bool vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
                 static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                 int verify_k = cur_k;
+                bool did_chained_verify = false;
                 auto t_vcap0 = std::chrono::steady_clock::now();
-                if (is_df2 && r->temperature > 0.0f) {
+                if (is_df2 && r->slot_id == 0 && r->temperature <= 0.0f && !need_logits_verify &&
+                    !r->grammar_active() && !r->dry_tracker.enabled() &&
+                    force_verify_k == 0 && !vcap_enabled) {
+                    if constexpr (requires(ModelT& m, int32_t a, int p, int k, int32_t* d, int32_t* v, int s) {
+                        { m.draft_and_verify_greedy_round(a, p, k, d, v, s) } -> std::same_as<bool>;
+                    }) {
+                        did_chained_verify = model_.draft_and_verify_greedy_round(
+                            r->last_tok, r->pos, cur_k, drafts, verify_out, 0);
+                    }
+                }
+                if (did_chained_verify) {
+                    verify_k = cur_k;
+                } else if (is_df2 && r->temperature > 0.0f) {
                     DFlash2SelectParams sel_p{};
                     sel_p.inv_temp = 1.0f / r->temperature;
                     sel_p.top_p = r->top_p;
@@ -1047,12 +1060,18 @@ class OpenAIServer : public HttpServerBase {
                 } else {
                 verify_in[0] = r->last_tok;
                 for (int j = 0; j < verify_k; ++j) verify_in[j + 1] = drafts[j];
-                if (!need_logits_verify && r->dry_tracker.may_penalize_block(drafts, verify_k)) {
+                if (!did_chained_verify && !need_logits_verify && r->dry_tracker.may_penalize_block(drafts, verify_k)) {
                     need_logits_verify = true;
                 }
                 int acc = 0;
                 int32_t next_tok = 0;
-                if (!need_logits_verify) {
+                if (did_chained_verify) {
+                    for (int j = 0; j < verify_k; ++j) {
+                        if (verify_out[j] == drafts[j]) ++acc;
+                        else break;
+                    }
+                    next_tok = verify_out[acc];
+                } else if (!need_logits_verify) {
                     model_.forward_verify_greedy(verify_in, verify_k + 1, r->pos, verify_out);
                     for (int j = 0; j < verify_k; ++j) {
                         if (verify_out[j] == drafts[j]) ++acc;

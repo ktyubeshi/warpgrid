@@ -139,6 +139,9 @@ public:
                             DraftTokenDist* h_out_q = nullptr);
 
     void forward_verify_greedy(const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id = 0);
+    bool draft_and_verify_greedy_round(int32_t anchor_tok, int start_pos, int k,
+                                       int32_t* h_out_drafts, int32_t* h_out_verify,
+                                       int slot_id = 0);
     void forward_batch_verify_greedy(
         const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
         int B, int L, int32_t* h_out_tokens);
