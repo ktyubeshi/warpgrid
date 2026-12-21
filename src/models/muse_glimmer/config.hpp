@@ -294,6 +294,39 @@ inline MgEnvParseResult muse_glimmer_parse_gqa_attn_env(const char* ev) {
     return r;
 }
 
+inline MgEnvParseResult parse_mg_prefix_blit_coalesce_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline bool resolve_mg_prefix_blit_coalesce_enabled(int mode) {
+    return mode == 1;
+}
+
+struct MgBlitBlockRun {
+    int logical_start = 0;
+    int32_t phys_start = 0;
+    int count = 0;
+};
+
+inline std::vector<MgBlitBlockRun> mg_coalesce_kv_block_runs(
+    const int32_t* blk_tbl, int start_blk, int end_blk) {
+    std::vector<MgBlitBlockRun> runs;
+    if (!blk_tbl || start_blk < 0 || end_blk <= start_blk) return runs;
+    MgBlitBlockRun cur{start_blk, blk_tbl[start_blk], 1};
+    for (int b = start_blk + 1; b < end_blk; ++b) {
+        const int32_t phys = blk_tbl[b];
+        if (cur.phys_start >= 0 && phys >= 0 &&
+            (int64_t)phys == (int64_t)cur.phys_start + (int64_t)cur.count) {
+            cur.count += 1;
+        } else {
+            runs.push_back(cur);
+            cur = MgBlitBlockRun{b, phys, 1};
+        }
+    }
+    runs.push_back(cur);
+    return runs;
+}
+
 enum class MgAttnKernel : uint8_t {
     LegacyDecode = 0,
     LegacyPrefill = 1,

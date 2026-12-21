@@ -3044,6 +3044,7 @@ int main(int argc, char** argv) {
                    << ",\"sg8_verify\":\"" << wg_json_escape(sd.sg8_verify) << "\""
                    << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
                    << ",\"prefix_snaps\":\"" << wg_json_escape(sd.prefix_snaps) << "\""
+                   << ",\"prefix_blit_coalesce\":\"" << wg_json_escape(sd.prefix_blit_coalesce) << "\""
                    << ",\"resident_bf16\":\"" << wg_json_escape(sd.resident_bf16) << "\""
                    << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
                    << ",\"max_seq_len\":" << mgmodel.max_seq_len

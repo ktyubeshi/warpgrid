@@ -65,6 +65,8 @@ struct E7TraceSnapshot {
     uint64_t wait_count = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
+    double snapshot_save_ms = 0.0;
+    double snapshot_restore_ms = 0.0;
 };
 struct RuntimeStateSnapshot {
     bool metal4_lib = false;
@@ -16482,6 +16484,190 @@ int main() {
                     EXPECT_TRUE(!rs_after.has_decode_splitkv && !rs_after.has_decode_reduce && !rs_after.has_gqa_reduce);
                     EXPECT_TRUE(rs_after.d_attn_part_ml_bytes == 0u && rs_after.d_attn_part_o_bytes == 0u);
                 }
+            }
+        });
+
+        run_test("muse_glimmer_metal_e11c_prefix_blit_coalesce", []() {
+            namespace fs = std::filesystem;
+            struct EnvGuard {
+                const char* key;
+                bool had = false;
+                std::string old;
+                EnvGuard(const char* k, const char* val) : key(k) {
+                    if (const char* cur = std::getenv(k)) { had = true; old = cur; }
+                    if (val) setenv(k, val, 1); else unsetenv(k);
+                }
+                ~EnvGuard() {
+                    if (had) setenv(key, old.c_str(), 1); else unsetenv(key);
+                }
+            };
+            const fs::path base = fs::temp_directory_path() / "warpgrid_mg_e11c_test";
+            std::error_code ec;
+            fs::remove_all(base, ec);
+            fs::create_directories(base);
+            struct DirGuard {
+                fs::path p;
+                ~DirGuard() { std::error_code e; fs::remove_all(p, e); }
+            } dg{base};
+
+            const int D = 128, I = 256, Hq = 2, Hkv = 1, HD = 128, V = 256, L = 4;
+            const int Qdim = Hq * HD, KVdim = Hkv * HD;
+            {
+                std::ofstream cf(base / "config.json");
+                cf << R"({"model_type":"muse_glimmer","hidden_size":128,"intermediate_size":256,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":128,"vocab_size":256,"max_position_embeddings":1024,"rms_norm_eps":1e-5,"post_norm_eps":1e-5,"sliding_window":64,"layer_types":["sliding_attention","full_attention","sliding_attention","full_attention"],"rope_theta":500000.0,"rope_local_base_freq":10000.0,"qk_scale_factor":1.0,"output_multiplier":1.0,"final_logit_softcapping":20.0})";
+            }
+            std::mt19937 rng(0xE11C42u);
+            std::uniform_real_distribution<float> fdist(-0.35f, 0.35f);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            std::uniform_int_distribution<int> sc_dist(36, 56);
+            std::string header = "{";
+            std::vector<uint8_t> payload;
+            bool first = true;
+            auto add_tensor = [&](const std::string& name, const std::string& dtype,
+                                  const std::vector<size_t>& shape, const void* data, size_t nbytes) {
+                size_t start = payload.size();
+                payload.insert(payload.end(), (const uint8_t*)data, (const uint8_t*)data + nbytes);
+                size_t end = payload.size();
+                if (!first) header += ",";
+                first = false;
+                header += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+                for (size_t i = 0; i < shape.size(); ++i) {
+                    if (i > 0) header += ",";
+                    header += std::to_string(shape[i]);
+                }
+                header += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(end) + "]}";
+            };
+            auto add_bf16 = [&](const std::string& name, size_t n) {
+                std::vector<uint16_t> v(n);
+                for (auto& x : v) x = f32_to_bf16(fdist(rng));
+                add_tensor(name, "BF16", {n}, v.data(), v.size() * 2u);
+            };
+            auto add_nvfp4 = [&](const std::string& prefix, size_t N, size_t K) {
+                std::vector<uint8_t> w(N * (K / 2u)), sc(N * (K / 16u));
+                for (auto& b : w) b = (uint8_t)byte_dist(rng);
+                for (auto& s : sc) s = (uint8_t)sc_dist(rng);
+                float gs = 0.0625f;
+                add_tensor(prefix + ".weight", "U8", {N, K / 2u}, w.data(), w.size());
+                add_tensor(prefix + ".weight_scale", "U8", {N, K / 16u}, sc.data(), sc.size());
+                add_tensor(prefix + ".weight_scale_2", "F32", {1}, &gs, sizeof(gs));
+            };
+            add_nvfp4("model.embed_tokens", (size_t)V, (size_t)D);
+            add_nvfp4("lm_head", (size_t)V, (size_t)D);
+            add_bf16("model.norm.weight", (size_t)D);
+            for (int l = 0; l < L; ++l) {
+                std::string lp = "model.layers." + std::to_string(l);
+                add_bf16(lp + ".input_layernorm.weight", (size_t)D);
+                add_bf16(lp + ".post_attention_layernorm.weight", (size_t)D);
+                add_bf16(lp + ".pre_feedforward_layernorm.weight", (size_t)D);
+                add_bf16(lp + ".post_feedforward_layernorm.weight", (size_t)D);
+                add_nvfp4(lp + ".self_attn.q_proj", (size_t)Qdim, (size_t)D);
+                add_nvfp4(lp + ".self_attn.k_proj", (size_t)KVdim, (size_t)D);
+                add_nvfp4(lp + ".self_attn.v_proj", (size_t)KVdim, (size_t)D);
+                add_nvfp4(lp + ".self_attn.gate_proj", (size_t)Qdim, (size_t)D);
+                add_nvfp4(lp + ".self_attn.o_proj", (size_t)D, (size_t)Qdim);
+                add_nvfp4(lp + ".mlp.gate_proj", (size_t)I, (size_t)D);
+                add_nvfp4(lp + ".mlp.up_proj", (size_t)I, (size_t)D);
+                add_nvfp4(lp + ".mlp.down_proj", (size_t)D, (size_t)I);
+            }
+            header += "}";
+            {
+                std::ofstream sf(base / "model.safetensors", std::ios::binary);
+                uint64_t hlen = (uint64_t)header.size();
+                sf.write((const char*)&hlen, sizeof(hlen));
+                sf.write(header.data(), (std::streamsize)header.size());
+                sf.write((const char*)payload.data(), (std::streamsize)payload.size());
+            }
+
+            std::uniform_int_distribution<int32_t> tdist(0, V - 1);
+            std::vector<int32_t> pfx256(256), pfx_ext(64), suf(19);
+            for (auto& t : pfx256) t = tdist(rng);
+            for (auto& t : pfx_ext) t = tdist(rng);
+            for (auto& t : suf) t = tdist(rng);
+
+            const uint64_t n_full = 2u, n_swa = 2u;
+            auto run_case = [&](const int32_t* bt, int n_bt, int expected_runs) {
+                std::vector<float> ref_logits, got_off, got_on;
+                uint64_t save_calls_off = 0, save_calls_on = 0, res_calls_off = 0, res_calls_on = 0;
+                uint64_t save_bytes_off = 0, save_bytes_on = 0, res_bytes_off = 0, res_bytes_on = 0;
+                for (int mode = 0; mode < 2; ++mode) {
+                    EnvGuard ep("WARPGRID_MG_PREFIX_SNAPS", "4");
+                    EnvGuard ec_env("WARPGRID_MG_PREFIX_BLIT_COALESCE", mode == 0 ? "off" : "on");
+                    ink::MuseGlimmerModel m;
+                    m.load(base.string(), 512, 128, 2);
+                    if (mode == 0) {
+                        m.reset_cache(1);
+                        (void)m.forward_and_greedy(pfx256.data(), (int)pfx256.size(), 0, 1);
+                        m.forward_logits(suf.data(), (int)suf.size(), 256, ref_logits, 1);
+                    }
+                    m.reset_cache(0);
+                    m.set_slot_block_table(0, bt, n_bt);
+                    (void)m.forward_and_greedy(pfx256.data(), (int)pfx256.size(), 0, 0);
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    m.save_boundary_snapshot(0, 0);
+                    auto ts = ink::mg_test_internal::read_e7_trace(m);
+                    if (mode == 0) { save_calls_off = ts.blit_calls; save_bytes_off = ts.blit_bytes; }
+                    else { save_calls_on = ts.blit_calls; save_bytes_on = ts.blit_bytes; }
+
+                    m.reset_cache(1);
+                    m.set_slot_block_table(1, bt, n_bt);
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    EXPECT_TRUE(m.restore_boundary_snapshot(1, 0));
+                    auto tr = ink::mg_test_internal::read_e7_trace(m);
+                    if (mode == 0) { res_calls_off = tr.blit_calls; res_bytes_off = tr.blit_bytes; }
+                    else { res_calls_on = tr.blit_calls; res_bytes_on = tr.blit_bytes; }
+
+                    std::vector<float>& dst = (mode == 0) ? got_off : got_on;
+                    m.forward_logits(suf.data(), (int)suf.size(), 256, dst, 1);
+                    EXPECT_TRUE(std::memcmp(ref_logits.data(), dst.data(), ref_logits.size() * sizeof(float)) == 0);
+                }
+                EXPECT_TRUE(save_bytes_off == save_bytes_on);
+                EXPECT_TRUE(res_bytes_off == res_bytes_on);
+                EXPECT_TRUE(save_calls_off == 2u * n_full * (uint64_t)n_bt + 2u * n_swa);
+                EXPECT_TRUE(save_calls_on == 2u * n_full * (uint64_t)expected_runs + 2u * n_swa);
+                EXPECT_TRUE(res_calls_off == save_calls_off);
+                EXPECT_TRUE(res_calls_on == save_calls_on);
+            };
+
+            const int32_t bt_contig[4] = {4, 5, 6, 7};
+            run_case(bt_contig, 4, 1);
+            const int32_t bt_frag[4] = {9, 5, 2, 8};
+            run_case(bt_frag, 4, 4);
+            const int32_t bt_mixed[4] = {2, 3, 9, 10};
+            run_case(bt_mixed, 4, 2);
+
+            // Delta save (blocks 0..2 then 2..5) + eviction/reuse of snap 0
+            {
+                EnvGuard ep("WARPGRID_MG_PREFIX_SNAPS", "4");
+                EnvGuard ec_env("WARPGRID_MG_PREFIX_BLIT_COALESCE", "on");
+                ink::MuseGlimmerModel m;
+                m.load(base.string(), 512, 128, 2);
+                std::vector<float> ref_ext, got_ext;
+                m.reset_cache(1);
+                (void)m.forward_and_greedy(pfx256.data(), 128, 0, 1);
+                (void)m.forward_and_greedy(pfx256.data() + 128, 128, 128, 1);
+                (void)m.forward_and_greedy(pfx_ext.data(), 64, 256, 1);
+                m.forward_logits(suf.data(), (int)suf.size(), 320, ref_ext, 1);
+
+                const int32_t bt_delta[5] = {4, 5, 10, 11, 12};
+                m.reset_cache(0);
+                m.set_slot_block_table(0, bt_delta, 5);
+                (void)m.forward_and_greedy(pfx256.data(), 128, 0, 0);
+                m.save_boundary_snapshot(0, 0); // blocks 0..2
+                (void)m.forward_and_greedy(pfx256.data() + 128, 128, 128, 0);
+                (void)m.forward_and_greedy(pfx_ext.data(), 64, 256, 0);
+                ink::mg_test_internal::begin_silent_trace(m);
+                m.save_boundary_snapshot(0, 0); // overwrite/reuse snap 0, delta blocks 2..5 (1 contiguous run)
+                auto td = ink::mg_test_internal::read_e7_trace(m);
+                EXPECT_TRUE(td.blit_calls == 2u * n_full * 1u + 2u * n_swa);
+
+                m.reset_cache(1);
+                m.set_slot_block_table(1, bt_delta, 5);
+                ink::mg_test_internal::begin_silent_trace(m);
+                EXPECT_TRUE(m.restore_boundary_snapshot(1, 0)); // restore 2 runs: {4,5} and {10,11,12}
+                auto tr = ink::mg_test_internal::read_e7_trace(m);
+                EXPECT_TRUE(tr.blit_calls == 2u * n_full * 2u + 2u * n_swa);
+                m.forward_logits(suf.data(), (int)suf.size(), 320, got_ext, 1);
+                EXPECT_TRUE(std::memcmp(ref_ext.data(), got_ext.data(), ref_ext.size() * sizeof(float)) == 0);
             }
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
