@@ -738,4 +738,63 @@ inline MgResidentBf16BudgetPlan muse_glimmer_plan_resident_bf16_budget(
     return p;
 }
 
+
+enum class MgGateUpSg8Mode : int8_t {
+    Auto = -1,
+    Off = 0,
+    OnePlane = 1,
+    TwoPlane = 2,
+    K128 = 3,
+    Dbuf = 4,
+    SgLocal = 5
+};
+
+inline const char* mg_gate_up_sg8_mode_name(MgGateUpSg8Mode m) {
+    switch (m) {
+        case MgGateUpSg8Mode::Auto: return "auto";
+        case MgGateUpSg8Mode::Off: return "off";
+        case MgGateUpSg8Mode::OnePlane: return "1p";
+        case MgGateUpSg8Mode::TwoPlane: return "2p";
+        case MgGateUpSg8Mode::K128: return "k128";
+        case MgGateUpSg8Mode::Dbuf: return "dbuf";
+        case MgGateUpSg8Mode::SgLocal: return "sglocal";
+    }
+    return "auto";
+}
+
+inline MgEnvParseResult muse_glimmer_parse_gate_up_sg8_mode_env(const char* ev) {
+    MgEnvParseResult r{(int)MgGateUpSg8Mode::Auto, true, false};
+    if (!ev || ev[0] == '\0' || std::strcmp(ev, "auto") == 0) {
+        r.mode = (int)MgGateUpSg8Mode::Auto;
+        return r;
+    }
+    if (std::strcmp(ev, "off") == 0 || std::strcmp(ev, "0") == 0 || std::strcmp(ev, "false") == 0) {
+        r.mode = (int)MgGateUpSg8Mode::Off;
+        return r;
+    }
+    if (std::strcmp(ev, "1p") == 0) {
+        r.mode = (int)MgGateUpSg8Mode::OnePlane;
+        return r;
+    }
+    if (std::strcmp(ev, "2p") == 0) {
+        r.mode = (int)MgGateUpSg8Mode::TwoPlane;
+        return r;
+    }
+    if (std::strcmp(ev, "k128") == 0) {
+        r.mode = (int)MgGateUpSg8Mode::K128;
+        return r;
+    }
+    if (std::strcmp(ev, "dbuf") == 0) {
+        r.mode = (int)MgGateUpSg8Mode::Dbuf;
+        return r;
+    }
+    if (std::strcmp(ev, "sglocal") == 0) {
+        r.mode = (int)MgGateUpSg8Mode::SgLocal;
+        return r;
+    }
+    r.mode = (int)MgGateUpSg8Mode::Auto;
+    r.valid = false;
+    return r;
+}
+
 }

@@ -3042,6 +3042,7 @@ int main(int argc, char** argv) {
                    << ",\"attn_split_kv\":\"" << wg_json_escape(sd.attn_split_kv) << "\""
                    << ",\"gqa_attn\":\"" << wg_json_escape(sd.gqa_attn) << "\""
                    << ",\"sg8_verify\":\"" << wg_json_escape(sd.sg8_verify) << "\""
+                   << ",\"gate_up_sg8\":\"" << wg_json_escape(sd.gate_up_sg8) << "\""
                    << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
                    << ",\"prefix_snaps\":\"" << wg_json_escape(sd.prefix_snaps) << "\""
                    << ",\"resident_bf16\":\"" << wg_json_escape(sd.resident_bf16) << "\""
