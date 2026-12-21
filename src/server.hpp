@@ -1038,9 +1038,14 @@ class OpenAIServer : public HttpServerBase {
                 int verify_k = cur_k;
                 bool did_chained_verify = false;
                 auto t_vcap0 = std::chrono::steady_clock::now();
+#if defined(WARPGRID_METAL)
+                const bool round_vcap_active = use_m3_vcap || (!use_m3_mg_spec && env_vcap_enabled);
+#else
+                const bool round_vcap_active = env_vcap_enabled;
+#endif
                 if (is_df2 && r->slot_id == 0 && r->temperature <= 0.0f && !need_logits_verify &&
                     !r->grammar_active() && !r->dry_tracker.enabled() &&
-                    force_verify_k == 0 && !vcap_enabled) {
+                    force_verify_k == 0 && !round_vcap_active) {
                     if constexpr (requires(ModelT& m, int32_t a, int p, int k, int32_t* d, int32_t* v, int s) {
                         { m.draft_and_verify_greedy_round(a, p, k, d, v, s) } -> std::same_as<bool>;
                     }) {
