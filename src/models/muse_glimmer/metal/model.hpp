@@ -70,6 +70,8 @@ public:
         uint64_t attn_prefill_legacy = 0;
         uint64_t target_lm_head_calls = 0;
         uint64_t kv_only_chunks = 0;
+        uint64_t last_layer_kv_stop_chunks = 0;
+        uint64_t last_layer_kv_proj_chunks = 0;
         uint32_t splits_req_min = 0;
         uint32_t splits_req_max = 0;
         uint32_t splits_act_min = 0;

@@ -638,6 +638,16 @@ inline const char* mg_output_need_name(MgOutputNeed n) {
     return "unknown";
 }
 
+inline const char* mg_kv_only_prefill_mode_name(int mode) {
+    switch (mode) {
+        case 0: return "off";
+        case 1: return "lm_head";
+        case 2: return "kv_stop";
+        case 3: return "kv_proj";
+        default: return "auto";
+    }
+}
+
 inline MgEnvParseResult muse_glimmer_parse_kv_only_prefill_env(const char* ev) {
     MgEnvParseResult r{-1, true, false};
     if (!ev || ev[0] == '\0' || std::strcmp(ev, "auto") == 0) {
@@ -648,8 +658,17 @@ inline MgEnvParseResult muse_glimmer_parse_kv_only_prefill_env(const char* ev) {
         r.mode = 0;
         return r;
     }
-    if (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "on") == 0 || std::strcmp(ev, "true") == 0) {
+    if (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "lm_head") == 0 || std::strcmp(ev, "e12a") == 0) {
         r.mode = 1;
+        return r;
+    }
+    if (std::strcmp(ev, "2") == 0 || std::strcmp(ev, "kv_stop") == 0 || std::strcmp(ev, "e12b1") == 0) {
+        r.mode = 2;
+        return r;
+    }
+    if (std::strcmp(ev, "3") == 0 || std::strcmp(ev, "kv_proj") == 0 ||
+        std::strcmp(ev, "on") == 0 || std::strcmp(ev, "true") == 0 || std::strcmp(ev, "e12b2") == 0) {
+        r.mode = 3;
         return r;
     }
     r.mode = -1;

@@ -3095,6 +3095,8 @@ int main(int argc, char** argv) {
                    << ",\"dequant_other_calls\":" << d.dequant_other_calls
                    << ",\"target_lm_head_calls\":" << d.target_lm_head_calls
                    << ",\"kv_only_chunks\":" << d.kv_only_chunks
+                   << ",\"last_layer_kv_stop_chunks\":" << d.last_layer_kv_stop_chunks
+                   << ",\"last_layer_kv_proj_chunks\":" << d.last_layer_kv_proj_chunks
                    << ",\"blit_calls\":" << d.blit_calls
                    << ",\"blit_bytes\":" << d.blit_bytes
                    << ",\"wait_count\":" << d.wait_count

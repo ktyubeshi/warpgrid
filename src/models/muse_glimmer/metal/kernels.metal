@@ -2872,6 +2872,29 @@ kernel void mg_qk_norm_rope_kv_write(
     }
 }
 
+kernel void mg_k_norm_rope_kv_write(
+    device const bfloat* k_in        [[buffer(0)]],
+    device const bfloat* v_in        [[buffer(1)]],
+    device bfloat* k_cache           [[buffer(2)]],
+    device bfloat* v_cache           [[buffer(3)]],
+    constant MgQkRopeParams& p       [[buffer(4)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint kh = tgid.x;
+    uint t = tgid.y;
+    if (t >= p.T || kh >= p.Hkv) return;
+    uint pos = p.start_pos + t;
+    uint slot_pos = pos % p.kv_cap;
+    ulong base_slot = ulong(p.slot_id) * p.slot_stride;
+    device const bfloat* kr = k_in + (ulong(t) * ulong(p.Hkv) + ulong(kh)) * ulong(p.HD);
+    device const bfloat* vr = v_in + (ulong(t) * ulong(p.Hkv) + ulong(kh)) * ulong(p.HD);
+    device bfloat* kc = k_cache + base_slot + (ulong(slot_pos) * ulong(p.Hkv) + ulong(kh)) * ulong(p.HD);
+    device bfloat* vc = v_cache + base_slot + (ulong(slot_pos) * ulong(p.Hkv) + ulong(kh)) * ulong(p.HD);
+    reinterpret_cast<device bfloat4*>(vc)[lane] = reinterpret_cast<device const bfloat4*>(vr)[lane];
+    mg_head_qk_norm_rope_reg128(kr, kc, pos, p.rope_theta, p.eps, 1.0f, lane);
+}
+
 kernel void mg_qk_norm_rope_kv_write_batch(
     device bfloat* q                 [[buffer(0)]],
     device const bfloat* k_in        [[buffer(1)]],

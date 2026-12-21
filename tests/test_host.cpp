@@ -27311,14 +27311,26 @@ int main(int argc, char** argv) {
             auto r = ink::muse_glimmer_parse_kv_only_prefill_env(s);
             EXPECT_TRUE(r.valid && r.mode == 0);
         }
-        for (const char* s : {"1", "on", "true"}) {
+        for (const char* s : {"1", "lm_head", "e12a"}) {
             auto r = ink::muse_glimmer_parse_kv_only_prefill_env(s);
             EXPECT_TRUE(r.valid && r.mode == 1);
         }
-        for (const char* bad : {" on", "2", "invalid"}) {
+        for (const char* s : {"2", "kv_stop", "e12b1"}) {
+            auto r = ink::muse_glimmer_parse_kv_only_prefill_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 2);
+        }
+        for (const char* s : {"3", "kv_proj", "on", "true", "e12b2"}) {
+            auto r = ink::muse_glimmer_parse_kv_only_prefill_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 3);
+        }
+        for (const char* bad : {" on", "4", "invalid"}) {
             auto r = ink::muse_glimmer_parse_kv_only_prefill_env(bad);
             EXPECT_TRUE(!r.valid && r.mode == -1);
         }
+        EXPECT_EQ(std::string(ink::mg_kv_only_prefill_mode_name(0)), std::string("off"));
+        EXPECT_EQ(std::string(ink::mg_kv_only_prefill_mode_name(1)), std::string("lm_head"));
+        EXPECT_EQ(std::string(ink::mg_kv_only_prefill_mode_name(2)), std::string("kv_stop"));
+        EXPECT_EQ(std::string(ink::mg_kv_only_prefill_mode_name(3)), std::string("kv_proj"));
         EXPECT_EQ(std::string(ink::mg_output_need_name(ink::MgOutputNeed::KvOnly)), std::string("kv_only"));
         EXPECT_EQ(std::string(ink::mg_output_need_name(ink::MgOutputNeed::LastGreedy)), std::string("last_greedy"));
         struct WithKvOnly {
