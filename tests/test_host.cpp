@@ -27856,6 +27856,48 @@ int main(int argc, char** argv) {
         in.df2_fusion_mode = 0;
         EXPECT_TRUE(!ink::muse_glimmer_resolve_exec_profile(in).df2_fusion_enabled);
     });
+
+    run_test("muse_glimmer_e21_packed_unpack_and_8sg_env", []() {
+        auto gu = ink::muse_glimmer_parse_gate_up_sg8_mode_env("8sg");
+        EXPECT_TRUE(gu.valid && gu.mode == (int)ink::MgGateUpSg8Mode::EightSg);
+        EXPECT_EQ(std::string(ink::mg_gate_up_sg8_mode_name(ink::MgGateUpSg8Mode::EightSg)), std::string("8sg"));
+
+        for (const char* s : {(const char*)nullptr, "", "auto"}) {
+            auto r = ink::parse_mg_packed_unpack_env(s);
+            EXPECT_TRUE(r.valid && r.mode == -1);
+            EXPECT_TRUE(!ink::resolve_mg_packed_unpack_enabled(r.mode));
+        }
+        for (const char* s : {"0", "off", "false"}) {
+            auto r = ink::parse_mg_packed_unpack_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 0);
+            EXPECT_TRUE(!ink::resolve_mg_packed_unpack_enabled(r.mode));
+        }
+        for (const char* s : {"1", "on", "true"}) {
+            auto r = ink::parse_mg_packed_unpack_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 1);
+            EXPECT_TRUE(ink::resolve_mg_packed_unpack_enabled(r.mode));
+        }
+        EXPECT_TRUE(!ink::parse_mg_packed_unpack_env("bogus").valid);
+
+        ink::MgExecProfileInput in;
+        in.profile_req = ink::MgOptProfile::M3Ultra;
+        in.is_m3_ultra = true;
+        in.metal4_lib = true;
+        in.num_layers = 52u;
+        in.D = 6656u;
+        in.I = 19968u;
+        in.Hq = 32u;
+        in.Hkv = 2u;
+        in.HD = 128u;
+        EXPECT_TRUE(!ink::muse_glimmer_resolve_exec_profile(in).packed_unpack_enabled);
+        in.packed_unpack_mode = 1;
+        in.gate_up_sg8_mode = ink::MgGateUpSg8Mode::EightSg;
+        auto p = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(p.packed_unpack_enabled);
+        EXPECT_TRUE(p.gate_up_sg8_mode == ink::MgGateUpSg8Mode::EightSg);
+        in.packed_unpack_mode = 0;
+        EXPECT_TRUE(!ink::muse_glimmer_resolve_exec_profile(in).packed_unpack_enabled);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

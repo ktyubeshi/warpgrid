@@ -860,7 +860,8 @@ enum class MgGateUpSg8Mode : int8_t {
     TwoPlane = 2,
     K128 = 3,
     Dbuf = 4,
-    SgLocal = 5
+    SgLocal = 5,
+    EightSg = 6
 };
 
 inline const char* mg_gate_up_sg8_mode_name(MgGateUpSg8Mode m) {
@@ -872,6 +873,7 @@ inline const char* mg_gate_up_sg8_mode_name(MgGateUpSg8Mode m) {
         case MgGateUpSg8Mode::K128: return "k128";
         case MgGateUpSg8Mode::Dbuf: return "dbuf";
         case MgGateUpSg8Mode::SgLocal: return "sglocal";
+        case MgGateUpSg8Mode::EightSg: return "8sg";
     }
     return "auto";
 }
@@ -904,6 +906,10 @@ inline MgEnvParseResult muse_glimmer_parse_gate_up_sg8_mode_env(const char* ev) 
     }
     if (std::strcmp(ev, "sglocal") == 0) {
         r.mode = (int)MgGateUpSg8Mode::SgLocal;
+        return r;
+    }
+    if (std::strcmp(ev, "8sg") == 0) {
+        r.mode = (int)MgGateUpSg8Mode::EightSg;
         return r;
     }
     r.mode = (int)MgGateUpSg8Mode::Auto;
@@ -1295,6 +1301,14 @@ inline bool resolve_mg_df2_fusion_enabled(int mode) {
     return mode == 1;
 }
 
+inline MgEnvParseResult parse_mg_packed_unpack_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline bool resolve_mg_packed_unpack_enabled(int mode) {
+    return mode == 1;
+}
+
 inline uint32_t mg_select_v2_linear_tg_splits(uint32_t M, uint32_t tg_n, uint32_t K) {
     const uint32_t k_tiles = (K + 63u) >> 6u;
     if (k_tiles < 4u || tg_n == 0u || tg_n >= 512u) return 1u;
@@ -1395,6 +1409,7 @@ struct MgExecProfileInput {
     int int4_fast_mode = -1;
     int verify_v2_mode = -1;
     int df2_fusion_mode = -1;
+    int packed_unpack_mode = -1;
 };
 
 struct MgExecProfilePlan {
@@ -1410,6 +1425,7 @@ struct MgExecProfilePlan {
     bool int4_fast_enabled = false;
     uint32_t verify_v2_min_m = 0u;
     bool df2_fusion_enabled = false;
+    bool packed_unpack_enabled = false;
     bool prefers_fixed_spec_k = false;
 };
 
@@ -1490,6 +1506,9 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
     }
     if (in.df2_fusion_mode != -1) {
         p.df2_fusion_enabled = (in.df2_fusion_mode == 1);
+    }
+    if (in.packed_unpack_mode != -1) {
+        p.packed_unpack_enabled = (in.packed_unpack_mode == 1);
     }
     return p;
 }

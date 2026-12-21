@@ -434,8 +434,10 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_gate_up_sg8_k128 = nil;
     id<MTLComputePipelineState> p_gate_up_sg8_dbuf = nil;
     id<MTLComputePipelineState> p_gate_up_sg8_sglocal = nil;
+    id<MTLComputePipelineState> p_gate_up_sg8_8sg = nil;
     id<MTLComputePipelineState> p_qkvg_sg8 = nil;
     id<MTLComputePipelineState> p_lm_sg8 = nil;
+    id<MTLComputePipelineState> p_lm_bn64_sg8 = nil;
     id<MTLComputePipelineState> p_splitk_reduce = nil;
     id<MTLComputePipelineState> p_linear_v2_sg8 = nil;
     id<MTLComputePipelineState> p_linear_v2_sg16 = nil;
@@ -477,8 +479,10 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> p_gate_up_sg8_k128 = nil;
         id<MTLComputePipelineState> p_gate_up_sg8_dbuf = nil;
         id<MTLComputePipelineState> p_gate_up_sg8_sglocal = nil;
+        id<MTLComputePipelineState> p_gate_up_sg8_8sg = nil;
         id<MTLComputePipelineState> p_qkvg_sg8 = nil;
         id<MTLComputePipelineState> p_lm_sg8 = nil;
+        id<MTLComputePipelineState> p_lm_bn64_sg8 = nil;
         id<MTLComputePipelineState> p_lm_mpp32 = nil;
         id<MTLComputePipelineState> p_linear_v2_sg8 = nil;
         id<MTLComputePipelineState> p_linear_v2_sg16 = nil;
@@ -723,6 +727,8 @@ struct MuseGlimmerModel::Impl {
     bool verify_v2_enabled = false;
     int df2_fusion_mode = -1;
     bool df2_fusion_enabled = false;
+    int packed_unpack_mode = -1;
+    bool packed_unpack_enabled = false;
     struct PendingDf2Commit {
         bool valid = false;
         int count = 0;
@@ -762,8 +768,9 @@ struct MuseGlimmerModel::Impl {
     uint64_t linear_caller_m8[(size_t)LinearCaller::Count][(size_t)LinearPath::Count] = {};
     uint64_t qkvg_sg8_calls = 0;
     uint64_t gate_up_sg8_calls = 0;
-    uint64_t gate_up_sg8_variant_calls[6] = {};
+    uint64_t gate_up_sg8_variant_calls[7] = {};
     uint64_t lm_head_sg8_calls = 0;
+    uint64_t lm_head_bn64_sg8_calls = 0;
     uint64_t qkvg_v2_sg8_calls = 0;
     uint64_t qkvg_v2_sg16_calls = 0;
     uint64_t gate_up_v2_sg8_calls = 0;
@@ -848,6 +855,7 @@ struct MuseGlimmerModel::Impl {
         gate_up_sg8_calls = 0;
         std::memset(gate_up_sg8_variant_calls, 0, sizeof(gate_up_sg8_variant_calls));
         lm_head_sg8_calls = 0;
+        lm_head_bn64_sg8_calls = 0;
         qkvg_v2_sg8_calls = 0;
         qkvg_v2_sg16_calls = 0;
         gate_up_v2_sg8_calls = 0;
@@ -1046,9 +1054,9 @@ struct MuseGlimmerModel::Impl {
                     (unsigned long long)blit_calls,
                     (unsigned long long)blit_bytes);
         }
-        if (qkvg_sg8_calls > 0 || gate_up_sg8_calls > 0 || lm_head_sg8_calls > 0) {
+        if (qkvg_sg8_calls > 0 || gate_up_sg8_calls > 0 || lm_head_sg8_calls > 0 || lm_head_bn64_sg8_calls > 0) {
             fprintf(stderr,
-                    "[mg-trace] sg8_fused: qkvg=%llu gate_up=%llu(1p=%llu,2p=%llu,k128=%llu,dbuf=%llu,sglocal=%llu) lm_head=%llu\n",
+                    "[mg-trace] sg8_fused: qkvg=%llu gate_up=%llu(1p=%llu,2p=%llu,k128=%llu,dbuf=%llu,sglocal=%llu,8sg=%llu) lm_head=%llu bn64=%llu\n",
                     (unsigned long long)qkvg_sg8_calls,
                     (unsigned long long)gate_up_sg8_calls,
                     (unsigned long long)gate_up_sg8_variant_calls[1],
@@ -1056,7 +1064,9 @@ struct MuseGlimmerModel::Impl {
                     (unsigned long long)gate_up_sg8_variant_calls[3],
                     (unsigned long long)gate_up_sg8_variant_calls[4],
                     (unsigned long long)gate_up_sg8_variant_calls[5],
-                    (unsigned long long)lm_head_sg8_calls);
+                    (unsigned long long)gate_up_sg8_variant_calls[6],
+                    (unsigned long long)lm_head_sg8_calls,
+                    (unsigned long long)lm_head_bn64_sg8_calls);
         }
         if (qkvg_mpp32_calls > 0 || qkvg_mpp64_calls > 0 || qkvg_deq_sg8_calls > 0 ||
             gate_up_mpp32_calls > 0 || gate_up_mpp64_calls > 0 || gate_up_deq_sg8_calls > 0) {
@@ -1094,7 +1104,7 @@ struct MuseGlimmerModel::Impl {
             bool need_spec = false;
             bool b_false = false;
             for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                if (c.index == 1 || c.index == 2) {
+                if (c.index == 1 || c.index == 2 || c.index == 3) {
                     [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
                     need_spec = true;
                 }
@@ -1126,7 +1136,7 @@ struct MuseGlimmerModel::Impl {
             bool need_spec = false;
             bool b_false = false;
             for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                if (c.index == 1 || c.index == 2) {
+                if (c.index == 1 || c.index == 2 || c.index == 3) {
                     [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
                     need_spec = true;
                 }
@@ -1156,6 +1166,7 @@ struct MuseGlimmerModel::Impl {
         bool b_false = false;
         [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:1];
         [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:2];
+        [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:3];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
                                        constantValues:cv
@@ -1174,8 +1185,10 @@ struct MuseGlimmerModel::Impl {
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
         bool b1 = true;
         bool b2 = int4_fast_enabled;
+        bool b3 = int4_fast_enabled && packed_unpack_enabled;
         [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
         [cv setConstantValue:&b2 type:MTLDataTypeBool atIndex:2];
+        [cv setConstantValue:&b3 type:MTLDataTypeBool atIndex:3];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
                                        constantValues:cv
@@ -1199,8 +1212,10 @@ struct MuseGlimmerModel::Impl {
         [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:0];
         bool b1 = true;
         bool b2 = int4_fast_enabled;
+        bool b3 = int4_fast_enabled && packed_unpack_enabled;
         [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
         [cv setConstantValue:&b2 type:MTLDataTypeBool atIndex:2];
+        [cv setConstantValue:&b3 type:MTLDataTypeBool atIndex:3];
         NSError* err = nil;
         id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
                                        constantValues:cv
@@ -1242,8 +1257,10 @@ struct MuseGlimmerModel::Impl {
             int4_psos.p_gate_up_sg8_k128 = make_pso_fc1("mg_nvfp4_gate_up_swiglu_sg8_k128", true, true);
             int4_psos.p_gate_up_sg8_dbuf = make_pso_fc1("mg_nvfp4_gate_up_swiglu_sg8_dbuf", true, true);
             int4_psos.p_gate_up_sg8_sglocal = make_pso_fc1("mg_nvfp4_gate_up_swiglu_sg8_sglocal", true, true);
+            int4_psos.p_gate_up_sg8_8sg = make_pso_fc1("mg_nvfp4_gate_up_swiglu_sg8_8sg", true, true);
             int4_psos.p_qkvg_sg8 = make_pso_fc1("mg_nvfp4_qkvg_sg8", true, true);
             int4_psos.p_lm_sg8 = make_pso_fc1("mg_nvfp4_lm_head_sg8", true, true);
+            int4_psos.p_lm_bn64_sg8 = make_pso_fc1("mg_nvfp4_lm_head_bn64_sg8", true, true);
         }
         if (verify_v2_enabled) {
             int4_psos.p_linear_v2_sg8 = make_pso_fc1("mg_nvfp4_linear_v2_sg8", true, true);
@@ -1634,7 +1651,8 @@ struct MuseGlimmerModel::Impl {
                 [enc setBuffer:wu.sc offset:0 atIndex:4];
                 [enc setBuffer:y_buf offset:0 atIndex:5];
                 [enc setBytes:&gup length:sizeof(gup) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake((sg8_var == MgGateUpSg8Mode::EightSg) ? 256 : 128, 1, 1)];
                 if (trace_dispatch) {
                     df2_gate_up_v2_calls++;
                     gate_up_sg8_variant_calls[(size_t)sg8_var]++;
@@ -2287,6 +2305,7 @@ struct MuseGlimmerModel::Impl {
                 case MgGateUpSg8Mode::K128: return int4_psos.p_gate_up_sg8_k128;
                 case MgGateUpSg8Mode::Dbuf: return int4_psos.p_gate_up_sg8_dbuf;
                 case MgGateUpSg8Mode::SgLocal: return int4_psos.p_gate_up_sg8_sglocal;
+                case MgGateUpSg8Mode::EightSg: return int4_psos.p_gate_up_sg8_8sg;
                 default: return nil;
             }
         }
@@ -2296,6 +2315,7 @@ struct MuseGlimmerModel::Impl {
             case MgGateUpSg8Mode::K128: return p_gate_up_sg8_k128;
             case MgGateUpSg8Mode::Dbuf: return p_gate_up_sg8_dbuf;
             case MgGateUpSg8Mode::SgLocal: return p_gate_up_sg8_sglocal;
+            case MgGateUpSg8Mode::EightSg: return p_gate_up_sg8_8sg;
             default: return nil;
         }
     }
@@ -2365,7 +2385,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:d_mlp_act offset:0 atIndex:5];
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake((sg8_var == MgGateUpSg8Mode::EightSg) ? 256 : 128, 1, 1)];
         } else if (M >= 9u && M <= 16u &&
                    try_encode_gate_up_v2(enc, M, d_norm, lw.mlp_gate_proj, lw.mlp_up_proj,
                                          d_mlp_act, I, D, false)) {
@@ -2494,8 +2514,23 @@ struct MuseGlimmerModel::Impl {
         const float om = (out_mult_override >= 0.0f) ? out_mult_override : cfg.output_multiplier;
         const float sc = (softcap_override >= 0.0f) ? softcap_override : logit_softcap;
         id<MTLComputePipelineState> l_lm_sg8 = i4 ? int4_psos.p_lm_sg8 : p_lm_sg8;
+        id<MTLComputePipelineState> l_lm_bn64_sg8 = i4 ? int4_psos.p_lm_bn64_sg8 : p_lm_bn64_sg8;
         id<MTLComputePipelineState> l_lm_mpp32 = i4 ? int4_psos.p_lm_mpp32 : p_lm_mpp32;
         id<MTLComputePipelineState> l_lm1 = i4 ? int4_psos.p_lm1 : p_lm1;
+        if (packed_unpack_enabled && n_logits >= 4u && n_logits <= 8u && V > 0u && D > 0u &&
+            (D & 15u) == 0u && k_ok_q && l_lm_bn64_sg8 != nil) {
+            if (trace_dispatch) lm_head_bn64_sg8_calls++;
+            MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
+            [enc setComputePipelineState:l_lm_bn64_sg8];
+            [enc setBuffer:x_buf offset:0 atIndex:0];
+            [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
+            [enc setBuffer:lm_head.sc offset:0 atIndex:2];
+            [enc setBuffer:logits_buf offset:0 atIndex:3];
+            [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((V + 63u) / 64u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         if (verify_v2_min_m > 0u && n_logits >= verify_v2_min_m && n_logits <= 16u && V > 0u && D > 0u &&
             (D & 15u) == 0u && k_ok_q) {
             const bool is_sg16 = (n_logits > 8u);
@@ -2869,8 +2904,10 @@ struct MuseGlimmerModel::Impl {
         p_gate_up_sg8_k128 = nil;
         p_gate_up_sg8_dbuf = nil;
         p_gate_up_sg8_sglocal = nil;
+        p_gate_up_sg8_8sg = nil;
         p_qkvg_sg8 = nil;
         p_lm_sg8 = nil;
+        p_lm_bn64_sg8 = nil;
         p_splitk_reduce = nil;
         p_linear_v2_sg8 = nil;
         p_linear_v2_sg16 = nil;
@@ -2906,6 +2943,7 @@ struct MuseGlimmerModel::Impl {
         verify_v2_min_m = 0u;
         verify_v2_enabled = false;
         df2_fusion_enabled = false;
+        packed_unpack_enabled = false;
         pending_df2_commit = {};
         for (auto& s : test_saved_e5_pso) s = nil;
         for (auto& s : test_saved_e6_pso) s = nil;
@@ -2984,6 +3022,7 @@ struct MuseGlimmerModel::Impl {
         d.int4_fast = int4_fast_enabled ? "on" : "off";
         d.verify_v2 = mg_verify_v2_mode_name(verify_v2_min_m);
         d.df2_fusion = df2_fusion_enabled ? "on" : "off";
+        d.packed_unpack = packed_unpack_enabled ? "on" : "off";
         d.opt_profile_req = mg_opt_profile_name(opt_profile_req);
         d.opt_profile = mg_opt_profile_name(opt_profile_effective);
         d.gpu_df2_verify = mg_gpu_df2_verify_mode_name(gpu_df2_verify_mode);
@@ -3004,6 +3043,7 @@ struct MuseGlimmerModel::Impl {
         d.df2_bf16_v2_calls = df2_bf16_v2_calls;
         d.df2_fused_conv_calls = df2_fused_conv_calls;
         d.df2_fused_k_ring_calls = df2_fused_k_ring_calls;
+        d.lm_head_bn64_sg8_calls = lm_head_bn64_sg8_calls;
         d.gpu_cb_ms = gpu_cb_ms;
         d.attn_gqa_sram32 = attn_gqa_sram32_calls;
         d.attn_gqa_devq64 = attn_gqa_devq64_calls;
@@ -4221,6 +4261,17 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->df2_fusion_enabled = resolve_mg_df2_fusion_enabled(parsed.mode);
     }
     {
+        const char* puev = std::getenv("WARPGRID_MG_PACKED_UNPACK");
+        const auto parsed = parse_mg_packed_unpack_env(puev);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_PACKED_UNPACK='%s'; keeping default auto\n",
+                    puev);
+        }
+        impl_->packed_unpack_mode = parsed.mode;
+        impl_->packed_unpack_enabled = resolve_mg_packed_unpack_enabled(parsed.mode);
+    }
+    {
         const char* opev = std::getenv("WARPGRID_MG_OPT_PROFILE");
         const auto parsed = parse_mg_opt_profile_env(opev);
         if (!parsed.valid) {
@@ -4335,6 +4386,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         prof_in.int4_fast_mode = impl_->int4_fast_mode;
         prof_in.verify_v2_mode = impl_->verify_v2_mode;
         prof_in.df2_fusion_mode = impl_->df2_fusion_mode;
+        prof_in.packed_unpack_mode = impl_->packed_unpack_mode;
         const auto prof_plan = muse_glimmer_resolve_exec_profile(prof_in);
         impl_->opt_profile_effective = prof_plan.profile_effective;
         impl_->prefers_fixed_spec_k = prof_plan.prefers_fixed_spec_k;
@@ -4349,6 +4401,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->verify_v2_min_m = prof_plan.verify_v2_min_m;
         impl_->verify_v2_enabled = (prof_plan.verify_v2_min_m > 0u);
         impl_->df2_fusion_enabled = prof_plan.df2_fusion_enabled;
+        impl_->packed_unpack_enabled = prof_plan.packed_unpack_enabled;
         if (std::strcmp(prof_plan.fallback_reason, "none") != 0) {
             impl_->last_fallback_reason = prof_plan.fallback_reason;
             fprintf(stderr,
@@ -4412,8 +4465,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_gate_up_sg8_k128 = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8_k128");
         impl_->p_gate_up_sg8_dbuf = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8_dbuf");
         impl_->p_gate_up_sg8_sglocal = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8_sglocal");
+        impl_->p_gate_up_sg8_8sg = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_sg8_8sg");
         impl_->p_qkvg_sg8 = impl_->make_pso_optional("mg_nvfp4_qkvg_sg8");
         impl_->p_lm_sg8 = impl_->make_pso_optional("mg_nvfp4_lm_head_sg8");
+        impl_->p_lm_bn64_sg8 = impl_->make_pso_optional("mg_nvfp4_lm_head_bn64_sg8");
     }
     if (impl_->verify_v2_enabled) {
         impl_->p_linear_v2_sg8 = impl_->make_pso_optional("mg_nvfp4_linear_v2_sg8");
@@ -4493,7 +4548,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         const char* kvonly_str = mg_kv_only_prefill_mode_name(impl_->kv_only_prefill_mode <= 0 ? 0 : impl_->kv_only_prefill_mode);
         impl_->pso_summary_str = opt_summary;
         fprintf(stderr,
-                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d opt_profile=%s(req=%s) linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s gqa_balanced_split=%s attn_t1_gqa=%s df2_attn_gqa=%s sg8_verify=%s gate_up_sg8=%s(req=%s,tg_mem=%zu,max_thr=%zu) prefill_gemm=%s kv_only_prefill=%s prefix_blit_coalesce=%s gpu_df2_verify=%s resident_bf16=%s int4_fast=%s verify_v2=%s df2_fusion=%s trace=%d prefix_snaps=%s optional=[%s]\n",
+                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d opt_profile=%s(req=%s) linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s gqa_balanced_split=%s attn_t1_gqa=%s df2_attn_gqa=%s sg8_verify=%s gate_up_sg8=%s(req=%s,tg_mem=%zu,max_thr=%zu) prefill_gemm=%s kv_only_prefill=%s prefix_blit_coalesce=%s gpu_df2_verify=%s resident_bf16=%s int4_fast=%s verify_v2=%s df2_fusion=%s packed_unpack=%s trace=%d prefix_snaps=%s optional=[%s]\n",
                 precompiled,
                 mg_opt_profile_name(impl_->opt_profile_effective),
                 mg_opt_profile_name(impl_->opt_profile_req),
@@ -4510,6 +4565,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 impl_->int4_fast_enabled ? "on" : "off",
                 mg_verify_v2_mode_name(impl_->verify_v2_min_m),
                 impl_->df2_fusion_enabled ? "on" : "off",
+                impl_->packed_unpack_enabled ? "on" : "off",
                 impl_->trace_dispatch ? 1 : 0, psnaps_str.c_str(), opt_summary.c_str());
     }
 
@@ -6687,7 +6743,7 @@ struct E7TraceSnapshot {
     uint64_t attn_t1_gqa_calls = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
-    uint64_t gate_up_sg8_variant_calls[6] = {};
+    uint64_t gate_up_sg8_variant_calls[7] = {};
     uint64_t gqa_balanced_split_calls = 0;
     double snapshot_save_ms = 0.0;
     double snapshot_restore_ms = 0.0;
@@ -6704,6 +6760,7 @@ struct E7TraceSnapshot {
     uint64_t df2_bf16_v2_calls = 0;
     uint64_t df2_fused_conv_calls = 0;
     uint64_t df2_fused_k_ring_calls = 0;
+    uint64_t lm_head_bn64_sg8 = 0;
 };
 
 struct GateUpPsoInfo {
@@ -6734,7 +6791,7 @@ struct RuntimeStateSnapshot {
     char resident_bf16_reason[64] = {};
     int gate_up_sg8_mode = -1;
     int gate_up_sg8_resolved = 0;
-    GateUpPsoInfo gate_up_pso[6] = {};
+    GateUpPsoInfo gate_up_pso[7] = {};
 };
 
 E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m) {
@@ -6778,9 +6835,10 @@ E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m) {
     s.df2_bf16_v2_calls = impl->df2_bf16_v2_calls;
     s.df2_fused_conv_calls = impl->df2_fused_conv_calls;
     s.df2_fused_k_ring_calls = impl->df2_fused_k_ring_calls;
+    s.lm_head_bn64_sg8 = impl->lm_head_bn64_sg8_calls;
     const size_t n_copy = std::min<size_t>((size_t)MgAttnFallback::Count, 16u);
     for (size_t i = 0; i < n_copy; ++i) s.attn_fallback_counts[i] = impl->attn_fallback_counts[i];
-    for (size_t i = 0; i < 6u; ++i) s.gate_up_sg8_variant_calls[i] = impl->gate_up_sg8_variant_calls[i];
+    for (size_t i = 0; i < 7u; ++i) s.gate_up_sg8_variant_calls[i] = impl->gate_up_sg8_variant_calls[i];
     return s;
 }
 
@@ -6808,7 +6866,7 @@ RuntimeStateSnapshot inspect_runtime_state(const MuseGlimmerModel& m) {
     std::snprintf(s.resident_bf16_reason, sizeof(s.resident_bf16_reason), "%s", impl->resident_bf16_reason.c_str());
     s.gate_up_sg8_mode = (int)impl->gate_up_sg8_mode;
     s.gate_up_sg8_resolved = (int)impl->resolve_gate_up_sg8_variant();
-    for (int i = 1; i <= 5; ++i) {
+    for (int i = 1; i <= 6; ++i) {
         id<MTLComputePipelineState> pso = impl->gate_up_sg8_pso_for((MgGateUpSg8Mode)i);
         if (pso != nil) {
             s.gate_up_pso[i].present = true;
@@ -6983,7 +7041,7 @@ int run_gate_up_probe(MuseGlimmerModel& m, uint32_t M, uint32_t I, uint32_t D,
         std::memcpy(h_y, bY.contents, y_elems * 2u);
     }
     auto e7 = read_e7_trace(m);
-    for (int i = 1; i <= 5; ++i) {
+    for (int i = 1; i <= 6; ++i) {
         if (e7.gate_up_sg8_variant_calls[i] == 1u) picked_var = i;
     }
     return picked_var;
