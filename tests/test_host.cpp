@@ -27469,6 +27469,68 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::resolve_mg_gqa_balanced_split_enabled(0));
         EXPECT_TRUE(ink::resolve_mg_gqa_balanced_split_enabled(1));
     });
+
+
+    run_test("muse_glimmer_e11c_prefix_blit_coalesce_runs_and_env", []() {
+        // Fully contiguous 0..127 -> 1 run
+        std::vector<int32_t> contig(128);
+        for (int i = 0; i < 128; ++i) contig[(size_t)i] = i;
+        auto r1 = ink::mg_coalesce_kv_block_runs(contig.data(), 0, 128);
+        EXPECT_EQ(r1.size(), 1u);
+        EXPECT_EQ(r1[0].logical_start, 0);
+        EXPECT_EQ(r1[0].phys_start, 0);
+        EXPECT_EQ(r1[0].count, 128);
+
+        // Delta save start_blk > 0
+        auto rd = ink::mg_coalesce_kv_block_runs(contig.data(), 40, 128);
+        EXPECT_EQ(rd.size(), 1u);
+        EXPECT_EQ(rd[0].logical_start, 40);
+        EXPECT_EQ(rd[0].phys_start, 40);
+        EXPECT_EQ(rd[0].count, 88);
+
+        // Fragmented / reversed -> N runs
+        const int32_t frag[4] = {9, 5, 2, 8};
+        auto rf = ink::mg_coalesce_kv_block_runs(frag, 0, 4);
+        EXPECT_EQ(rf.size(), 4u);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_EQ(rf[(size_t)i].logical_start, i);
+            EXPECT_EQ(rf[(size_t)i].phys_start, frag[i]);
+            EXPECT_EQ(rf[(size_t)i].count, 1);
+        }
+
+        // Mid-table branch -> 2 runs
+        const int32_t mid[5] = {2, 3, 4, 9, 10};
+        auto rm = ink::mg_coalesce_kv_block_runs(mid, 0, 5);
+        EXPECT_EQ(rm.size(), 2u);
+        EXPECT_EQ(rm[0].logical_start, 0);
+        EXPECT_EQ(rm[0].phys_start, 2);
+        EXPECT_EQ(rm[0].count, 3);
+        EXPECT_EQ(rm[1].logical_start, 3);
+        EXPECT_EQ(rm[1].phys_start, 9);
+        EXPECT_EQ(rm[1].count, 2);
+
+        // Empty / invalid
+        EXPECT_EQ(ink::mg_coalesce_kv_block_runs(contig.data(), 10, 10).size(), 0u);
+        EXPECT_EQ(ink::mg_coalesce_kv_block_runs(contig.data(), 12, 10).size(), 0u);
+        EXPECT_EQ(ink::mg_coalesce_kv_block_runs(nullptr, 0, 5).size(), 0u);
+
+        // INT32_MAX overflow guard
+        const int32_t ovf[2] = {INT32_MAX, 0};
+        auto ro = ink::mg_coalesce_kv_block_runs(ovf, 0, 2);
+        EXPECT_EQ(ro.size(), 2u);
+
+        // Env parser
+        EXPECT_EQ(ink::parse_mg_prefix_blit_coalesce_env(nullptr).mode, -1);
+        EXPECT_EQ(ink::parse_mg_prefix_blit_coalesce_env("auto").mode, -1);
+        EXPECT_EQ(ink::parse_mg_prefix_blit_coalesce_env("off").mode, 0);
+        EXPECT_EQ(ink::parse_mg_prefix_blit_coalesce_env("0").mode, 0);
+        EXPECT_EQ(ink::parse_mg_prefix_blit_coalesce_env("on").mode, 1);
+        EXPECT_EQ(ink::parse_mg_prefix_blit_coalesce_env("1").mode, 1);
+        EXPECT_TRUE(!ink::parse_mg_prefix_blit_coalesce_env("bogus").valid);
+        EXPECT_TRUE(!ink::resolve_mg_prefix_blit_coalesce_enabled(-1));
+        EXPECT_TRUE(!ink::resolve_mg_prefix_blit_coalesce_enabled(0));
+        EXPECT_TRUE(ink::resolve_mg_prefix_blit_coalesce_enabled(1));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

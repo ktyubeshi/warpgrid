@@ -52,6 +52,7 @@ public:
         std::string gate_up_sg8;
         std::string prefill_gemm;
         std::string prefix_snaps;
+        std::string prefix_blit_coalesce;
         std::string resident_bf16;
         std::string pso_summary;
         std::string fallback_reason;
