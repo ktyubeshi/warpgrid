@@ -36,6 +36,11 @@ def run_single(
 ) -> Tuple[dict, Optional[dict]]:
     env = os.environ.copy()
     env.pop("WARPGRID_MG_TRACE_DISPATCH", None)
+    for k, v in case.get("env", {}).items():
+        if v is None:
+            env.pop(k, None)
+        else:
+            env[k] = str(v)
     for k, v in extra_env.items():
         if v is None:
             env.pop(k, None)
@@ -58,9 +63,10 @@ def run_single(
         "--bench-jsonl", jsonl_path,
     ])
     if "prompt_file" in case:
-        cmd.extend(["--bench-prompt-file", case["prompt_file"]])
+        with open(case["prompt_file"], "r", encoding="utf-8") as pf:
+            cmd.extend(["--prompt", pf.read()])
     elif "prompt" in case:
-        cmd.extend(["--bench-prompt", case["prompt"]])
+        cmd.extend(["--prompt", case["prompt"]])
 
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if proc.returncode != 0:
