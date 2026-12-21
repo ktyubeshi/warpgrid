@@ -907,4 +907,220 @@ inline MgEnvParseResult muse_glimmer_parse_kv_only_prefill_env(const char* ev) {
     return r;
 }
 
+
+enum class MgSpecPolicy : int8_t {
+    Auto = -1,
+    Fixed = 0,
+    VcapOnly = 1,
+    DraftOnly = 2,
+    Both = 3
+};
+
+inline const char* mg_spec_policy_name(MgSpecPolicy p) {
+    switch (p) {
+        case MgSpecPolicy::Auto: return "auto";
+        case MgSpecPolicy::Fixed: return "fixed";
+        case MgSpecPolicy::VcapOnly: return "vcap_only";
+        case MgSpecPolicy::DraftOnly: return "draft_only";
+        case MgSpecPolicy::Both: return "both";
+    }
+    return "unknown";
+}
+
+inline MgEnvParseResult muse_glimmer_parse_spec_policy_env(const char* ev) {
+    MgEnvParseResult r{(int)MgSpecPolicy::Auto, true, false};
+    if (!ev || ev[0] == '\0' || std::strcmp(ev, "auto") == 0) {
+        r.mode = (int)MgSpecPolicy::Auto;
+        return r;
+    }
+    if (std::strcmp(ev, "fixed") == 0 || std::strcmp(ev, "off") == 0 || std::strcmp(ev, "0") == 0) {
+        r.mode = (int)MgSpecPolicy::Fixed;
+        return r;
+    }
+    if (std::strcmp(ev, "vcap_only") == 0 || std::strcmp(ev, "vcap") == 0) {
+        r.mode = (int)MgSpecPolicy::VcapOnly;
+        return r;
+    }
+    if (std::strcmp(ev, "draft_only") == 0 || std::strcmp(ev, "draft") == 0) {
+        r.mode = (int)MgSpecPolicy::DraftOnly;
+        return r;
+    }
+    if (std::strcmp(ev, "both") == 0 || std::strcmp(ev, "on") == 0 || std::strcmp(ev, "1") == 0) {
+        r.mode = (int)MgSpecPolicy::Both;
+        return r;
+    }
+    r.mode = (int)MgSpecPolicy::Auto;
+    r.valid = false;
+    return r;
+}
+
+// Empirically calibrated M3 Ultra SG8 staircase cost model (from e13_fixed_sweep.jsonl, 2026-12-21).
+// Draft/Verify are separated because E13 distinguishes draft_k (before draft) from verify_k (after draft).
+struct MgM3SpecCostModel {
+    // Measured DF2 draft median time (ms) at short ctx (<512) for draft_k in [0..15]:
+    // k=1: 9.70, k=3: 11.29, k=5: 10.71, k=7: 10.86, k=15: 17.34
+    double draft_ms[16] = {
+        0.0, 9.70, 10.50, 11.29, 11.00, 10.71, 10.78, 10.86,
+        17.34, 17.34, 17.34, 17.34, 17.34, 17.34, 17.34, 17.34
+    };
+    // Measured Target verify median time (ms) at short ctx (<512) for M_verify = verify_k + 1 in [0..16]:
+    // M=1(nonspec): 27.15, M=2(k=1): 36.37, M=4(k=3): 41.95, M=6(k=5): 42.39, M=8(k=7): 43.02, M=16(k=15): 73.62
+    double verify_ms[17] = {
+        0.0, 27.15, 36.37, 39.20, 41.95, 42.17, 42.39, 42.70,
+        43.02, 73.62, 73.62, 73.62, 73.62, 73.62, 73.62, 73.62, 73.62
+    };
+    double commit_ms = 0.85;
+    // Measured 0 -> ~2K slope: verify +1.28 ms / 2K tok (~6.4e-4 ms/tok), draft +4.55 ms / 2K tok (capped at DF2 window=2048).
+    double attn_slope_ms_per_tok = 6.4e-4;
+    double draft_ctx_slope_ms_per_tok = 2.27e-3;
+    double draft_ctx_cap_tokens = 2048.0;
+
+    double round_cost_ms(int draft_k, int verify_k, int kv_len) const {
+        const int dk = std::clamp(draft_k, 1, 15);
+        const int vm = std::clamp(verify_k + 1, 2, 16);
+        const double kv_extra = (kv_len > 0) ? (double)kv_len * attn_slope_ms_per_tok : 0.0;
+        const double d_extra = (kv_len > 0) ? std::min((double)kv_len, draft_ctx_cap_tokens) * draft_ctx_slope_ms_per_tok : 0.0;
+        return draft_ms[dk] + d_extra + verify_ms[vm] + commit_ms + kv_extra;
+    }
+
+    double verify_only_cost_ms(int verify_k, int kv_len) const {
+        const int vm = std::clamp(verify_k + 1, 2, 16);
+        const double kv_extra = (kv_len > 0) ? (double)kv_len * attn_slope_ms_per_tok : 0.0;
+        return verify_ms[vm] + commit_ms + kv_extra;
+    }
+};
+
+inline int mg_m3_clamp_adaptive_k(int configured_k, int rem, int ctx_rem, int df2_block_size, int hard_max = 15) {
+    int cap = std::min({configured_k, 7, hard_max});
+    if (df2_block_size > 1) cap = std::min(cap, df2_block_size - 1);
+    if (rem > 0) cap = std::min(cap, rem);
+    if (ctx_rem > 0) cap = std::min(cap, ctx_rem);
+    return std::max(0, cap);
+}
+
+// M3-calibrated verify_k selection (uses verify_only_cost_ms because draft has already run).
+// Restricts candidates to [1..limit] and honors SG8 staircase (won't trim 7->5 when marginal cost ~0).
+inline int mg_m3_select_verify_k(
+    int draft_k,
+    int rem,
+    int ctx_rem,
+    const float* confs,
+    int kv_len,
+    const MgM3SpecCostModel& model = MgM3SpecCostModel{}) {
+    int limit = draft_k;
+    if (rem > 0) limit = std::min(limit, rem);
+    if (ctx_rem > 0) limit = std::min(limit, ctx_rem);
+    if (limit <= 1 || !confs) return std::max(0, limit);
+
+    double best_rate = -1.0;
+    int best_k = limit;
+    for (int k = 1; k <= limit; ++k) {
+        double prod = 1.0;
+        double e_toks = 1.0;
+        for (int j = 0; j < k; ++j) {
+            double p = (double)confs[j];
+            if (p < 0.0) p = 0.0;
+            if (p > 1.0) p = 1.0;
+            prod *= p;
+            e_toks += prod;
+        }
+        const double cost = std::max(1e-3, model.verify_only_cost_ms(k, kv_len));
+        const double rate = e_toks / cost;
+        // Prefer larger k on near-tie within 0.2% to avoid needlessly trimming SG8 plateau upside.
+        if (rate > best_rate * 1.002) {
+            best_rate = rate;
+            best_k = k;
+        } else if (k > best_k && rate >= best_rate * 0.998) {
+            best_rate = std::max(best_rate, rate);
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
+// Adaptive draft_k controller for M3 Ultra SG8 staircase with hysteresis & safe bounds.
+// Candidate set {3, 7} (or {1, 3, 7}) — avoids k=4..6 inside the flat SG8 plateau unless capped by configured_k/rem.
+struct MgM3DraftLengthController {
+    double ema_acc_ratio = 0.0;
+    int samples = 0;
+    int current_k = 7;
+    int low_streak = 0;
+    int high_streak = 0;
+    int rounds_since_probe = 0;
+    bool initialized = false;
+
+    void reset(int configured_k = 7) {
+        ema_acc_ratio = 0.0;
+        samples = 0;
+        current_k = std::clamp(configured_k, 1, 7);
+        low_streak = 0;
+        high_streak = 0;
+        rounds_since_probe = 0;
+        initialized = true;
+    }
+
+    int select_draft_k(int configured_k, int rem, int ctx_rem, int df2_block_size, int hard_max = 15) {
+        const int cap = mg_m3_clamp_adaptive_k(configured_k, rem, ctx_rem, df2_block_size, hard_max);
+        if (cap <= 1) return cap;
+        if (!initialized) reset(cap);
+        if (samples < 3) return cap;
+        return std::clamp(current_k, 1, cap);
+    }
+
+    void observe(int draft_k, int verify_k, int accepted, int /*emitted*/, double /*round_ms*/,
+                 int configured_k, const MgM3SpecCostModel& model = MgM3SpecCostModel{}, int kv_len = 0) {
+        const int cap = std::clamp(configured_k, 1, 7);
+        if (!initialized) reset(cap);
+        const int vk = std::max(1, verify_k);
+        const double ratio = std::clamp((double)accepted / (double)vk, 0.0, 1.0);
+        const double alpha = (samples < 3) ? 0.5 : 0.3;
+        ema_acc_ratio = (samples == 0) ? ratio : (alpha * ratio + (1.0 - alpha) * ema_acc_ratio);
+        samples++;
+        rounds_since_probe++;
+
+        // Avoid stepping down from unobservable k: only compare step-down when we actually observed current_k.
+        const int cand_low = std::min(3, cap);
+        const int cand_tiny = 1;
+        if (draft_k >= cap && samples >= 3) {
+            // Estimate expected accepted tokens at k=cand_low vs k=cap from observed geometric-ish rate p = ema^(1/something)
+            // Conservative hysteresis: step down only if sustained very low acceptance (< 0.15 per slot -> < 1.05 avg at k=7).
+            const double avg_acc_cur = ema_acc_ratio * (double)vk;
+            const double cost_full = model.round_cost_ms(cap, cap, kv_len);
+            const double cost_low = model.round_cost_ms(cand_low, cand_low, kv_len);
+            const double cost_tiny = model.round_cost_ms(cand_tiny, cand_tiny, kv_len);
+            const double thr_low = (cost_low / cost_full) * (1.0 + avg_acc_cur) - 1.0;
+            const bool low_beats_full = (cap > cand_low) && (avg_acc_cur < 1.1 && (1.0 + std::min(avg_acc_cur, (double)cand_low)) / cost_low > (1.0 + avg_acc_cur) / cost_full);
+            const bool tiny_beats = (avg_acc_cur < 0.35 && (1.0 + std::min(avg_acc_cur, 1.0)) / cost_tiny > (1.0 + avg_acc_cur) / cost_full);
+            (void)thr_low;
+            if (tiny_beats || low_beats_full) {
+                low_streak++;
+                high_streak = 0;
+                if (low_streak >= 3) {
+                    current_k = tiny_beats ? cand_tiny : cand_low;
+                    low_streak = 0;
+                    rounds_since_probe = 0;
+                }
+            } else {
+                low_streak = 0;
+            }
+        } else if (current_k < cap) {
+            // Never permanently trap at short k: step back up on strong acceptance or periodic probe (every 8 rounds).
+            if (accepted >= verify_k || ema_acc_ratio >= 0.65) {
+                high_streak++;
+                if (high_streak >= 2 || accepted >= verify_k) {
+                    current_k = cap;
+                    high_streak = 0;
+                    low_streak = 0;
+                    rounds_since_probe = 0;
+                }
+            } else if (rounds_since_probe >= 8) {
+                current_k = cap;
+                rounds_since_probe = 0;
+                high_streak = 0;
+            }
+        }
+        current_k = std::clamp(current_k, 1, cap);
+    }
+};
+
 }

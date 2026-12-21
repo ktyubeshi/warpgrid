@@ -3254,18 +3254,48 @@ int main(int argc, char** argv) {
                         int spec_rounds = 0;
                         int spec_accepted = 0;
                         std::string stop_reason = "length";
-                        struct RoundRec { int draft_k, verify_k, accepted, committed, emitted; double round_ms; std::string stop_r; };
+                        struct RoundRec {
+                            int draft_k, verify_k, verify_m, accepted, committed, emitted;
+                            double draft_ms, verify_ms, commit_ms, round_ms;
+                            std::string stop_r;
+                        };
                         std::vector<RoundRec> rounds;
                         if (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0) {
                             mgmodel.commit_dspark_context((int)prompt_ids.size(), 0, 0, 0);
-                            const int k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
-                            std::vector<int32_t> drafts((size_t)k);
-                            std::vector<int32_t> vin((size_t)(k + 1));
-                            std::vector<int32_t> vout((size_t)(k + 1));
+                            const int cfg_k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
+                            const auto pol_parsed = ink::muse_glimmer_parse_spec_policy_env(std::getenv("WARPGRID_MG_SPEC_POLICY"));
+                            const auto pol_raw = (ink::MgSpecPolicy)pol_parsed.mode;
+                            const bool is_fixed = (pol_raw == ink::MgSpecPolicy::Fixed || pol_raw == ink::MgSpecPolicy::Auto);
+                            const bool use_vcap = (pol_raw == ink::MgSpecPolicy::VcapOnly || pol_raw == ink::MgSpecPolicy::Both);
+                            const bool use_dctrl = (pol_raw == ink::MgSpecPolicy::DraftOnly || pol_raw == ink::MgSpecPolicy::Both);
+                            ink::MgM3SpecCostModel m3_cost;
+                            ink::MgM3DraftLengthController dctrl;
+                            dctrl.reset(std::min(cfg_k, 7));
+                            std::vector<int32_t> drafts((size_t)cfg_k);
+                            std::vector<ink::DraftTokenDist> q_dists((size_t)cfg_k);
+                            std::vector<float> confs((size_t)cfg_k);
+                            std::vector<int32_t> vin((size_t)(cfg_k + 1));
+                            std::vector<int32_t> vout((size_t)(cfg_k + 1));
                             while (gen_steps + 1 < bench_tokens) {
                                 if (tok.is_stop_token(next_tok)) { stop_reason = "eos"; break; }
+                                const int rem_out = std::max(1, bench_tokens - (gen_steps + 1));
+                                const int ctx_rem = std::max(0, mgmodel.max_seq_len - pos - 1);
+                                const int cur_dk = is_fixed
+                                    ? std::min(cfg_k, std::max(0, ctx_rem))
+                                    : (use_dctrl
+                                           ? dctrl.select_draft_k(cfg_k, rem_out, ctx_rem, mgmodel.df2.block_size, ink::kMaxDraftTokens - 1)
+                                           : ink::mg_m3_clamp_adaptive_k(cfg_k, rem_out, ctx_rem, mgmodel.df2.block_size, ink::kMaxDraftTokens - 1));
+                                if (cur_dk <= 0) break;
                                 auto tr0 = std::chrono::steady_clock::now();
-                                int nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
+                                int nd = 0;
+                                if (mgmodel.df2.loaded && use_vcap) {
+                                    mgmodel.draft_tokens(next_tok, pos, cur_dk, drafts.data(), 0, nullptr, q_dists.data());
+                                    nd = std::min(cur_dk, std::max(1, mgmodel.df2.block_size - 1));
+                                } else {
+                                    nd = mgmodel.try_draft_tokens(next_tok, pos, cur_dk, drafts.data(), 0);
+                                }
+                                auto tr_d1 = std::chrono::steady_clock::now();
+                                const double draft_ms = std::chrono::duration<double, std::milli>(tr_d1 - tr0).count();
                                 if (nd <= 0) {
                                     next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
                                     mgmodel.commit_dspark_context(1, pos, 0, 0);
@@ -3274,14 +3304,25 @@ int main(int argc, char** argv) {
                                     ++gen_steps;
                                     continue;
                                 }
+                                int vk = nd;
+                                if (mgmodel.df2.loaded && use_vcap && nd > 1) {
+                                    for (int i = 0; i < nd; ++i) confs[(size_t)i] = q_dists[(size_t)i].pre_conf;
+                                    vk = ink::mg_m3_select_verify_k(nd, rem_out, ctx_rem, confs.data(), pos, m3_cost);
+                                }
                                 vin[0] = next_tok;
-                                for (int i = 0; i < nd; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
-                                mgmodel.forward_verify_greedy(vin.data(), nd + 1, pos, vout.data(), 0);
+                                for (int i = 0; i < vk; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                                auto tr_v0 = std::chrono::steady_clock::now();
+                                mgmodel.forward_verify_greedy(vin.data(), vk + 1, pos, vout.data(), 0);
+                                auto tr_v1 = std::chrono::steady_clock::now();
+                                const double verify_ms = std::chrono::duration<double, std::milli>(tr_v1 - tr_v0).count();
                                 int acc = 0;
-                                while (acc < nd && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
+                                while (acc < vk && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
                                 int emitted_kv = acc + 1;
+                                auto tr_c0 = std::chrono::steady_clock::now();
                                 mgmodel.rollback_conv_states(emitted_kv, 0);
                                 mgmodel.commit_dspark_context(emitted_kv, pos, 0, 0);
+                                auto tr_c1 = std::chrono::steady_clock::now();
+                                const double commit_ms = std::chrono::duration<double, std::milli>(tr_c1 - tr_c0).count();
                                 ++spec_rounds;
                                 spec_accepted += acc;
                                 int kept = 0;
@@ -3294,9 +3335,11 @@ int main(int argc, char** argv) {
                                     if (tok.is_stop_token(dt)) { next_tok = dt; rstop = "eos"; stop_reason = "eos"; break; }
                                 }
                                 if (tok.is_stop_token(next_tok)) {
-                                    pos += emitted_kv;
                                     auto tr1 = std::chrono::steady_clock::now();
-                                    if (log_trial) rounds.push_back({k, nd + 1, acc, emitted_kv, kept, std::chrono::duration<double, std::milli>(tr1 - tr0).count(), rstop});
+                                    const double round_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+                                    if (use_dctrl) dctrl.observe(cur_dk, vk, acc, kept, round_ms, cfg_k, m3_cost, pos);
+                                    pos += emitted_kv;
+                                    if (log_trial) rounds.push_back({cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop});
                                     break;
                                 }
                                 next_tok = vout[(size_t)acc];
@@ -3305,9 +3348,11 @@ int main(int argc, char** argv) {
                                     ++gen_steps;
                                     ++kept;
                                 }
-                                pos += emitted_kv;
                                 auto tr1 = std::chrono::steady_clock::now();
-                                if (log_trial) rounds.push_back({k, nd + 1, acc, emitted_kv, kept, std::chrono::duration<double, std::milli>(tr1 - tr0).count(), rstop});
+                                const double round_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+                                if (use_dctrl) dctrl.observe(cur_dk, vk, acc, kept, round_ms, cfg_k, m3_cost, pos);
+                                pos += emitted_kv;
+                                if (log_trial) rounds.push_back({cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop});
                             }
                         } else {
                             for (int step = 1; step < bench_tokens; ++step) {
@@ -3363,9 +3408,14 @@ int main(int argc, char** argv) {
                                    << ",\"trial_idx\":" << trial_idx
                                    << ",\"draft_k\":" << rr.draft_k
                                    << ",\"verify_k\":" << rr.verify_k
+                                   << ",\"verify_m\":" << rr.verify_m
                                    << ",\"accepted\":" << rr.accepted
                                    << ",\"committed_inputs\":" << rr.committed
                                    << ",\"emitted\":" << rr.emitted
+                                   << ",\"draft_ms\":" << rr.draft_ms
+                                   << ",\"verify_ms\":" << rr.verify_ms
+                                   << ",\"commit_ms\":" << rr.commit_ms
+                                   << ",\"wall_ms\":" << rr.round_ms
                                    << ",\"round_ms\":" << rr.round_ms
                                    << ",\"stop_reason\":\"" << rr.stop_r << "\""
                                    << "}\n";

@@ -5,6 +5,7 @@
 #include "prefill_scout.hpp"
 #include "prefix_cache.hpp"
 #include "models/ergo/hicache.hpp"
+#include "models/muse_glimmer/config.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
@@ -310,6 +311,25 @@ class OpenAIServer : public HttpServerBase {
         };
 
         VcapCostTracker vcap_cost_tracker;
+        const bool env_vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
+        const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
+#if defined(WARPGRID_METAL)
+        const char* mg_spec_env = getenv("WARPGRID_MG_SPEC_POLICY");
+        const auto mg_spec_parsed = muse_glimmer_parse_spec_policy_env(mg_spec_env);
+        if (!mg_spec_parsed.valid && tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
+            fprintf(stderr, "[warpgrid] Warning: invalid WARPGRID_MG_SPEC_POLICY='%s'; using auto\n", mg_spec_env);
+        }
+        const MgSpecPolicy mg_spec_policy = (MgSpecPolicy)mg_spec_parsed.mode;
+        // Default Auto resolves to Fixed (legacy VCAP disabled on M3 unless explicitly opted in; updated after E13 policy sweep).
+        const MgSpecPolicy eff_mg_spec_policy = (mg_spec_policy == MgSpecPolicy::Auto) ? MgSpecPolicy::Fixed : mg_spec_policy;
+        const bool use_m3_mg_spec = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) &&
+                                    (mg_spec_policy == MgSpecPolicy::VcapOnly ||
+                                     mg_spec_policy == MgSpecPolicy::DraftOnly ||
+                                     mg_spec_policy == MgSpecPolicy::Both);
+        const MgM3SpecCostModel mg_m3_cost;
+        std::vector<MgM3DraftLengthController> mg_draft_ctrls((size_t)std::max(1, max_slots));
+        (void)eff_mg_spec_policy;
+#endif
 
         while (!stop_worker_) {
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
@@ -991,6 +1011,19 @@ class OpenAIServer : public HttpServerBase {
                 int ctx_rem = std::max(0, model_.max_seq_len - r->pos - 1);
                 int cur_k = is_df2 ? std::min(model_.draft_k, ctx_rem)
                                    : std::min(std::min(r->dyn_k, model_.draft_k), std::min(rem, ctx_rem));
+#if defined(WARPGRID_METAL)
+                const bool use_m3_draft_ctrl = is_df2 && use_m3_mg_spec &&
+                    (mg_spec_policy == MgSpecPolicy::DraftOnly || mg_spec_policy == MgSpecPolicy::Both);
+                const bool use_m3_vcap = is_df2 && use_m3_mg_spec &&
+                    (mg_spec_policy == MgSpecPolicy::VcapOnly || mg_spec_policy == MgSpecPolicy::Both);
+                if (is_df2 && use_m3_mg_spec && r->generated <= 1) {
+                    mg_draft_ctrls[(size_t)r->slot_id].reset(std::min(model_.draft_k, 7));
+                }
+                if (use_m3_draft_ctrl && cur_k >= 1) {
+                    cur_k = mg_draft_ctrls[(size_t)r->slot_id].select_draft_k(
+                        model_.draft_k, rem, ctx_rem, kMaxDraftTokens, kMaxDraftTokens - 1);
+                }
+#endif
                 if (cur_k >= 1) {
                 int32_t drafts[kMaxDraftTokens], verify_in[kMaxDraftTokens], verify_out[kMaxDraftTokens];
                 if (!ensure_blocks(r->slot_id, r->pos + cur_k + 1)) {
@@ -1002,8 +1035,6 @@ class OpenAIServer : public HttpServerBase {
                 DraftTokenDist h_q_dists[kMaxDraftTokens] = {};
                 std::vector<std::vector<std::pair<double, int32_t>>> q_vec;
                 const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptr = nullptr;
-                static const bool vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
-                static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                 int verify_k = cur_k;
                 auto t_vcap0 = std::chrono::steady_clock::now();
                 if (is_df2 && r->temperature > 0.0f) {
@@ -1017,7 +1048,15 @@ class OpenAIServer : public HttpServerBase {
                     model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0, &sel_p, h_q_dists);
                     if (force_verify_k > 0) {
                         verify_k = std::min(cur_k, force_verify_k);
-                    } else if (vcap_enabled && cur_k > 1) {
+#if defined(WARPGRID_METAL)
+                    } else if (use_m3_vcap && cur_k > 1) {
+                        float confs[kMaxDraftTokens];
+                        for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
+                        verify_k = mg_m3_select_verify_k(cur_k, rem, ctx_rem, confs, r->pos, mg_m3_cost);
+                    } else if (use_m3_mg_spec) {
+                        verify_k = cur_k;
+#endif
+                    } else if (env_vcap_enabled && cur_k > 1) {
                         float confs[kMaxDraftTokens];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
                         verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
@@ -1028,7 +1067,15 @@ class OpenAIServer : public HttpServerBase {
                     model_.draft_tokens(r->last_tok, r->pos, cur_k, drafts, 0, nullptr, h_q_dists);
                     if (force_verify_k > 0) {
                         verify_k = std::min(cur_k, force_verify_k);
-                    } else if (vcap_enabled && cur_k > 1) {
+#if defined(WARPGRID_METAL)
+                    } else if (use_m3_vcap && cur_k > 1) {
+                        float confs[kMaxDraftTokens];
+                        for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
+                        verify_k = mg_m3_select_verify_k(cur_k, rem, ctx_rem, confs, r->pos, mg_m3_cost);
+                    } else if (use_m3_mg_spec) {
+                        verify_k = cur_k;
+#endif
+                    } else if (env_vcap_enabled && cur_k > 1) {
                         float confs[kMaxDraftTokens];
                         for (int j = 0; j < cur_k; ++j) confs[j] = h_q_dists[j].pre_conf;
                         verify_k = select_vcap_verify_k(1, cur_k, rem, model_.max_batch_tokens, confs, cur_k, r->pos, model_.tp_size, &vcap_cost_tracker);
@@ -1097,6 +1144,12 @@ class OpenAIServer : public HttpServerBase {
                     double round_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_vcap0).count();
                     vcap_cost_tracker.observe(1, verify_k + 1, r->pos, round_ms, model_.tp_size);
+#if defined(WARPGRID_METAL)
+                    if (use_m3_draft_ctrl) {
+                        mg_draft_ctrls[(size_t)r->slot_id].observe(
+                            cur_k, verify_k, acc, emitted, round_ms, model_.draft_k, mg_m3_cost, r->pos);
+                    }
+#endif
                 }
 
                 bool done = false;
@@ -1194,8 +1247,6 @@ class OpenAIServer : public HttpServerBase {
                             h_sel_params[b].top_k = 0;
                         }
                     }
-                    static const bool vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
-                    static const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
                     int draft_k_batch = is_df2 ? std::min(model_.draft_k, std::max(batch_k, 1)) : batch_k;
                     auto t_vcap_batch0 = std::chrono::steady_clock::now();
                     if (is_df2 && B > 1) {
@@ -1205,7 +1256,7 @@ class OpenAIServer : public HttpServerBase {
                             h_batch_q);
                         if (force_verify_k > 0) {
                             batch_k = std::min(batch_k, force_verify_k);
-                        } else if (vcap_enabled && draft_k_batch > 1 && should_use_batch_vcap(is_df2, B, any_stochastic)) {
+                        } else if (env_vcap_enabled && draft_k_batch > 1 && should_use_batch_vcap(is_df2, B, any_stochastic)) {
                             for (int b = 0; b < B; ++b) {
                                 for (int j = 0; j < draft_k_batch; ++j) {
                                     confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
@@ -1253,7 +1304,7 @@ class OpenAIServer : public HttpServerBase {
                         if (is_df2) {
                             if (force_verify_k > 0) {
                                 batch_k = std::min(draft_k_batch, force_verify_k);
-                            } else if (vcap_enabled && draft_k_batch > 1) {
+                            } else if (env_vcap_enabled && draft_k_batch > 1) {
                                 for (int b = 0; b < B; ++b) {
                                     for (int j = 0; j < draft_k_batch; ++j) {
                                         confs[(size_t)b * draft_k_batch + j] = h_batch_q[(size_t)b * draft_k_batch + j].pre_conf;
