@@ -3054,6 +3054,7 @@ int main(int argc, char** argv) {
                    << ",\"quant_format\":\"" << wg_json_escape(sd.quant_format) << "\""
                    << ",\"int4_fast\":\"" << wg_json_escape(sd.int4_fast) << "\""
                    << ",\"verify_v2\":\"" << wg_json_escape(sd.verify_v2) << "\""
+                   << ",\"df2_fusion\":\"" << wg_json_escape(sd.df2_fusion) << "\""
                    << ",\"opt_profile_req\":\"" << wg_json_escape(sd.opt_profile_req) << "\""
                    << ",\"opt_profile\":\"" << wg_json_escape(sd.opt_profile) << "\""
                    << ",\"gpu_df2_verify\":\"" << wg_json_escape(sd.gpu_df2_verify) << "\""

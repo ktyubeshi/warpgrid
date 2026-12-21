@@ -60,6 +60,7 @@ public:
         std::string quant_format;
         std::string int4_fast;
         std::string verify_v2;
+        std::string df2_fusion;
         std::string opt_profile_req;
         std::string opt_profile;
         std::string gpu_df2_verify;
@@ -89,6 +90,10 @@ public:
         uint64_t df2_chained_round_calls = 0;
         uint64_t df2_attn_gqa_calls = 0;
         uint64_t df2_attn_legacy_calls = 0;
+        uint64_t df2_pipelined_commits = 0;
+        uint64_t df2_bf16_v2_calls = 0;
+        uint64_t df2_fused_conv_calls = 0;
+        uint64_t df2_fused_k_ring_calls = 0;
         uint32_t splits_req_min = 0;
         uint32_t splits_req_max = 0;
         uint32_t splits_act_min = 0;

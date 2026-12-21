@@ -45,6 +45,38 @@ struct Q4Df2RingKvParams { uint32_t T; uint32_t start_pos; uint32_t cap; uint32_
 struct Df2RmsParams { uint32_t T; uint32_t D; float eps; };
 struct Df2QkRopeParams { uint32_t start_pos; uint32_t T; uint32_t n_heads; uint32_t head_dim; float rope_theta; float eps; };
 struct Df2ConvParams { uint32_t T; uint32_t D; uint32_t group_size; uint32_t half_idx; };
+struct MgDf2KRopeRingParams {
+    uint32_t anchor_pos;
+    uint32_t T;
+    uint32_t Hkv;
+    uint32_t head_dim;
+    uint32_t cap;
+    float rope_theta;
+    float eps;
+};
+struct MgBf16V2LinearParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t num_splits;
+    uint32_t split_stride;
+};
+struct MgDf2ReduceConv0Params {
+    uint32_t B;
+    uint32_t D;
+    uint32_t group_size;
+    uint32_t nG;
+    uint32_t num_splits;
+    uint32_t split_stride;
+};
+struct MgDf2ConvAddRmsParams {
+    uint32_t T;
+    uint32_t D;
+    uint32_t group_size;
+    float eps;
+    uint32_t norm_row_offset;
+    uint32_t sum_rounded_bf16;
+};
 struct Df2DraftAttnParams {
     uint32_t anchor_pos; uint32_t B; uint32_t cap; uint32_t is_local;
     uint32_t window_size; uint32_t n_heads; uint32_t n_kv_heads; uint32_t head_dim;
@@ -490,6 +522,11 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_df2_add_rmsnorm = nil;
     id<MTLComputePipelineState> p_df2_qk_rope = nil;
     id<MTLComputePipelineState> p_df2_qk_rope_fused = nil;
+    id<MTLComputePipelineState> p_df2_k_rope_store_ring_kv = nil;
+    id<MTLComputePipelineState> p_bf16_linear_v2_sg8 = nil;
+    id<MTLComputePipelineState> p_bf16_linear_v2_sg16 = nil;
+    id<MTLComputePipelineState> p_df2_splitk_reduce_conv0 = nil;
+    id<MTLComputePipelineState> p_df2_conv1_add_rmsnorm = nil;
     id<MTLComputePipelineState> p_df2_conv = nil;
     id<MTLComputePipelineState> p_df2_attn = nil;
     id<MTLComputePipelineState> p_df2_attn_gqa = nil;
@@ -684,6 +721,15 @@ struct MuseGlimmerModel::Impl {
     int verify_v2_mode = -1;
     uint32_t verify_v2_min_m = 0u;
     bool verify_v2_enabled = false;
+    int df2_fusion_mode = -1;
+    bool df2_fusion_enabled = false;
+    struct PendingDf2Commit {
+        bool valid = false;
+        int count = 0;
+        int start_pos = 0;
+        int slot_id = 0;
+        int aux_tok_offset = 0;
+    } pending_df2_commit;
     MgOptProfile opt_profile_req = MgOptProfile::Auto;
     MgOptProfile opt_profile_effective = MgOptProfile::Legacy;
     bool prefers_fixed_spec_k = false;
@@ -727,6 +773,10 @@ struct MuseGlimmerModel::Impl {
     uint64_t df2_qkv_v2_calls = 0;
     uint64_t df2_gate_up_v2_calls = 0;
     uint64_t df2_qk_rope_fused_calls = 0;
+    uint64_t df2_pipelined_commits_calls = 0;
+    uint64_t df2_bf16_v2_calls = 0;
+    uint64_t df2_fused_conv_calls = 0;
+    uint64_t df2_fused_k_ring_calls = 0;
     uint64_t qkvg_mpp32_calls = 0;
     uint64_t qkvg_mpp64_calls = 0;
     uint64_t qkvg_deq_sg8_calls = 0;
@@ -807,6 +857,10 @@ struct MuseGlimmerModel::Impl {
         df2_qkv_v2_calls = 0;
         df2_gate_up_v2_calls = 0;
         df2_qk_rope_fused_calls = 0;
+        df2_pipelined_commits_calls = 0;
+        df2_bf16_v2_calls = 0;
+        df2_fused_conv_calls = 0;
+        df2_fused_k_ring_calls = 0;
         qkvg_mpp32_calls = 0;
         qkvg_mpp64_calls = 0;
         qkvg_deq_sg8_calls = 0;
@@ -961,6 +1015,15 @@ struct MuseGlimmerModel::Impl {
             fprintf(stderr, "[mg-trace] df2_attn: gqa=%llu legacy=%llu\n",
                     (unsigned long long)df2_attn_gqa_calls,
                     (unsigned long long)df2_attn_legacy_calls);
+        }
+        if (df2_pipelined_commits_calls > 0 || df2_bf16_v2_calls > 0 ||
+            df2_fused_conv_calls > 0 || df2_fused_k_ring_calls > 0) {
+            fprintf(stderr,
+                    "[mg-trace] df2_fusion: pipelined_commits=%llu bf16_v2=%llu fused_conv=%llu fused_k_ring=%llu\n",
+                    (unsigned long long)df2_pipelined_commits_calls,
+                    (unsigned long long)df2_bf16_v2_calls,
+                    (unsigned long long)df2_fused_conv_calls,
+                    (unsigned long long)df2_fused_k_ring_calls);
         }
         if (attn_prefill_legacy_calls > 0 || dequant_calls > 0 || blit_calls > 0 ||
             target_lm_head_calls > 0 || kv_only_chunks > 0 ||
@@ -2776,6 +2839,7 @@ struct MuseGlimmerModel::Impl {
     }
 
     void reset_optional_resources() {
+        flush_pending_df2_commit();
         p_dequant_bf16 = nil;
         p_dequant_qkvg = nil;
         p_bf16_gemm128 = nil;
@@ -2819,6 +2883,11 @@ struct MuseGlimmerModel::Impl {
         p_lm_v2_sg8 = nil;
         p_lm_v2_sg16 = nil;
         p_df2_qk_rope_fused = nil;
+        p_df2_k_rope_store_ring_kv = nil;
+        p_bf16_linear_v2_sg8 = nil;
+        p_bf16_linear_v2_sg16 = nil;
+        p_df2_splitk_reduce_conv0 = nil;
+        p_df2_conv1_add_rmsnorm = nil;
         p_qk_gqa = nil;
         p_k_kv_write = nil;
         p_attn_d_splitkv = nil;
@@ -2836,6 +2905,8 @@ struct MuseGlimmerModel::Impl {
         prefers_fixed_spec_k = false;
         verify_v2_min_m = 0u;
         verify_v2_enabled = false;
+        df2_fusion_enabled = false;
+        pending_df2_commit = {};
         for (auto& s : test_saved_e5_pso) s = nil;
         for (auto& s : test_saved_e6_pso) s = nil;
         d_attn_part_ml = nil;
@@ -2912,6 +2983,7 @@ struct MuseGlimmerModel::Impl {
         d.quant_format = quant_format_name();
         d.int4_fast = int4_fast_enabled ? "on" : "off";
         d.verify_v2 = mg_verify_v2_mode_name(verify_v2_min_m);
+        d.df2_fusion = df2_fusion_enabled ? "on" : "off";
         d.opt_profile_req = mg_opt_profile_name(opt_profile_req);
         d.opt_profile = mg_opt_profile_name(opt_profile_effective);
         d.gpu_df2_verify = mg_gpu_df2_verify_mode_name(gpu_df2_verify_mode);
@@ -2928,6 +3000,10 @@ struct MuseGlimmerModel::Impl {
         d.df2_chained_round_calls = df2_chained_round_calls;
         d.df2_attn_gqa_calls = df2_attn_gqa_calls;
         d.df2_attn_legacy_calls = df2_attn_legacy_calls;
+        d.df2_pipelined_commits = df2_pipelined_commits_calls;
+        d.df2_bf16_v2_calls = df2_bf16_v2_calls;
+        d.df2_fused_conv_calls = df2_fused_conv_calls;
+        d.df2_fused_k_ring_calls = df2_fused_k_ring_calls;
         d.gpu_cb_ms = gpu_cb_ms;
         d.attn_gqa_sram32 = attn_gqa_sram32_calls;
         d.attn_gqa_devq64 = attn_gqa_devq64_calls;
@@ -3061,6 +3137,176 @@ struct MuseGlimmerModel::Impl {
             threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     }
 
+    bool can_use_df2_bf16_v2(uint32_t M, uint32_t N, uint32_t K) const {
+        if (!df2_fusion_enabled || M == 0u || M > 16u || N == 0u || K == 0u || (K & 15u) != 0u) return false;
+        if (M <= 8u) return p_bf16_linear_v2_sg8 != nil;
+        return p_bf16_linear_v2_sg16 != nil;
+    }
+
+    bool encode_bf16_v2_linear(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> X,
+                               id<MTLBuffer> W, id<MTLBuffer> Y, uint32_t M, uint32_t N, uint32_t K,
+                               bool allow_defer_reduce, uint32_t& out_splits,
+                               id<MTLBuffer> __strong& out_partial) {
+        if (!can_use_df2_bf16_v2(M, N, K)) return false;
+        id<MTLComputePipelineState> pso = (M <= 8u) ? p_bf16_linear_v2_sg8 : p_bf16_linear_v2_sg16;
+        uint32_t sp = mg_select_v2_linear_splits(M, N, K);
+        if (!allow_defer_reduce && sp > 1u && p_splitk_reduce == nil) sp = 1u;
+        const uint32_t split_stride = M * N;
+        if (sp > 1u) ensure_splitk_floats((size_t)sp * (size_t)split_stride);
+        MgBf16V2LinearParams lp{M, N, K, sp, split_stride};
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:X offset:0 atIndex:0];
+        [enc setBuffer:W offset:0 atIndex:1];
+        [enc setBuffer:Y offset:0 atIndex:2];
+        [enc setBuffer:(sp > 1u ? d_splitk_buf : Y) offset:0 atIndex:3];
+        [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, 1u, sp)
+            threadsPerThreadgroup:MTLSizeMake(128u, 1u, 1u)];
+        if (trace_dispatch) df2_bf16_v2_calls++;
+        out_splits = sp;
+        out_partial = (sp > 1u) ? d_splitk_buf : nil;
+        if (!allow_defer_reduce && sp > 1u) {
+            MgSplitKReduceParams rp{M * N, split_stride, sp, 0u};
+            [enc setComputePipelineState:p_splitk_reduce];
+            [enc setBuffer:d_splitk_buf offset:0 atIndex:0];
+            [enc setBuffer:Y offset:0 atIndex:1];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+            uint32_t n4 = (M * N + 3u) / 4u;
+            [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+        }
+        return true;
+    }
+
+    void encode_df2_conv_proj_and_conv0(id<MTLComputeCommandEncoder> enc,
+                                        id<MTLBuffer> x_in, id<MTLBuffer> conv_proj_w,
+                                        id<MTLBuffer> conv_base0, id<MTLBuffer> dyn_bf,
+                                        id<MTLBuffer> xc_out, uint32_t B, uint32_t D,
+                                        uint32_t group_size, uint32_t dyn_dim) {
+        const bool can_fuse = df2_fusion_enabled && p_df2_splitk_reduce_conv0 != nil &&
+                              group_size > 0u && (D % group_size) == 0u &&
+                              dyn_dim == 4u * (D / group_size);
+        uint32_t sp = 1u;
+        id<MTLBuffer> partial = nil;
+        if (can_fuse && encode_bf16_v2_linear(enc, x_in, conv_proj_w, dyn_bf, B, dyn_dim, D,
+                                              true, sp, partial)) {
+            const uint32_t nG = D / group_size;
+            MgDf2ReduceConv0Params rcp{B, D, group_size, nG, sp, B * dyn_dim};
+            [enc setComputePipelineState:p_df2_splitk_reduce_conv0];
+            [enc setBuffer:(sp > 1u ? partial : x_in) offset:0 atIndex:0];
+            [enc setBuffer:dyn_bf offset:0 atIndex:1];
+            [enc setBuffer:x_in offset:0 atIndex:2];
+            [enc setBuffer:conv_base0 offset:0 atIndex:3];
+            [enc setBuffer:xc_out offset:0 atIndex:4];
+            [enc setBytes:&rcp length:sizeof(rcp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((B * nG + 15u) / 16u, 1u, 1u)
+                threadsPerThreadgroup:MTLSizeMake(256u, 1u, 1u)];
+            if (trace_dispatch) df2_fused_conv_calls++;
+            return;
+        }
+        encode_bf16_linear(enc, x_in, conv_proj_w, dyn_bf, B, dyn_dim, D);
+        Df2ConvParams cv0{B, D, group_size, 0u};
+        [enc setComputePipelineState:p_df2_conv];
+        [enc setBuffer:x_in offset:0 atIndex:0];
+        [enc setBuffer:conv_base0 offset:0 atIndex:1];
+        [enc setBuffer:dyn_bf offset:0 atIndex:2];
+        [enc setBuffer:xc_out offset:0 atIndex:3];
+        [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void encode_df2_commit_context(id<MTLComputeCommandEncoder> enc, const PendingDf2Commit& pc) {
+        const uint32_t T = (uint32_t)pc.count;
+        const uint32_t D = (uint32_t)df2_hidden;
+        const uint32_t n_taps = (uint32_t)df2_target_layer_ids.size();
+        const uint32_t kv_dim = (uint32_t)(df2_kv_heads * df2_head_dim);
+        const uint32_t stack_stride = (uint32_t)(df2_aux_stride * (int)D);
+        const size_t aux_byte_off = (size_t)pc.aux_tok_offset * (size_t)D * 2u;
+        const size_t slot_kv_off = (size_t)pc.slot_id * (size_t)df2_kv_cap * (size_t)kv_dim * 2u;
+
+        Q4Df2ConcatParams cp{T, D, stack_stride, n_taps};
+        [enc setComputePipelineState:p_df2_concat_taps];
+        [enc setBuffer:b_aux_taps offset:aux_byte_off atIndex:0];
+        [enc setBuffer:df2_ctx_cat offset:0 atIndex:1];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(n_taps * D, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        encode_linear(enc, T, df2_ctx_cat, df2_fc, df2_ctx_fc, LinearCaller::Df2Ctx);
+
+        Df2RmsParams rp{T, D, df2_eps};
+        [enc setComputePipelineState:p_df2_rmsnorm];
+        [enc setBuffer:df2_ctx_fc offset:0 atIndex:0];
+        [enc setBuffer:df2_hidden_norm offset:0 atIndex:1];
+        [enc setBuffer:df2_ctx_norm offset:0 atIndex:2];
+        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        const bool use_fused_k_ring = df2_fusion_enabled && p_df2_k_rope_store_ring_kv != nil &&
+                                      df2_kv_cap > 0 && df2_head_dim > 0 && (df2_head_dim / 2) <= 1024;
+        for (int l = 0; l < df2_num_layers; ++l) {
+            const auto& dlw = df2_layers[(size_t)l];
+            MetalNvfp4Weight w_none{nil, nil, 0u, D, 1.0f, false};
+            if (!try_encode_df2_qkv_or_kv(enc, T, df2_ctx_norm,
+                                          w_none, dlw.k_proj, dlw.v_proj,
+                                          nil, df2_ctx_k, df2_ctx_v, D)) {
+                encode_linear(enc, T, df2_ctx_norm, dlw.k_proj, df2_ctx_k, LinearCaller::Df2Ctx);
+                encode_linear(enc, T, df2_ctx_norm, dlw.v_proj, df2_ctx_v, LinearCaller::Df2Ctx);
+            }
+
+            if (use_fused_k_ring) {
+                MgDf2KRopeRingParams krp{(uint32_t)pc.start_pos, T, (uint32_t)df2_kv_heads,
+                                         (uint32_t)df2_head_dim, (uint32_t)df2_kv_cap,
+                                         df2_rope_theta, df2_eps};
+                [enc setComputePipelineState:p_df2_k_rope_store_ring_kv];
+                [enc setBuffer:df2_ctx_k offset:0 atIndex:0];
+                [enc setBuffer:df2_ctx_v offset:0 atIndex:1];
+                [enc setBuffer:df2_k_cache[(size_t)l] offset:slot_kv_off atIndex:2];
+                [enc setBuffer:df2_v_cache[(size_t)l] offset:slot_kv_off atIndex:3];
+                [enc setBuffer:dlw.k_norm offset:0 atIndex:4];
+                [enc setBytes:&krp length:sizeof(krp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)df2_kv_heads, T, 1)
+                    threadsPerThreadgroup:MTLSizeMake(std::max<uint32_t>(32u, (uint32_t)(df2_head_dim / 2)), 1, 1)];
+                if (trace_dispatch) df2_fused_k_ring_calls++;
+            } else {
+                Df2QkRopeParams qrp{(uint32_t)pc.start_pos, T, (uint32_t)df2_kv_heads,
+                                    (uint32_t)df2_head_dim, df2_rope_theta, df2_eps};
+                [enc setComputePipelineState:p_df2_qk_rope];
+                [enc setBuffer:df2_ctx_k offset:0 atIndex:0];
+                [enc setBuffer:dlw.k_norm offset:0 atIndex:1];
+                [enc setBytes:&qrp length:sizeof(qrp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((uint32_t)df2_kv_heads, T, 1)
+                    threadsPerThreadgroup:MTLSizeMake((uint32_t)(df2_head_dim / 2), 1, 1)];
+
+                Q4Df2RingKvParams rkp{T, (uint32_t)pc.start_pos, (uint32_t)df2_kv_cap, kv_dim};
+                uint32_t n_kv = T * kv_dim;
+                [enc setComputePipelineState:p_df2_store_ring_kv];
+                [enc setBuffer:df2_ctx_k offset:0 atIndex:0];
+                [enc setBuffer:df2_ctx_v offset:0 atIndex:1];
+                [enc setBuffer:df2_k_cache[(size_t)l] offset:slot_kv_off atIndex:2];
+                [enc setBuffer:df2_v_cache[(size_t)l] offset:slot_kv_off atIndex:3];
+                [enc setBytes:&rkp length:sizeof(rkp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((n_kv + 255u) / 256u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+    }
+
+    void flush_pending_df2_commit() {
+        if (!pending_df2_commit.valid) return;
+        PendingDf2Commit pc = pending_df2_commit;
+        pending_df2_commit.valid = false;
+        if (!queue || !df2_loaded || !b_aux_taps || pc.count <= 0) return;
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            encode_df2_commit_context(enc, pc);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            record_cb_completed(cb);
+        }
+    }
+
     int encode_df2_draft_to_topk(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
                                  int32_t anchor_tok, int anchor_pos, int num_draft, int slot_id) {
         const uint32_t B = (uint32_t)std::min(num_draft + 1, df2_block);
@@ -3084,25 +3330,31 @@ struct MuseGlimmerModel::Impl {
         [enc setBytes:&ep length:sizeof(ep) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        const bool use_conv_fuse = df2_fusion_enabled && p_df2_conv1_add_rmsnorm != nil &&
+                                   df2_num_layers > 0 && df2_group_size > 0 &&
+                                   (D % (uint32_t)df2_group_size) == 0u && nd > 0;
         Df2RmsParams erp{B, D, df2_eps};
-        for (int i = 0; i < df2_num_layers; ++i) {
-            const auto& dlw = df2_layers[(size_t)i];
+        if (use_conv_fuse) {
             [enc setComputePipelineState:p_df2_rmsnorm];
             [enc setBuffer:df2_res offset:0 atIndex:0];
-            [enc setBuffer:dlw.input_ln offset:0 atIndex:1];
+            [enc setBuffer:df2_layers[0].input_ln offset:0 atIndex:1];
             [enc setBuffer:df2_x offset:0 atIndex:2];
             [enc setBytes:&erp length:sizeof(erp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        for (int i = 0; i < df2_num_layers; ++i) {
+            const auto& dlw = df2_layers[(size_t)i];
+            if (!use_conv_fuse) {
+                [enc setComputePipelineState:p_df2_rmsnorm];
+                [enc setBuffer:df2_res offset:0 atIndex:0];
+                [enc setBuffer:dlw.input_ln offset:0 atIndex:1];
+                [enc setBuffer:df2_x offset:0 atIndex:2];
+                [enc setBytes:&erp length:sizeof(erp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
 
-            encode_bf16_linear(enc, df2_x, dlw.attn_conv_proj, df2_dyn, B, dyn_dim, D);
-            Df2ConvParams cv0{B, D, (uint32_t)df2_group_size, 0u};
-            [enc setComputePipelineState:p_df2_conv];
-            [enc setBuffer:df2_x offset:0 atIndex:0];
-            [enc setBuffer:dlw.attn_conv_base offset:0 atIndex:1];
-            [enc setBuffer:df2_dyn offset:0 atIndex:2];
-            [enc setBuffer:df2_xc offset:0 atIndex:3];
-            [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            encode_df2_conv_proj_and_conv0(enc, df2_x, dlw.attn_conv_proj, dlw.attn_conv_base,
+                                           df2_dyn, df2_xc, B, D, (uint32_t)df2_group_size, dyn_dim);
 
             if (!try_encode_df2_qkv_or_kv(enc, B, df2_xc, dlw.q_proj, dlw.k_proj, dlw.v_proj,
                                           df2_q, df2_k, df2_v, D)) {
@@ -3148,31 +3400,39 @@ struct MuseGlimmerModel::Impl {
 
             encode_linear(enc, B, df2_attn_out, dlw.o_proj, df2_proj_out, LinearCaller::Df2Draft);
 
-            Df2ConvParams cv1{B, D, (uint32_t)df2_group_size, 1u};
-            [enc setComputePipelineState:p_df2_conv];
-            [enc setBuffer:df2_proj_out offset:0 atIndex:0];
-            [enc setBuffer:dlw.attn_conv_base offset:(size_t)2u * (size_t)D * 2u atIndex:1];
-            [enc setBuffer:df2_dyn offset:0 atIndex:2];
-            [enc setBuffer:df2_xc offset:0 atIndex:3];
-            [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (use_conv_fuse) {
+                MgDf2ConvAddRmsParams carp{B, D, (uint32_t)df2_group_size, df2_eps, 0u, 0u};
+                [enc setComputePipelineState:p_df2_conv1_add_rmsnorm];
+                [enc setBuffer:df2_proj_out offset:0 atIndex:0];
+                [enc setBuffer:dlw.attn_conv_base offset:(size_t)2u * (size_t)D * 2u atIndex:1];
+                [enc setBuffer:df2_dyn offset:0 atIndex:2];
+                [enc setBuffer:df2_res offset:0 atIndex:3];
+                [enc setBuffer:dlw.post_ln offset:0 atIndex:4];
+                [enc setBuffer:df2_x offset:0 atIndex:5];
+                [enc setBytes:&carp length:sizeof(carp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (trace_dispatch) df2_fused_conv_calls++;
+            } else {
+                Df2ConvParams cv1{B, D, (uint32_t)df2_group_size, 1u};
+                [enc setComputePipelineState:p_df2_conv];
+                [enc setBuffer:df2_proj_out offset:0 atIndex:0];
+                [enc setBuffer:dlw.attn_conv_base offset:(size_t)2u * (size_t)D * 2u atIndex:1];
+                [enc setBuffer:df2_dyn offset:0 atIndex:2];
+                [enc setBuffer:df2_xc offset:0 atIndex:3];
+                [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            [enc setComputePipelineState:p_df2_add_rmsnorm];
-            [enc setBuffer:df2_xc offset:0 atIndex:0];
-            [enc setBuffer:df2_res offset:0 atIndex:1];
-            [enc setBuffer:dlw.post_ln offset:0 atIndex:2];
-            [enc setBuffer:df2_x offset:0 atIndex:3];
-            [enc setBytes:&erp length:sizeof(erp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [enc setComputePipelineState:p_df2_add_rmsnorm];
+                [enc setBuffer:df2_xc offset:0 atIndex:0];
+                [enc setBuffer:df2_res offset:0 atIndex:1];
+                [enc setBuffer:dlw.post_ln offset:0 atIndex:2];
+                [enc setBuffer:df2_x offset:0 atIndex:3];
+                [enc setBytes:&erp length:sizeof(erp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
 
-            encode_bf16_linear(enc, df2_x, dlw.mlp_conv_proj, df2_dyn, B, dyn_dim, D);
-            [enc setComputePipelineState:p_df2_conv];
-            [enc setBuffer:df2_x offset:0 atIndex:0];
-            [enc setBuffer:dlw.mlp_conv_base offset:0 atIndex:1];
-            [enc setBuffer:df2_dyn offset:0 atIndex:2];
-            [enc setBuffer:df2_xc offset:0 atIndex:3];
-            [enc setBytes:&cv0 length:sizeof(cv0) atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            encode_df2_conv_proj_and_conv0(enc, df2_x, dlw.mlp_conv_proj, dlw.mlp_conv_base,
+                                           df2_dyn, df2_xc, B, D, (uint32_t)df2_group_size, dyn_dim);
 
             if (!try_encode_df2_gate_up(enc, B, df2_xc, dlw.gate_proj, dlw.up_proj, df2_mlp_g, I, D)) {
                 encode_linear(enc, B, df2_xc, dlw.gate_proj, df2_mlp_g, LinearCaller::Df2Draft);
@@ -3191,33 +3451,62 @@ struct MuseGlimmerModel::Impl {
             }
             encode_linear(enc, B, df2_mlp_g, dlw.down_proj, df2_proj_out, LinearCaller::Df2Draft);
 
-            [enc setComputePipelineState:p_df2_conv];
-            [enc setBuffer:df2_proj_out offset:0 atIndex:0];
-            [enc setBuffer:dlw.mlp_conv_base offset:(size_t)2u * (size_t)D * 2u atIndex:1];
-            [enc setBuffer:df2_dyn offset:0 atIndex:2];
-            [enc setBuffer:df2_xc offset:0 atIndex:3];
-            [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
-            [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (use_conv_fuse) {
+                const bool is_last = (i + 1 == df2_num_layers);
+                MgDf2ConvAddRmsParams carp{B, D, (uint32_t)df2_group_size, df2_eps,
+                                           is_last ? 1u : 0u, 1u};
+                id<MTLBuffer> next_ln = is_last ? df2_final_norm : df2_layers[(size_t)(i + 1)].input_ln;
+                [enc setComputePipelineState:p_df2_conv1_add_rmsnorm];
+                [enc setBuffer:df2_proj_out offset:0 atIndex:0];
+                [enc setBuffer:dlw.mlp_conv_base offset:(size_t)2u * (size_t)D * 2u atIndex:1];
+                [enc setBuffer:df2_dyn offset:0 atIndex:2];
+                [enc setBuffer:df2_res offset:0 atIndex:3];
+                [enc setBuffer:next_ln offset:0 atIndex:4];
+                [enc setBuffer:df2_x offset:0 atIndex:5];
+                [enc setBytes:&carp length:sizeof(carp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (trace_dispatch) df2_fused_conv_calls++;
+            } else {
+                Df2ConvParams cv1{B, D, (uint32_t)df2_group_size, 1u};
+                [enc setComputePipelineState:p_df2_conv];
+                [enc setBuffer:df2_proj_out offset:0 atIndex:0];
+                [enc setBuffer:dlw.mlp_conv_base offset:(size_t)2u * (size_t)D * 2u atIndex:1];
+                [enc setBuffer:df2_dyn offset:0 atIndex:2];
+                [enc setBuffer:df2_xc offset:0 atIndex:3];
+                [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            Q4ElemParams ap{B * D};
-            [enc setComputePipelineState:p_bf16_add_inplace];
-            [enc setBuffer:df2_res offset:0 atIndex:0];
-            [enc setBuffer:df2_xc offset:0 atIndex:1];
-            [enc setBytes:&ap length:sizeof(ap) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((B * D + 255u) / 256u, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                Q4ElemParams ap{B * D};
+                [enc setComputePipelineState:p_bf16_add_inplace];
+                [enc setBuffer:df2_res offset:0 atIndex:0];
+                [enc setBuffer:df2_xc offset:0 atIndex:1];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((B * D + 255u) / 256u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
         }
 
-        Df2RmsParams nrp{(uint32_t)nd, D, df2_eps};
-        [enc setComputePipelineState:p_df2_rmsnorm];
-        [enc setBuffer:df2_res offset:(size_t)D * 2u atIndex:0];
-        [enc setBuffer:df2_final_norm offset:0 atIndex:1];
-        [enc setBuffer:df2_x offset:0 atIndex:2];
-        [enc setBytes:&nrp length:sizeof(nrp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (!use_conv_fuse) {
+            Df2RmsParams nrp{(uint32_t)nd, D, df2_eps};
+            [enc setComputePipelineState:p_df2_rmsnorm];
+            [enc setBuffer:df2_res offset:(size_t)D * 2u atIndex:0];
+            [enc setBuffer:df2_final_norm offset:0 atIndex:1];
+            [enc setBuffer:df2_x offset:0 atIndex:2];
+            [enc setBytes:&nrp length:sizeof(nrp) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
         encode_lm_head_buf(enc, df2_x, df2_logits_f32, (uint32_t)nd, cfg, 1.0f, 0.0f);
-        encode_bf16_linear(enc, df2_x, df2_sel_hproj, df2_h_sel, (uint32_t)nd, (uint32_t)df2_sel_rank, D);
+        {
+            uint32_t sel_sp = 1u;
+            id<MTLBuffer> sel_part = nil;
+            if (!encode_bf16_v2_linear(enc, df2_x, df2_sel_hproj, df2_h_sel,
+                                       (uint32_t)nd, (uint32_t)df2_sel_rank, D,
+                                       false, sel_sp, sel_part)) {
+                encode_bf16_linear(enc, df2_x, df2_sel_hproj, df2_h_sel,
+                                   (uint32_t)nd, (uint32_t)df2_sel_rank, D);
+            }
+        }
 
         Df2TopKSplitParams tksp{(uint32_t)nd, (uint32_t)cfg.vocab_size, 32u};
         [enc setComputePipelineState:p_df2_topk16_split];
@@ -3381,6 +3670,14 @@ struct MuseGlimmerModel::Impl {
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (pending_df2_commit.valid) {
+                    PendingDf2Commit pc = pending_df2_commit;
+                    pending_df2_commit.valid = false;
+                    if (df2_loaded && b_aux_taps && pc.count > 0) {
+                        encode_df2_commit_context(enc, pc);
+                        if (trace_dispatch) df2_pipelined_commits_calls++;
+                    }
+                }
                 encode_forward_single_slot_enc(enc, cfg, T, start_pos, slot_id, need, aux_row_offset);
                 [enc endEncoding];
                 [cb commit];
@@ -3393,6 +3690,7 @@ struct MuseGlimmerModel::Impl {
             }
             return;
         }
+        flush_pending_df2_commit();
 
         auto run_timed = [&](double& acc, auto&& fn) {
             @autoreleasepool {
@@ -3670,7 +3968,10 @@ struct MuseGlimmerModel::Impl {
 
 MuseGlimmerModel::MuseGlimmerModel() : impl_(std::make_unique<Impl>()) {}
 MuseGlimmerModel::~MuseGlimmerModel() {
-    if (impl_) impl_->print_dispatch_trace();
+    if (impl_) {
+        impl_->flush_pending_df2_commit();
+        impl_->print_dispatch_trace();
+    }
 }
 
 void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
@@ -3909,6 +4210,17 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->verify_v2_enabled = (impl_->verify_v2_min_m > 0u);
     }
     {
+        const char* dfev = std::getenv("WARPGRID_MG_DF2_FUSION");
+        const auto parsed = parse_mg_df2_fusion_env(dfev);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_DF2_FUSION='%s'; keeping default auto\n",
+                    dfev);
+        }
+        impl_->df2_fusion_mode = parsed.mode;
+        impl_->df2_fusion_enabled = resolve_mg_df2_fusion_enabled(parsed.mode);
+    }
+    {
         const char* opev = std::getenv("WARPGRID_MG_OPT_PROFILE");
         const auto parsed = parse_mg_opt_profile_env(opev);
         if (!parsed.valid) {
@@ -4022,6 +4334,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         prof_in.gpu_df2_verify_mode = impl_->gpu_df2_verify_mode;
         prof_in.int4_fast_mode = impl_->int4_fast_mode;
         prof_in.verify_v2_mode = impl_->verify_v2_mode;
+        prof_in.df2_fusion_mode = impl_->df2_fusion_mode;
         const auto prof_plan = muse_glimmer_resolve_exec_profile(prof_in);
         impl_->opt_profile_effective = prof_plan.profile_effective;
         impl_->prefers_fixed_spec_k = prof_plan.prefers_fixed_spec_k;
@@ -4035,6 +4348,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->int4_fast_enabled = prof_plan.int4_fast_enabled;
         impl_->verify_v2_min_m = prof_plan.verify_v2_min_m;
         impl_->verify_v2_enabled = (prof_plan.verify_v2_min_m > 0u);
+        impl_->df2_fusion_enabled = prof_plan.df2_fusion_enabled;
         if (std::strcmp(prof_plan.fallback_reason, "none") != 0) {
             impl_->last_fallback_reason = prof_plan.fallback_reason;
             fprintf(stderr,
@@ -4088,7 +4402,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             impl_->p_attn_gqa_reduce = impl_->make_pso_optional("mg_attn_gqa_splitkv_reduce");
         }
     }
-    if (impl_->sg8_mode != 0 || impl_->verify_v2_enabled) {
+    if (impl_->sg8_mode != 0 || impl_->verify_v2_enabled || impl_->df2_fusion_enabled) {
         impl_->p_splitk_reduce = impl_->make_pso_optional("mg_splitk_reduce_bf16");
     }
     if (impl_->sg8_mode != 0) {
@@ -4179,7 +4493,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         const char* kvonly_str = mg_kv_only_prefill_mode_name(impl_->kv_only_prefill_mode <= 0 ? 0 : impl_->kv_only_prefill_mode);
         impl_->pso_summary_str = opt_summary;
         fprintf(stderr,
-                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d opt_profile=%s(req=%s) linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s gqa_balanced_split=%s attn_t1_gqa=%s df2_attn_gqa=%s sg8_verify=%s gate_up_sg8=%s(req=%s,tg_mem=%zu,max_thr=%zu) prefill_gemm=%s kv_only_prefill=%s prefix_blit_coalesce=%s gpu_df2_verify=%s resident_bf16=%s int4_fast=%s verify_v2=%s trace=%d prefix_snaps=%s optional=[%s]\n",
+                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d opt_profile=%s(req=%s) linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s gqa_balanced_split=%s attn_t1_gqa=%s df2_attn_gqa=%s sg8_verify=%s gate_up_sg8=%s(req=%s,tg_mem=%zu,max_thr=%zu) prefill_gemm=%s kv_only_prefill=%s prefix_blit_coalesce=%s gpu_df2_verify=%s resident_bf16=%s int4_fast=%s verify_v2=%s df2_fusion=%s trace=%d prefix_snaps=%s optional=[%s]\n",
                 precompiled,
                 mg_opt_profile_name(impl_->opt_profile_effective),
                 mg_opt_profile_name(impl_->opt_profile_req),
@@ -4195,6 +4509,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 rbf16_str.c_str(),
                 impl_->int4_fast_enabled ? "on" : "off",
                 mg_verify_v2_mode_name(impl_->verify_v2_min_m),
+                impl_->df2_fusion_enabled ? "on" : "off",
                 impl_->trace_dispatch ? 1 : 0, psnaps_str.c_str(), opt_summary.c_str());
     }
 
@@ -4349,6 +4664,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_df2_qk_rope = impl_->make_pso("qk_norm_rope_kernel");
         if (impl_->verify_v2_enabled) {
             impl_->p_df2_qk_rope_fused = impl_->make_pso_optional("mg_df2_qk_rope_fused");
+        }
+        if (impl_->df2_fusion_enabled) {
+            impl_->p_df2_k_rope_store_ring_kv = impl_->make_pso_optional("mg_df2_k_rope_store_ring_kv");
+            impl_->p_bf16_linear_v2_sg8 = impl_->make_pso_optional("mg_bf16_linear_v2_sg8");
+            impl_->p_bf16_linear_v2_sg16 = impl_->make_pso_optional("mg_bf16_linear_v2_sg16");
+            impl_->p_df2_splitk_reduce_conv0 = impl_->make_pso_optional("mg_df2_splitk_reduce_and_conv0");
+            impl_->p_df2_conv1_add_rmsnorm = impl_->make_pso_optional("mg_df2_conv1_add_rmsnorm");
         }
         impl_->p_df2_conv = impl_->make_pso("dflash2_grouped_dyn_conv_kernel");
         impl_->p_df2_attn = impl_->make_pso("dflash2_block_attn_kernel");
@@ -4889,6 +5211,7 @@ void MuseGlimmerModel::begin_bench_trial(bool count_dispatches) {
 }
 
 MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::end_bench_trial() {
+    impl_->flush_pending_df2_commit();
     BenchDiagnostics d;
     impl_->fill_diagnostics(d);
     if (impl_->bench_trial_active) {
@@ -4906,6 +5229,7 @@ MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::startup_diagnostics() const
 
 void MuseGlimmerModel::reset_cache(int slot_id) {
     if (slot_id < 0 || slot_id >= max_slots) return;
+    impl_->flush_pending_df2_commit();
     impl_->slot_ngram_hist[(size_t)slot_id].clear();
     impl_->slot_ngram_gate[(size_t)slot_id] = NgramGateState{};
     impl_->slot_ngram_pre_verify_len[(size_t)slot_id] = 0;
@@ -4960,6 +5284,7 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
     if (num_snapshots <= 0 || (!impl_->full_layer_ids.empty() && impl_->kv_pool_k.empty())) return;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
     if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return;
+    impl_->flush_pending_df2_commit();
 
     auto& sn = impl_->snapshots[(size_t)snap_id];
     sn.valid = false;
@@ -5144,6 +5469,7 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
     if (num_snapshots <= 0 || (!impl_->full_layer_ids.empty() && impl_->kv_pool_k.empty())) return false;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return false;
     if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return false;
+    impl_->flush_pending_df2_commit();
 
     const auto& sn = impl_->snapshots[(size_t)snap_id];
     if (!sn.valid || sn.pos <= 0 || (sn.pos % kKvBlockSize) != 0) return false;
@@ -5341,6 +5667,7 @@ void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start
         hist.insert(hist.end(), h_tokens, h_tokens + T);
     }
     if (impl_->df2_loaded && slot_id >= 0 && slot_id < max_slots) {
+        impl_->flush_pending_df2_commit();
         impl_->df2_precommitted_len[(size_t)slot_id] = 0;
     }
     int pos = start_pos;
@@ -5383,6 +5710,7 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
         hist.insert(hist.end(), h_tokens, h_tokens + T);
     }
     if (impl_->df2_loaded && slot_id >= 0 && slot_id < max_slots) {
+        impl_->flush_pending_df2_commit();
         impl_->df2_precommitted_len[(size_t)slot_id] = 0;
     }
     int pos = start_pos;
@@ -5429,6 +5757,7 @@ void MuseGlimmerModel::forward_logits(
         hist.insert(hist.end(), h_tokens, h_tokens + T);
     }
     if (impl_->df2_loaded && slot_id >= 0 && slot_id < max_slots) {
+        impl_->flush_pending_df2_commit();
         impl_->df2_precommitted_len[(size_t)slot_id] = 0;
     }
     int pos = start_pos;
@@ -5478,6 +5807,7 @@ void MuseGlimmerModel::forward_batch_decode_greedy(
     std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)B * sizeof(int32_t));
     std::memcpy(impl_->d_slots.contents, h_slots, (size_t)B * sizeof(int32_t));
     std::memcpy(impl_->d_positions.contents, h_positions, (size_t)B * sizeof(int32_t));
+    impl_->flush_pending_df2_commit();
     impl_->run_forward_batch_decode(cfg, (uint32_t)B, true);
     std::memcpy(h_out_tokens, impl_->d_out_ids.contents, (size_t)B * sizeof(int32_t));
 }
@@ -5505,6 +5835,7 @@ void MuseGlimmerModel::forward_batch_decode_logits(
     std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)B * sizeof(int32_t));
     std::memcpy(impl_->d_slots.contents, h_slots, (size_t)B * sizeof(int32_t));
     std::memcpy(impl_->d_positions.contents, h_positions, (size_t)B * sizeof(int32_t));
+    impl_->flush_pending_df2_commit();
     impl_->run_forward_batch_decode(cfg, (uint32_t)B, false);
     h_logits_flat.resize((size_t)B * (size_t)cfg.vocab_size);
     std::memcpy(h_logits_flat.data(), impl_->d_logits_f32.contents, h_logits_flat.size() * sizeof(float));
@@ -5557,69 +5888,18 @@ void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_
         count = impl_->df2_kv_cap;
     }
     if (count <= 0) return;
+    if (impl_->pending_df2_commit.valid) {
+        impl_->flush_pending_df2_commit();
+    }
+    Impl::PendingDf2Commit pc{true, count, start_pos, slot_id, aux_tok_offset};
+    if (impl_->df2_fusion_enabled && impl_->p_df2_k_rope_store_ring_kv != nil) {
+        impl_->pending_df2_commit = pc;
+        return;
+    }
     @autoreleasepool {
-        const uint32_t T = (uint32_t)count;
-        const uint32_t D = (uint32_t)impl_->df2_hidden;
-        const uint32_t n_taps = (uint32_t)impl_->df2_target_layer_ids.size();
-        const uint32_t kv_dim = (uint32_t)(impl_->df2_kv_heads * impl_->df2_head_dim);
-        const uint32_t stack_stride = (uint32_t)(impl_->df2_aux_stride * (int)D);
-        const size_t aux_byte_off = (size_t)aux_tok_offset * (size_t)D * 2u;
-        const size_t slot_kv_off = (size_t)slot_id * (size_t)impl_->df2_kv_cap * (size_t)kv_dim * 2u;
-
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-        Q4Df2ConcatParams cp{T, D, stack_stride, n_taps};
-        [enc setComputePipelineState:impl_->p_df2_concat_taps];
-        [enc setBuffer:impl_->b_aux_taps offset:aux_byte_off atIndex:0];
-        [enc setBuffer:impl_->df2_ctx_cat offset:0 atIndex:1];
-        [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-        [enc dispatchThreads:MTLSizeMake(n_taps * D, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        impl_->encode_linear(enc, T, impl_->df2_ctx_cat, impl_->df2_fc, impl_->df2_ctx_fc,
-                             Impl::LinearCaller::Df2Ctx);
-
-        Df2RmsParams rp{T, D, impl_->df2_eps};
-        [enc setComputePipelineState:impl_->p_df2_rmsnorm];
-        [enc setBuffer:impl_->df2_ctx_fc offset:0 atIndex:0];
-        [enc setBuffer:impl_->df2_hidden_norm offset:0 atIndex:1];
-        [enc setBuffer:impl_->df2_ctx_norm offset:0 atIndex:2];
-        [enc setBytes:&rp length:sizeof(rp) atIndex:3];
-        [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-        for (int l = 0; l < impl_->df2_num_layers; ++l) {
-            const auto& dlw = impl_->df2_layers[(size_t)l];
-            MetalNvfp4Weight w_none{nil, nil, 0u, D, 1.0f, false};
-            if (!impl_->try_encode_df2_qkv_or_kv(enc, T, impl_->df2_ctx_norm,
-                                                 w_none, dlw.k_proj, dlw.v_proj,
-                                                 nil, impl_->df2_ctx_k, impl_->df2_ctx_v, D)) {
-                impl_->encode_linear(enc, T, impl_->df2_ctx_norm, dlw.k_proj, impl_->df2_ctx_k,
-                                     Impl::LinearCaller::Df2Ctx);
-                impl_->encode_linear(enc, T, impl_->df2_ctx_norm, dlw.v_proj, impl_->df2_ctx_v,
-                                     Impl::LinearCaller::Df2Ctx);
-            }
-
-            Df2QkRopeParams qrp{(uint32_t)start_pos, T, (uint32_t)impl_->df2_kv_heads,
-                                (uint32_t)impl_->df2_head_dim, impl_->df2_rope_theta, impl_->df2_eps};
-            [enc setComputePipelineState:impl_->p_df2_qk_rope];
-            [enc setBuffer:impl_->df2_ctx_k offset:0 atIndex:0];
-            [enc setBuffer:dlw.k_norm offset:0 atIndex:1];
-            [enc setBytes:&qrp length:sizeof(qrp) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake((uint32_t)impl_->df2_kv_heads, T, 1)
-                threadsPerThreadgroup:MTLSizeMake((uint32_t)(impl_->df2_head_dim / 2), 1, 1)];
-
-            Q4Df2RingKvParams rkp{T, (uint32_t)start_pos, (uint32_t)impl_->df2_kv_cap, kv_dim};
-            uint32_t n_kv = T * kv_dim;
-            [enc setComputePipelineState:impl_->p_df2_store_ring_kv];
-            [enc setBuffer:impl_->df2_ctx_k offset:0 atIndex:0];
-            [enc setBuffer:impl_->df2_ctx_v offset:0 atIndex:1];
-            [enc setBuffer:impl_->df2_k_cache[(size_t)l] offset:slot_kv_off atIndex:2];
-            [enc setBuffer:impl_->df2_v_cache[(size_t)l] offset:slot_kv_off atIndex:3];
-            [enc setBytes:&rkp length:sizeof(rkp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake((n_kv + 255u) / 256u, 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        }
-
+        impl_->encode_df2_commit_context(enc, pc);
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -5692,7 +5972,17 @@ void MuseGlimmerModel::draft_tokens(
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-        if (impl_->verify_v2_min_m > 0u && B >= impl_->verify_v2_min_m && sel_params == nullptr) {
+        if (impl_->pending_df2_commit.valid) {
+            Impl::PendingDf2Commit pc = impl_->pending_df2_commit;
+            impl_->pending_df2_commit.valid = false;
+            if (impl_->df2_loaded && impl_->b_aux_taps && pc.count > 0) {
+                impl_->encode_df2_commit_context(enc, pc);
+                if (impl_->trace_dispatch) impl_->df2_pipelined_commits_calls++;
+            }
+        }
+
+        if ((impl_->df2_fusion_enabled || (impl_->verify_v2_min_m > 0u && B >= impl_->verify_v2_min_m)) &&
+            sel_params == nullptr) {
             (void)impl_->encode_df2_draft_to_topk(enc, cfg, anchor_tok, anchor_pos, num_draft, slot_id);
         } else {
             MgEmbedParams ep{B, D, (uint32_t)cfg.vocab_size, impl_->embed_tokens.gscale, -1.0f};
@@ -5954,6 +6244,15 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
                                          : std::chrono::steady_clock::time_point{};
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        if (impl_->pending_df2_commit.valid) {
+            Impl::PendingDf2Commit pc = impl_->pending_df2_commit;
+            impl_->pending_df2_commit.valid = false;
+            if (impl_->df2_loaded && impl_->b_aux_taps && pc.count > 0) {
+                impl_->encode_df2_commit_context(enc, pc);
+                if (impl_->trace_dispatch) impl_->df2_pipelined_commits_calls++;
+            }
+        }
 
         const int nd = impl_->encode_df2_draft_to_topk(enc, cfg, anchor_tok, start_pos, k, slot_id);
         MgDf2SelectParams sp{(uint32_t)nd, (uint32_t)impl_->df2_sel_rank,
@@ -6401,6 +6700,10 @@ struct E7TraceSnapshot {
     uint64_t df2_qkv_v2 = 0;
     uint64_t df2_gate_up_v2 = 0;
     uint64_t df2_qk_rope_fused = 0;
+    uint64_t df2_pipelined_commits = 0;
+    uint64_t df2_bf16_v2_calls = 0;
+    uint64_t df2_fused_conv_calls = 0;
+    uint64_t df2_fused_k_ring_calls = 0;
 };
 
 struct GateUpPsoInfo {
@@ -6471,6 +6774,10 @@ E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m) {
     s.df2_qkv_v2 = impl->df2_qkv_v2_calls;
     s.df2_gate_up_v2 = impl->df2_gate_up_v2_calls;
     s.df2_qk_rope_fused = impl->df2_qk_rope_fused_calls;
+    s.df2_pipelined_commits = impl->df2_pipelined_commits_calls;
+    s.df2_bf16_v2_calls = impl->df2_bf16_v2_calls;
+    s.df2_fused_conv_calls = impl->df2_fused_conv_calls;
+    s.df2_fused_k_ring_calls = impl->df2_fused_k_ring_calls;
     const size_t n_copy = std::min<size_t>((size_t)MgAttnFallback::Count, 16u);
     for (size_t i = 0; i < n_copy; ++i) s.attn_fallback_counts[i] = impl->attn_fallback_counts[i];
     for (size_t i = 0; i < 6u; ++i) s.gate_up_sg8_variant_calls[i] = impl->gate_up_sg8_variant_calls[i];

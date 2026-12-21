@@ -27820,6 +27820,42 @@ int main(int argc, char** argv) {
         in_ov_off.verify_v2_mode = 0;
         EXPECT_EQ(ink::muse_glimmer_resolve_exec_profile(in_ov_off).verify_v2_min_m, 0u);
     });
+
+    run_test("muse_glimmer_e20_df2_fusion_env", []() {
+        for (const char* s : {(const char*)nullptr, "", "auto"}) {
+            auto r = ink::parse_mg_df2_fusion_env(s);
+            EXPECT_TRUE(r.valid && r.mode == -1);
+            EXPECT_TRUE(!ink::resolve_mg_df2_fusion_enabled(r.mode));
+        }
+        for (const char* s : {"0", "off", "false"}) {
+            auto r = ink::parse_mg_df2_fusion_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 0);
+            EXPECT_TRUE(!ink::resolve_mg_df2_fusion_enabled(r.mode));
+        }
+        for (const char* s : {"1", "on", "true"}) {
+            auto r = ink::parse_mg_df2_fusion_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 1);
+            EXPECT_TRUE(ink::resolve_mg_df2_fusion_enabled(r.mode));
+        }
+        auto bad = ink::parse_mg_df2_fusion_env("nope");
+        EXPECT_TRUE(!bad.valid && bad.mode == -1);
+
+        ink::MgExecProfileInput in;
+        in.profile_req = ink::MgOptProfile::M3Ultra;
+        in.is_m3_ultra = true;
+        in.metal4_lib = true;
+        in.num_layers = 52u;
+        in.D = 6656u;
+        in.I = 19968u;
+        in.Hq = 32u;
+        in.Hkv = 2u;
+        in.HD = 128u;
+        EXPECT_TRUE(!ink::muse_glimmer_resolve_exec_profile(in).df2_fusion_enabled);
+        in.df2_fusion_mode = 1;
+        EXPECT_TRUE(ink::muse_glimmer_resolve_exec_profile(in).df2_fusion_enabled);
+        in.df2_fusion_mode = 0;
+        EXPECT_TRUE(!ink::muse_glimmer_resolve_exec_profile(in).df2_fusion_enabled);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

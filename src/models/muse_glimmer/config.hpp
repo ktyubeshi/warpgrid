@@ -1287,6 +1287,14 @@ inline const char* mg_verify_v2_mode_name(uint32_t min_m) {
     return "on";
 }
 
+inline MgEnvParseResult parse_mg_df2_fusion_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline bool resolve_mg_df2_fusion_enabled(int mode) {
+    return mode == 1;
+}
+
 inline uint32_t mg_select_v2_linear_tg_splits(uint32_t M, uint32_t tg_n, uint32_t K) {
     const uint32_t k_tiles = (K + 63u) >> 6u;
     if (k_tiles < 4u || tg_n == 0u || tg_n >= 512u) return 1u;
@@ -1386,6 +1394,7 @@ struct MgExecProfileInput {
     MgGpuDf2VerifyMode gpu_df2_verify_mode = MgGpuDf2VerifyMode::Auto;
     int int4_fast_mode = -1;
     int verify_v2_mode = -1;
+    int df2_fusion_mode = -1;
 };
 
 struct MgExecProfilePlan {
@@ -1400,6 +1409,7 @@ struct MgExecProfilePlan {
     MgGpuDf2VerifyMode gpu_df2_verify_mode = MgGpuDf2VerifyMode::Off;
     bool int4_fast_enabled = false;
     uint32_t verify_v2_min_m = 0u;
+    bool df2_fusion_enabled = false;
     bool prefers_fixed_spec_k = false;
 };
 
@@ -1477,6 +1487,9 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
     }
     if (in.verify_v2_mode != -1) {
         p.verify_v2_min_m = resolve_mg_verify_v2_min_m(in.verify_v2_mode);
+    }
+    if (in.df2_fusion_mode != -1) {
+        p.df2_fusion_enabled = (in.df2_fusion_mode == 1);
     }
     return p;
 }
