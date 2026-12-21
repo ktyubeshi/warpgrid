@@ -27671,6 +27671,45 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::mg_select_v2_gate_up_splits(16u, 19968u, 6656u), 2u);
         EXPECT_EQ(ink::mg_select_v2_linear_splits(8u, 256u, 128u), 1u);
     });
+
+    run_test("muse_glimmer_e8b_resident_bf16_all_linear_budget", []() {
+        ink::MgResidentBf16BudgetInput in;
+        in.num_layers = 52u;
+        in.D = 6656u;
+        in.I = 19968u;
+        in.current_allocated_bytes = 20ULL << 30;
+        in.unallocated_workspace_bytes = 128ULL << 20;
+        in.budget_limit_bytes = 512ULL << 30;
+        in.max_buffer_length = 64ULL << 30;
+        in.safety_reserve_bytes = 2ULL << 30;
+        auto p_ffn = ink::muse_glimmer_plan_resident_bf16_budget(in);
+        EXPECT_TRUE(p_ffn.allowed);
+        EXPECT_EQ(p_ffn.total_bf16_bytes, 41466986496ULL);
+
+        in.include_attn_linear = true;
+        in.Qdim = 4096u;
+        in.KVdim = 256u;
+        auto p_all = ink::muse_glimmer_plan_resident_bf16_budget(in);
+        EXPECT_TRUE(p_all.allowed);
+        EXPECT_EQ(p_all.qkvg_mat_bytes, 115867648ULL);
+        EXPECT_EQ(p_all.o_proj_mat_bytes, 54525952ULL);
+        EXPECT_EQ(p_all.total_bf16_bytes, 50327453696ULL);
+
+        auto bad_geo = in;
+        bad_geo.Qdim = 0u;
+        EXPECT_TRUE(!ink::muse_glimmer_plan_resident_bf16_budget(bad_geo).allowed);
+
+        auto tight = in;
+        tight.budget_limit_bytes = in.current_allocated_bytes + in.unallocated_workspace_bytes +
+                                   in.safety_reserve_bytes + p_ffn.total_bf16_bytes;
+        EXPECT_TRUE(!ink::muse_glimmer_plan_resident_bf16_budget(tight).allowed);
+        tight.include_attn_linear = false;
+        EXPECT_TRUE(ink::muse_glimmer_plan_resident_bf16_budget(tight).allowed);
+
+        auto small_buf = in;
+        small_buf.max_buffer_length = p_all.qkvg_mat_bytes - 1ULL;
+        EXPECT_TRUE(!ink::muse_glimmer_plan_resident_bf16_budget(small_buf).allowed);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

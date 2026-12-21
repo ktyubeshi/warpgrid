@@ -751,12 +751,17 @@ struct MgResidentBf16BudgetInput {
     uint64_t safety_reserve_bytes = (2ULL << 30);
     int prefix_snaps_mode = -1;
     uint64_t explicit_prefix_min_bytes = 0u;
+    bool include_attn_linear = false;
+    uint32_t Qdim = 0u;
+    uint32_t KVdim = 0u;
 };
 
 struct MgResidentBf16BudgetPlan {
     bool allowed = false;
     bool prefix_conflict_warning = false;
     uint64_t one_mat_bytes = 0u;
+    uint64_t qkvg_mat_bytes = 0u;
+    uint64_t o_proj_mat_bytes = 0u;
     uint64_t total_bf16_bytes = 0u;
     uint64_t projected_used_bytes = 0u;
     const char* reason = "ok";
@@ -769,37 +774,60 @@ inline MgResidentBf16BudgetPlan muse_glimmer_plan_resident_bf16_budget(
         p.reason = "invalid_geometry";
         return p;
     }
+    if (in.include_attn_linear && (in.Qdim == 0u || in.KVdim == 0u)) {
+        p.reason = "invalid_geometry";
+        return p;
+    }
     constexpr uint64_t kMaxU64 = ~uint64_t{0};
-    if ((uint64_t)in.I > kMaxU64 / (uint64_t)in.D) {
-        p.reason = "size_overflow";
-        return p;
-    }
-    const uint64_t mat_elems = (uint64_t)in.I * (uint64_t)in.D;
-    if (mat_elems > kMaxU64 / 2ull) {
-        p.reason = "size_overflow";
-        return p;
-    }
-    p.one_mat_bytes = mat_elems * 2ull;
-    if (in.max_buffer_length > 0u && p.one_mat_bytes > in.max_buffer_length) {
-        p.reason = "exceeds_max_buffer_length";
-        return p;
-    }
-    if ((uint64_t)in.num_layers > kMaxU64 / 3ull) {
-        p.reason = "size_overflow";
-        return p;
-    }
-    const uint64_t total_mats = (uint64_t)in.num_layers * 3ull;
-    if (total_mats > kMaxU64 / p.one_mat_bytes) {
-        p.reason = "size_overflow";
-        return p;
-    }
-    p.total_bf16_bytes = total_mats * p.one_mat_bytes;
-
     auto add_checked = [&](uint64_t a, uint64_t b, uint64_t& out) {
         if (a > kMaxU64 - b) return false;
         out = a + b;
         return true;
     };
+    auto mul_checked = [&](uint64_t a, uint64_t b, uint64_t& out) {
+        if (a != 0u && b > kMaxU64 / a) return false;
+        out = a * b;
+        return true;
+    };
+    uint64_t mat_elems = 0u;
+    if (!mul_checked((uint64_t)in.I, (uint64_t)in.D, mat_elems) ||
+        !mul_checked(mat_elems, 2ull, p.one_mat_bytes)) {
+        p.reason = "size_overflow";
+        return p;
+    }
+    uint64_t max_single_buf = p.one_mat_bytes;
+    uint64_t per_layer_bytes = 0u;
+    if (!mul_checked(p.one_mat_bytes, 3ull, per_layer_bytes)) {
+        p.reason = "size_overflow";
+        return p;
+    }
+    if (in.include_attn_linear) {
+        uint64_t q2 = 0u, kv2 = 0u, qkvg_rows = 0u, qkvg_elems = 0u, o_elems = 0u;
+        if (!mul_checked((uint64_t)in.Qdim, 2ull, q2) ||
+            !mul_checked((uint64_t)in.KVdim, 2ull, kv2) ||
+            !add_checked(q2, kv2, qkvg_rows) ||
+            !mul_checked(qkvg_rows, (uint64_t)in.D, qkvg_elems) ||
+            !mul_checked(qkvg_elems, 2ull, p.qkvg_mat_bytes) ||
+            !mul_checked((uint64_t)in.D, (uint64_t)in.Qdim, o_elems) ||
+            !mul_checked(o_elems, 2ull, p.o_proj_mat_bytes)) {
+            p.reason = "size_overflow";
+            return p;
+        }
+        max_single_buf = std::max({max_single_buf, p.qkvg_mat_bytes, p.o_proj_mat_bytes});
+        if (!add_checked(per_layer_bytes, p.qkvg_mat_bytes, per_layer_bytes) ||
+            !add_checked(per_layer_bytes, p.o_proj_mat_bytes, per_layer_bytes)) {
+            p.reason = "size_overflow";
+            return p;
+        }
+    }
+    if (in.max_buffer_length > 0u && max_single_buf > in.max_buffer_length) {
+        p.reason = "exceeds_max_buffer_length";
+        return p;
+    }
+    if (!mul_checked((uint64_t)in.num_layers, per_layer_bytes, p.total_bf16_bytes)) {
+        p.reason = "size_overflow";
+        return p;
+    }
     uint64_t used = 0u;
     if (!add_checked(in.current_allocated_bytes, in.unallocated_workspace_bytes, used) ||
         !add_checked(used, in.safety_reserve_bytes, used) ||

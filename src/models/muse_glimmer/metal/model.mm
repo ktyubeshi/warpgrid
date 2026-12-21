@@ -320,9 +320,17 @@ struct MetalLayerWeights {
     id<MTLBuffer> mlp_gate_bf16 = nil;
     id<MTLBuffer> mlp_up_bf16 = nil;
     id<MTLBuffer> mlp_down_bf16 = nil;
+    id<MTLBuffer> qkvg_bf16 = nil;
+    id<MTLBuffer> o_proj_bf16 = nil;
 
     bool ffn_bf16_ready() const {
         return mlp_gate_bf16 != nil && mlp_up_bf16 != nil && mlp_down_bf16 != nil;
+    }
+    bool attn_bf16_ready() const {
+        return qkvg_bf16 != nil && o_proj_bf16 != nil;
+    }
+    bool all_linear_bf16_ready() const {
+        return ffn_bf16_ready() && attn_bf16_ready();
     }
 
     id<MTLBuffer> k_cache = nil;
@@ -663,6 +671,7 @@ struct MuseGlimmerModel::Impl {
     int prefill_gemm_mode = -1;
     int prefix_snaps_mode = -1;
     MgResidentBf16Mode resident_bf16_mode = MgResidentBf16Mode::Off;
+    MgResidentBf16Mode resident_bf16_effective = MgResidentBf16Mode::Off;
     bool resident_bf16_active = false;
     uint64_t resident_bf16_bytes = 0u;
     uint32_t load_dequant_calls = 0u;
@@ -1639,7 +1648,7 @@ struct MuseGlimmerModel::Impl {
 
     void encode_bf16_qkvg_adaptive(id<MTLComputeCommandEncoder> enc,
                                    uint32_t M, uint32_t Qdim, uint32_t KVdim, uint32_t D,
-                                   const MetalLayerWeights& lw) {
+                                   const MetalLayerWeights& lw, id<MTLBuffer> w_qkvg_buf) {
         const uint32_t tgx = (Qdim + 63u) / 64u + (KVdim + 63u) / 64u +
                              (KVdim + 63u) / 64u + (Qdim + 63u) / 64u;
         uint32_t m_done = 0u;
@@ -1651,7 +1660,7 @@ struct MuseGlimmerModel::Impl {
             };
             [enc setComputePipelineState:p_bf16_qkvg128_sg8];
             [enc setBuffer:d_norm offset:0 atIndex:0];
-            [enc setBuffer:d_w_deq offset:0 atIndex:1];
+            [enc setBuffer:w_qkvg_buf offset:0 atIndex:1];
             [enc setBuffer:d_q offset:0 atIndex:2];
             [enc setBuffer:d_k offset:0 atIndex:3];
             [enc setBuffer:d_v offset:0 atIndex:4];
@@ -1673,7 +1682,7 @@ struct MuseGlimmerModel::Impl {
             };
             [enc setComputePipelineState:pso];
             [enc setBuffer:d_norm offset:0 atIndex:0];
-            [enc setBuffer:d_w_deq offset:0 atIndex:1];
+            [enc setBuffer:w_qkvg_buf offset:0 atIndex:1];
             [enc setBuffer:d_q offset:0 atIndex:2];
             [enc setBuffer:d_k offset:0 atIndex:3];
             [enc setBuffer:d_v offset:0 atIndex:4];
@@ -1875,7 +1884,8 @@ struct MuseGlimmerModel::Impl {
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
                    W.N > 0u && W.K > 0u && (W.K & 15u) == 0u && k_ok_q && has_e5_bf16_gemm(i4)) {
             const size_t need_bytes = (size_t)W.N * (size_t)W.K * 2u;
-            if (resident_bf16_active && caller == LinearCaller::TargetMlpDn &&
+            if (resident_bf16_active &&
+                (caller == LinearCaller::TargetMlpDn || caller == LinearCaller::TargetOProj) &&
                 resident_bf16 != nil && resident_bf16.length >= need_bytes) {
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::DeqBf16Sg8Adapt, M);
                 encode_bf16_gemm_adaptive(enc, A, resident_bf16, C, M, W.N, W.K);
@@ -2137,32 +2147,38 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 15u) == 0u && has_e5_bf16_qkvg(i4)) {
-            if (trace_dispatch) {
-                qkvg_deq_sg8_calls++;
-                dequant_calls++;
-                dequant_qkvg_calls++;
-            }
             const uint64_t total_n = (uint64_t)Qdim + (uint64_t)KVdim + (uint64_t)KVdim + (uint64_t)Qdim;
-            ensure_w_deq_bytes((size_t)(total_n * (uint64_t)D * 2ull));
-            const uint64_t nblks = total_n * (uint64_t)(D >> 4u);
-            MgBf16QkvgParams qp{
-                M, D, Qdim, KVdim, KVdim, Qdim, 0u, 0u,
-                lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
-            };
-            [enc setComputePipelineState:l_dequant_qkvg];
-            [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:0];
-            [enc setBuffer:lw.q_proj.sc offset:0 atIndex:1];
-            [enc setBuffer:lw.k_proj.fp4 offset:0 atIndex:2];
-            [enc setBuffer:lw.k_proj.sc offset:0 atIndex:3];
-            [enc setBuffer:lw.v_proj.fp4 offset:0 atIndex:4];
-            [enc setBuffer:lw.v_proj.sc offset:0 atIndex:5];
-            [enc setBuffer:lw.gate_proj.fp4 offset:0 atIndex:6];
-            [enc setBuffer:lw.gate_proj.sc offset:0 atIndex:7];
-            [enc setBuffer:d_w_deq offset:0 atIndex:8];
-            [enc setBytes:&qp length:sizeof(qp) atIndex:9];
-            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            encode_bf16_qkvg_adaptive(enc, M, Qdim, KVdim, D, lw);
+            const size_t qkvg_bytes = (size_t)(total_n * (uint64_t)D * 2ull);
+            if (resident_bf16_active && lw.qkvg_bf16 != nil && lw.qkvg_bf16.length >= qkvg_bytes) {
+                if (trace_dispatch) qkvg_deq_sg8_calls++;
+                encode_bf16_qkvg_adaptive(enc, M, Qdim, KVdim, D, lw, lw.qkvg_bf16);
+            } else {
+                if (trace_dispatch) {
+                    qkvg_deq_sg8_calls++;
+                    dequant_calls++;
+                    dequant_qkvg_calls++;
+                }
+                ensure_w_deq_bytes(qkvg_bytes);
+                const uint64_t nblks = total_n * (uint64_t)(D >> 4u);
+                MgBf16QkvgParams qp{
+                    M, D, Qdim, KVdim, KVdim, Qdim, 0u, 0u,
+                    lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
+                };
+                [enc setComputePipelineState:l_dequant_qkvg];
+                [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:0];
+                [enc setBuffer:lw.q_proj.sc offset:0 atIndex:1];
+                [enc setBuffer:lw.k_proj.fp4 offset:0 atIndex:2];
+                [enc setBuffer:lw.k_proj.sc offset:0 atIndex:3];
+                [enc setBuffer:lw.v_proj.fp4 offset:0 atIndex:4];
+                [enc setBuffer:lw.v_proj.sc offset:0 atIndex:5];
+                [enc setBuffer:lw.gate_proj.fp4 offset:0 atIndex:6];
+                [enc setBuffer:lw.gate_proj.sc offset:0 atIndex:7];
+                [enc setBuffer:d_w_deq offset:0 atIndex:8];
+                [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+                [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                encode_bf16_qkvg_adaptive(enc, M, Qdim, KVdim, D, lw, d_w_deq);
+            }
         } else if (M <= 32u && l_qkvg16 != nil) {
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
@@ -2828,6 +2844,7 @@ struct MuseGlimmerModel::Impl {
         kv_pool_v.clear();
         snapshots.clear();
         df2_loaded = false;
+        resident_bf16_effective = MgResidentBf16Mode::Off;
         resident_bf16_active = false;
         resident_bf16_bytes = 0u;
         load_dequant_calls = 0u;
@@ -2887,7 +2904,7 @@ struct MuseGlimmerModel::Impl {
                                : (prefix_blit_coalesce_mode == 0) ? "off"
                                : "on";
         d.kv_only_prefill = mg_kv_only_prefill_mode_name(kv_only_prefill_mode);
-        d.resident_bf16 = resident_bf16_active ? "ffn" : "off";
+        d.resident_bf16 = mg_resident_bf16_mode_name(resident_bf16_effective);
         d.quant_format = quant_format_name();
         d.int4_fast = int4_fast_enabled ? "on" : "off";
         d.verify_v2 = verify_v2_enabled ? "on" : "off";
@@ -3255,7 +3272,7 @@ struct MuseGlimmerModel::Impl {
                     }
                     encode_qkvg(enc, T, lw, Qdim, KVdim, D);
                     encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
-                    encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj);
+                    encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16);
 
                     MgPostNormResParams pnp1{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
                     [enc setComputePipelineState:p_post_pre];
@@ -3421,7 +3438,7 @@ struct MuseGlimmerModel::Impl {
                 encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
             });
             run_timed(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc) {
-                encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj);
+                encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16);
             });
             run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 MgPostNormResParams pnp1{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
@@ -4374,22 +4391,28 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
     }
 
-    // E8a: Load-time resident BF16 FFN weights (opt-in via WARPGRID_MG_RESIDENT_BF16=ffn|all_linear; default off).
+    // E8a/E8b: Load-time resident BF16 weights (opt-in via WARPGRID_MG_RESIDENT_BF16=ffn|all_linear; default off).
     if (impl_->resident_bf16_mode != MgResidentBf16Mode::Off) {
-        if (impl_->resident_bf16_mode == MgResidentBf16Mode::AllLinear) {
-            impl_->resident_bf16_reason = "all_linear_partial_ffn_only";
-            impl_->last_fallback_reason = "all_linear_partial_ffn_only";
-            fprintf(stderr,
-                    "[warpgrid] Note: WARPGRID_MG_RESIDENT_BF16=all_linear currently activates FFN only (E8a); QKVG/O_proj deferred to E8b\n");
-        }
+        const bool req_all = (impl_->resident_bf16_mode == MgResidentBf16Mode::AllLinear);
         const bool pgemm_ok = (impl_->prefill_gemm_mode != 0);
-        const bool pso_ok = (impl_->metal4_lib && impl_->has_e5_bf16_swiglu_ep());
+        const bool pso_ffn_ok = (impl_->metal4_lib && impl_->has_e5_bf16_swiglu_ep(impl_->has_int4_weights));
+        const bool pso_attn_ok = (impl_->has_e5_bf16_qkvg(impl_->has_int4_weights) &&
+                                  impl_->has_e5_bf16_gemm(impl_->has_int4_weights));
         const bool align_ok = (D > 0u && I > 0u && (D & 15u) == 0u && (I & 15u) == 0u);
+        const bool attn_align_ok = (Qdim > 0u && KVdim > 0u && (Qdim & 15u) == 0u && (KVdim & 15u) == 0u);
+        bool all_qkvg_same_fmt = true;
+        for (const auto& lw : impl_->layers) {
+            const bool f0 = lw.q_proj.is_int4;
+            if (lw.k_proj.is_int4 != f0 || lw.v_proj.is_int4 != f0 || lw.gate_proj.is_int4 != f0) {
+                all_qkvg_same_fmt = false;
+                break;
+            }
+        }
         if (!pgemm_ok) {
             impl_->resident_bf16_reason = "prefill_gemm_off";
             impl_->last_fallback_reason = "prefill_gemm_off";
             fprintf(stderr, "[warpgrid] Warning: WARPGRID_MG_RESIDENT_BF16 disabled (prefill_gemm_off); using on-the-fly dequant\n");
-        } else if (!pso_ok) {
+        } else if (!pso_ffn_ok) {
             impl_->resident_bf16_reason = "missing_metal4_or_e5_pso";
             impl_->last_fallback_reason = "missing_metal4_or_e5_pso";
             fprintf(stderr, "[warpgrid] Warning: WARPGRID_MG_RESIDENT_BF16 disabled (missing_metal4_or_e5_pso); using on-the-fly dequant\n");
@@ -4429,6 +4452,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 explicit_prefix_min = (uint64_t)impl_->prefix_snaps_mode * (swa_snap_bytes + df2_snap_bytes) +
                                       min_blocks * one_block_bytes;
             }
+            bool want_attn_bf16 = req_all && pso_attn_ok && attn_align_ok && all_qkvg_same_fmt;
+            bool downgraded_to_ffn = (req_all && !want_attn_bf16);
             MgResidentBf16BudgetInput bin;
             bin.num_layers = (uint32_t)cfg.num_hidden_layers;
             bin.D = D;
@@ -4440,7 +4465,21 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             bin.safety_reserve_bytes = safety_reserve;
             bin.prefix_snaps_mode = impl_->prefix_snaps_mode;
             bin.explicit_prefix_min_bytes = explicit_prefix_min;
-            const auto bplan = muse_glimmer_plan_resident_bf16_budget(bin);
+            bin.include_attn_linear = want_attn_bf16;
+            bin.Qdim = Qdim;
+            bin.KVdim = KVdim;
+            auto bplan = muse_glimmer_plan_resident_bf16_budget(bin);
+            if (!bplan.allowed && want_attn_bf16) {
+                fprintf(stderr,
+                        "[warpgrid] Warning: WARPGRID_MG_RESIDENT_BF16=all_linear exceeded budget (%s; need=%.2f GiB, limit=%.2f GiB); falling back to ffn\n",
+                        bplan.reason,
+                        (double)bplan.total_bf16_bytes / (1024.0 * 1024.0 * 1024.0),
+                        (double)budget_limit / (1024.0 * 1024.0 * 1024.0));
+                want_attn_bf16 = false;
+                downgraded_to_ffn = true;
+                bin.include_attn_linear = false;
+                bplan = muse_glimmer_plan_resident_bf16_budget(bin);
+            }
             if (!bplan.allowed) {
                 impl_->resident_bf16_reason = bplan.reason;
                 impl_->last_fallback_reason = bplan.reason;
@@ -4453,14 +4492,22 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             } else {
                 if (bplan.prefix_conflict_warning) {
                     fprintf(stderr,
-                            "[warpgrid] Warning: WARPGRID_MG_RESIDENT_BF16=ffn (%.2f GiB) plus explicit WARPGRID_MG_PREFIX_SNAPS=%d may exceed recommendedWorkingSetSize (%.2f GiB)\n",
+                            "[warpgrid] Warning: WARPGRID_MG_RESIDENT_BF16=%s (%.2f GiB) plus explicit WARPGRID_MG_PREFIX_SNAPS=%d may exceed recommendedWorkingSetSize (%.2f GiB)\n",
+                            want_attn_bf16 ? "all_linear" : "ffn",
                             (double)bplan.total_bf16_bytes / (1024.0 * 1024.0 * 1024.0),
                             impl_->prefix_snaps_mode,
                             (double)budget_limit / (1024.0 * 1024.0 * 1024.0));
                 }
-                const size_t mat_bytes = (size_t)bplan.one_mat_bytes;
-                const uint64_t nblks = (uint64_t)I * (uint64_t)(D >> 4u);
-                const NSUInteger tgs = (NSUInteger)((nblks + 255ull) / 256ull);
+                const size_t ffn_bytes = (size_t)bplan.one_mat_bytes;
+                const uint64_t ffn_nblks = (uint64_t)I * (uint64_t)(D >> 4u);
+                const NSUInteger ffn_tgs = (NSUInteger)((ffn_nblks + 255ull) / 256ull);
+                const size_t o_bytes = (size_t)bplan.o_proj_mat_bytes;
+                const uint64_t o_nblks = (uint64_t)D * (uint64_t)(Qdim >> 4u);
+                const NSUInteger o_tgs = (NSUInteger)((o_nblks + 255ull) / 256ull);
+                const uint64_t qkvg_rows = 2ull * (uint64_t)Qdim + 2ull * (uint64_t)KVdim;
+                const size_t qkvg_bytes = (size_t)bplan.qkvg_mat_bytes;
+                const uint64_t qkvg_nblks = qkvg_rows * (uint64_t)(D >> 4u);
+                const NSUInteger qkvg_tgs = (NSUInteger)((qkvg_nblks + 255ull) / 256ull);
                 bool ok = true;
                 std::string fail_reason;
                 auto clear_all_bf16 = [&]() {
@@ -4468,6 +4515,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                         lw.mlp_gate_bf16 = nil;
                         lw.mlp_up_bf16 = nil;
                         lw.mlp_down_bf16 = nil;
+                        lw.qkvg_bf16 = nil;
+                        lw.o_proj_bf16 = nil;
                     }
                 };
                 for (int l0 = 0; l0 < cfg.num_hidden_layers && ok; l0 += 4) {
@@ -4480,8 +4529,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                             fail_reason = "dequant_command_buffer_failed";
                             break;
                         }
-                        auto enc_mat = [&](const MetalNvfp4Weight& w, id<MTLBuffer> __strong& dst) -> bool {
-                            dst = [impl_->dev newBufferWithLength:mat_bytes options:MTLResourceStorageModePrivate];
+                        auto enc_mat = [&](const MetalNvfp4Weight& w, id<MTLBuffer> __strong& dst,
+                                           size_t nb, NSUInteger tgs_m) -> bool {
+                            dst = [impl_->dev newBufferWithLength:nb options:MTLResourceStorageModePrivate];
                             if (!dst) {
                                 fail_reason = "allocation_failed";
                                 return false;
@@ -4492,15 +4542,50 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                             [enc setBuffer:w.sc offset:0 atIndex:1];
                             [enc setBuffer:dst offset:0 atIndex:2];
                             [enc setBytes:&gp length:sizeof(gp) atIndex:3];
-                            [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
+                            [enc dispatchThreadgroups:MTLSizeMake(tgs_m, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            return true;
+                        };
+                        auto enc_qkvg_res = [&](MetalLayerWeights& lw) -> bool {
+                            lw.qkvg_bf16 = [impl_->dev newBufferWithLength:qkvg_bytes options:MTLResourceStorageModePrivate];
+                            if (!lw.qkvg_bf16) {
+                                fail_reason = "allocation_failed";
+                                return false;
+                            }
+                            id<MTLComputePipelineState> dq_qkvg = lw.q_proj.is_int4
+                                ? impl_->int4_psos.p_dequant_qkvg : impl_->p_dequant_qkvg;
+                            if (!dq_qkvg) {
+                                fail_reason = "missing_dequant_qkvg_pso";
+                                return false;
+                            }
+                            MgBf16QkvgParams qp{
+                                1u, D, Qdim, KVdim, KVdim, Qdim, 0u, 0u,
+                                lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
+                            };
+                            [enc setComputePipelineState:dq_qkvg];
+                            [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:0];
+                            [enc setBuffer:lw.q_proj.sc offset:0 atIndex:1];
+                            [enc setBuffer:lw.k_proj.fp4 offset:0 atIndex:2];
+                            [enc setBuffer:lw.k_proj.sc offset:0 atIndex:3];
+                            [enc setBuffer:lw.v_proj.fp4 offset:0 atIndex:4];
+                            [enc setBuffer:lw.v_proj.sc offset:0 atIndex:5];
+                            [enc setBuffer:lw.gate_proj.fp4 offset:0 atIndex:6];
+                            [enc setBuffer:lw.gate_proj.sc offset:0 atIndex:7];
+                            [enc setBuffer:lw.qkvg_bf16 offset:0 atIndex:8];
+                            [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+                            [enc dispatchThreadgroups:MTLSizeMake(qkvg_tgs, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                             return true;
                         };
                         for (int l = l0; l < l1 && ok; ++l) {
                             auto& lw = impl_->layers[(size_t)l];
-                            if (!enc_mat(lw.mlp_gate_proj, lw.mlp_gate_bf16) ||
-                                !enc_mat(lw.mlp_up_proj, lw.mlp_up_bf16) ||
-                                !enc_mat(lw.mlp_down_proj, lw.mlp_down_bf16)) {
+                            if (!enc_mat(lw.mlp_gate_proj, lw.mlp_gate_bf16, ffn_bytes, ffn_tgs) ||
+                                !enc_mat(lw.mlp_up_proj, lw.mlp_up_bf16, ffn_bytes, ffn_tgs) ||
+                                !enc_mat(lw.mlp_down_proj, lw.mlp_down_bf16, ffn_bytes, ffn_tgs)) {
+                                ok = false;
+                            } else if (want_attn_bf16 &&
+                                       (!enc_qkvg_res(lw) ||
+                                        !enc_mat(lw.o_proj, lw.o_proj_bf16, o_bytes, o_tgs))) {
                                 ok = false;
                             }
                         }
@@ -4517,25 +4602,34 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 }
                 if (ok) {
                     impl_->resident_bf16_active = true;
+                    impl_->resident_bf16_effective = want_attn_bf16
+                        ? MgResidentBf16Mode::AllLinear : MgResidentBf16Mode::Ffn;
                     impl_->resident_bf16_bytes = bplan.total_bf16_bytes;
-                    impl_->load_dequant_calls = 3u * (uint32_t)cfg.num_hidden_layers;
-                    if (impl_->resident_bf16_mode != MgResidentBf16Mode::AllLinear) {
+                    impl_->load_dequant_calls = (want_attn_bf16 ? 5u : 3u) * (uint32_t)cfg.num_hidden_layers;
+                    if (want_attn_bf16) {
+                        impl_->resident_bf16_reason = "active_all_linear";
+                    } else if (downgraded_to_ffn) {
+                        impl_->resident_bf16_reason = "all_linear_to_ffn_budget";
+                        impl_->last_fallback_reason = impl_->resident_bf16_reason;
+                    } else {
                         impl_->resident_bf16_reason = "active_ffn";
                     }
                     fprintf(stderr,
-                            "[warpgrid] MuseGlimmer resident BF16 FFN active: %u matrices (%.2f GiB), load_dequant_calls=%u\n",
+                            "[warpgrid] MuseGlimmer resident BF16 %s active: %u matrices (%.2f GiB), load_dequant_calls=%u\n",
+                            mg_resident_bf16_mode_name(impl_->resident_bf16_effective),
                             impl_->load_dequant_calls,
                             (double)impl_->resident_bf16_bytes / (1024.0 * 1024.0 * 1024.0),
                             impl_->load_dequant_calls);
                 } else {
                     clear_all_bf16();
+                    impl_->resident_bf16_effective = MgResidentBf16Mode::Off;
                     impl_->resident_bf16_active = false;
                     impl_->resident_bf16_bytes = 0u;
                     impl_->load_dequant_calls = 0u;
                     impl_->resident_bf16_reason = fail_reason.empty() ? "allocation_failed" : fail_reason;
                     impl_->last_fallback_reason = impl_->resident_bf16_reason;
                     fprintf(stderr,
-                            "[warpgrid] Warning: WARPGRID_MG_RESIDENT_BF16 allocation/dequant failed (%s); released partial buffers and falling back to NVFP4 on-the-fly dequant\n",
+                            "[warpgrid] Warning: WARPGRID_MG_RESIDENT_BF16 allocation/dequant failed (%s); released partial buffers and falling back to on-the-fly dequant\n",
                             impl_->resident_bf16_reason.c_str());
                 }
             }
@@ -6386,9 +6480,58 @@ bool verify_resident_bf16_layer_bits(MuseGlimmerModel& m, int layer_idx, uint64_
         }
         return true;
     };
-    return check_one(lw.mlp_gate_proj, lw.mlp_gate_bf16) &&
-           check_one(lw.mlp_up_proj, lw.mlp_up_bf16) &&
-           check_one(lw.mlp_down_proj, lw.mlp_down_bf16);
+    bool ok = check_one(lw.mlp_gate_proj, lw.mlp_gate_bf16) &&
+              check_one(lw.mlp_up_proj, lw.mlp_up_bf16) &&
+              check_one(lw.mlp_down_proj, lw.mlp_down_bf16);
+    if (!ok) return false;
+    if (lw.attn_bf16_ready() || impl->resident_bf16_effective == MgResidentBf16Mode::AllLinear) {
+        if (!lw.attn_bf16_ready()) return false;
+        if (!check_one(lw.o_proj, lw.o_proj_bf16)) return false;
+        const uint32_t Qdim = lw.q_proj.N, KVdim = lw.k_proj.N, D = lw.q_proj.K;
+        const uint64_t total_n = (uint64_t)Qdim + 2ull * (uint64_t)KVdim + (uint64_t)Qdim;
+        const size_t n_elems = (size_t)(total_n * (uint64_t)D);
+        const size_t n_bytes = n_elems * 2u;
+        id<MTLComputePipelineState> dq_qkvg = lw.q_proj.is_int4
+            ? impl->int4_psos.p_dequant_qkvg : impl->p_dequant_qkvg;
+        if (!dq_qkvg || lw.qkvg_bf16.length < n_bytes) return false;
+        @autoreleasepool {
+            id<MTLBuffer> ref_buf = impl->alloc_shared(n_bytes);
+            id<MTLBuffer> got_buf = impl->alloc_shared(n_bytes);
+            id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            MgBf16QkvgParams qp{
+                1u, D, Qdim, KVdim, KVdim, Qdim, 0u, 0u,
+                lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
+            };
+            const uint64_t nblks = total_n * (uint64_t)(D >> 4u);
+            [enc setComputePipelineState:dq_qkvg];
+            [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:0];
+            [enc setBuffer:lw.q_proj.sc offset:0 atIndex:1];
+            [enc setBuffer:lw.k_proj.fp4 offset:0 atIndex:2];
+            [enc setBuffer:lw.k_proj.sc offset:0 atIndex:3];
+            [enc setBuffer:lw.v_proj.fp4 offset:0 atIndex:4];
+            [enc setBuffer:lw.v_proj.sc offset:0 atIndex:5];
+            [enc setBuffer:lw.gate_proj.fp4 offset:0 atIndex:6];
+            [enc setBuffer:lw.gate_proj.sc offset:0 atIndex:7];
+            [enc setBuffer:ref_buf offset:0 atIndex:8];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc endEncoding];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:lw.qkvg_bf16 sourceOffset:0 toBuffer:got_buf destinationOffset:0 size:n_bytes];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) return false;
+            const uint16_t* r = (const uint16_t*)ref_buf.contents;
+            const uint16_t* g = (const uint16_t*)got_buf.contents;
+            for (size_t i = 0; i < n_elems; ++i) {
+                if (r[i] != g[i]) ++mismatch_count;
+            }
+        }
+    }
+    return true;
 }
 
 
