@@ -27624,7 +27624,7 @@ int main(int argc, char** argv) {
         for (const char* s : {(const char*)nullptr, "", "auto"}) {
             auto r = ink::parse_mg_int4_fast_env(s);
             EXPECT_TRUE(r.valid && r.mode == -1);
-            EXPECT_TRUE(ink::resolve_mg_int4_fast_enabled(r.mode));
+            EXPECT_TRUE(!ink::resolve_mg_int4_fast_enabled(r.mode));
         }
         for (const char* s : {"0", "off", "false"}) {
             auto r = ink::parse_mg_int4_fast_env(s);

@@ -301,27 +301,9 @@ inline void mg_load_unpack16_hoisted(
     }
 }
 
-inline float mg_dot16_u4_raw(uint w0, uint w1, float4 x0, float4 x1, float4 x2, float4 x3) {
-    float4 f0 = float4(float(w0 & 0xFu),          float((w0 >> 4u) & 0xFu),
-                       float((w0 >> 8u) & 0xFu),  float((w0 >> 12u) & 0xFu));
-    float4 f1 = float4(float((w0 >> 16u) & 0xFu), float((w0 >> 20u) & 0xFu),
-                       float((w0 >> 24u) & 0xFu), float((w0 >> 28u) & 0xFu));
-    float4 f2 = float4(float(w1 & 0xFu),          float((w1 >> 4u) & 0xFu),
-                       float((w1 >> 8u) & 0xFu),  float((w1 >> 12u) & 0xFu));
-    float4 f3 = float4(float((w1 >> 16u) & 0xFu), float((w1 >> 20u) & 0xFu),
-                       float((w1 >> 24u) & 0xFu), float((w1 >> 28u) & 0xFu));
-    return (dot(f0, x0) + dot(f1, x1)) + (dot(f2, x2) + dot(f3, x3));
-}
-
 inline float mg_dot16_q(uint w0, uint w1, float sc, float off,
                         float4 x0, float4 x1, float4 x2, float4 x3) {
     if (kMgIsInt4) {
-        if (kMgInt4Fast) {
-            float raw = mg_dot16_u4_raw(w0, w1, x0, x1, x2, x3);
-            float4 xs4 = (x0 + x1) + (x2 + x3);
-            float xs = (xs4.x + xs4.y) + (xs4.z + xs4.w);
-            return fma(off, xs, raw) * sc;
-        }
         float4 f0, f1, f2, f3;
         mg_unpack16_q_exact(w0, w1, sc, off, f0, f1, f2, f3);
         return dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3);
@@ -541,24 +523,11 @@ kernel void mg_nvfp4_gemv_t1(
             float sc0 = float(so0.x), off0 = float(so0.y);
             float sc1 = float(so1.x), off1 = float(so1.y);
             float4 xv0 = float4(x4[xb + 0u]), xv1 = float4(x4[xb + 1u]), xv2 = float4(x4[xb + 2u]), xv3 = float4(x4[xb + 3u]);
-            float4 xv4 = float4(x4[xb + 4u]), xv5 = float4(x4[xb + 5u]), xv6 = float4(x4[xb + 6u]), xv7 = float4(x4[xb + 7u]);
-            if (kMgInt4Fast) {
-                float4 xsum4 = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
-                float x_sum32 = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
-                float raw0 = mg_dot16_u4_raw(q0.x, q0.y, xv0, xv1, xv2, xv3) +
-                             mg_dot16_u4_raw(q0.z, q0.w, xv4, xv5, xv6, xv7);
-                sum0 = fma(fma(off0, x_sum32, raw0), sc0, sum0);
-                if (ok1) {
-                    float raw1 = mg_dot16_u4_raw(q1.x, q1.y, xv0, xv1, xv2, xv3) +
-                                 mg_dot16_u4_raw(q1.z, q1.w, xv4, xv5, xv6, xv7);
-                    sum1 = fma(fma(off1, x_sum32, raw1), sc1, sum1);
-                }
-            } else {
-                sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
-                if (ok1) sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
-                sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
-                if (ok1) sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
-            }
+            sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
+            if (ok1) sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
+            xv0 = float4(x4[xb + 4u]); xv1 = float4(x4[xb + 5u]); xv2 = float4(x4[xb + 6u]); xv3 = float4(x4[xb + 7u]);
+            sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv0, xv1, xv2, xv3);
+            if (ok1) sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv0, xv1, xv2, xv3);
         } else {
             ushort sc0 = s0[pr];
             ushort sc1 = ok1 ? s1[pr] : 0u;
@@ -628,37 +597,6 @@ inline void mg_dot16_multi_m(
     mg_dot4_multi_m(w1 >> 16u,    sc, x, K_u, off + 12u, s0, s1, s2, s3, s4, s5, s6, s7);
 }
 
-inline void mg_dot32_u4_fast_row(
-    uint4 qw, float sc, float off,
-    device const bfloat* x, ulong K_u, ulong off0, ulong row_idx,
-    thread float& acc)
-{
-    device const bfloat4* xr = reinterpret_cast<device const bfloat4*>(x + row_idx * K_u + off0);
-    float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
-    float4 x4 = float4(xr[4]), x5 = float4(xr[5]), x6 = float4(xr[6]), x7 = float4(xr[7]);
-    float raw = mg_dot16_u4_raw(qw.x, qw.y, x0, x1, x2, x3) +
-                mg_dot16_u4_raw(qw.z, qw.w, x4, x5, x6, x7);
-    float4 xs4 = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
-    float xs = (xs4.x + xs4.y) + (xs4.z + xs4.w);
-    acc = fma(fma(off, xs, raw), sc, acc);
-}
-
-inline void mg_dot32_multi_m_u4_fast(
-    uint4 qw, float sc, float off,
-    device const bfloat* x, ulong K_u, ulong off0,
-    thread float& s0, thread float& s1, thread float& s2, thread float& s3,
-    thread float& s4, thread float& s5, thread float& s6, thread float& s7)
-{
-    mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 0u, s0);
-    if (kMgMultiM > 1u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 1u, s1);
-    if (kMgMultiM > 2u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 2u, s2);
-    if (kMgMultiM > 3u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 3u, s3);
-    if (kMgMultiM > 4u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 4u, s4);
-    if (kMgMultiM > 5u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 5u, s5);
-    if (kMgMultiM > 6u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 6u, s6);
-    if (kMgMultiM > 7u) mg_dot32_u4_fast_row(qw, sc, off, x, K_u, off0, 7u, s7);
-}
-
 inline void mg_dot16_multi_m_q(
     uint w0, uint w1, float sc, float off,
     device const bfloat* x, ulong K_u, ulong off_x,
@@ -714,12 +652,8 @@ kernel void mg_nvfp4_gemv_multi_m(
         if (kMgIsInt4) {
             half2 so = reinterpret_cast<device const half2*>(w_sc)[ulong(row) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc = float(so.x), off_q = float(so.y);
-            if (kMgInt4Fast) {
-                mg_dot32_multi_m_u4_fast(qw, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-            } else {
-                mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-                mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
-            }
+            mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+            mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
         } else {
             ushort sp = sr[pr];
             mg_dot16_multi_m(qw.x, qw.y, kMgE4M3Lut[sp & 0xFFu], x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
@@ -815,30 +749,14 @@ kernel void mg_nvfp4_gemv_qkvg_t1(
         if (kMgIsInt4) {
             half2 so0 = reinterpret_cast<device const half2*>(ws0)[ulong(lr0) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc0 = float(so0.x), off0 = float(so0.y);
-            if (kMgInt4Fast) {
-                float4 xsum4 = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
-                float x_sum32 = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
-                float raw0 = mg_dot16_u4_raw(q0.x, q0.y, xv0, xv1, xv2, xv3) +
-                             mg_dot16_u4_raw(q0.z, q0.w, xv4, xv5, xv6, xv7);
-                sum0 = fma(fma(off0, x_sum32, raw0), sc0, sum0);
-                if (ok1) {
-                    uint4 q1 = w1[pr];
-                    half2 so1 = reinterpret_cast<device const half2*>(ws1)[ulong(lr1) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                    float sc1 = float(so1.x), off1 = float(so1.y);
-                    float raw1 = mg_dot16_u4_raw(q1.x, q1.y, xv0, xv1, xv2, xv3) +
-                                 mg_dot16_u4_raw(q1.z, q1.w, xv4, xv5, xv6, xv7);
-                    sum1 = fma(fma(off1, x_sum32, raw1), sc1, sum1);
-                }
-            } else {
-                sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
-                sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
-                if (ok1) {
-                    uint4 q1 = w1[pr];
-                    half2 so1 = reinterpret_cast<device const half2*>(ws1)[ulong(lr1) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                    float sc1 = float(so1.x), off1 = float(so1.y);
-                    sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
-                    sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
-                }
+            sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
+            sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
+            if (ok1) {
+                uint4 q1 = w1[pr];
+                half2 so1 = reinterpret_cast<device const half2*>(ws1)[ulong(lr1) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                float sc1 = float(so1.x), off1 = float(so1.y);
+                sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
+                sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
             }
         } else {
             ushort sc0 = s0[pr];
@@ -913,12 +831,8 @@ kernel void mg_nvfp4_gemv_qkvg_multi_m(
         if (kMgIsInt4) {
             half2 so = reinterpret_cast<device const half2*>(ws)[ulong(lr) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc = float(so.x), off_q = float(so.y);
-            if (kMgInt4Fast) {
-                mg_dot32_multi_m_u4_fast(qw, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-            } else {
-                mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-                mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
-            }
+            mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+            mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
         } else {
             ushort sp = sr[pr];
             mg_dot16_multi_m(qw.x, qw.y, kMgE4M3Lut[sp & 0xFFu], x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
@@ -974,22 +888,11 @@ kernel void mg_nvfp4_gate_up_swiglu_t1(
             float scg = float(sog.x), offg = float(sog.y);
             float scu = float(sou.x), offu = float(sou.y);
             float4 xv0 = float4(x4[xb + 0u]), xv1 = float4(x4[xb + 1u]), xv2 = float4(x4[xb + 2u]), xv3 = float4(x4[xb + 3u]);
-            float4 xv4 = float4(x4[xb + 4u]), xv5 = float4(x4[xb + 5u]), xv6 = float4(x4[xb + 6u]), xv7 = float4(x4[xb + 7u]);
-            if (kMgInt4Fast) {
-                float4 xsum4 = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
-                float x_sum32 = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
-                float rg = mg_dot16_u4_raw(qg.x, qg.y, xv0, xv1, xv2, xv3) +
-                           mg_dot16_u4_raw(qg.z, qg.w, xv4, xv5, xv6, xv7);
-                float ru = mg_dot16_u4_raw(qu.x, qu.y, xv0, xv1, xv2, xv3) +
-                           mg_dot16_u4_raw(qu.z, qu.w, xv4, xv5, xv6, xv7);
-                g_sum = fma(fma(offg, x_sum32, rg), scg, g_sum);
-                u_sum = fma(fma(offu, x_sum32, ru), scu, u_sum);
-            } else {
-                g_sum += mg_dot16_q(qg.x, qg.y, scg, offg, xv0, xv1, xv2, xv3);
-                u_sum += mg_dot16_q(qu.x, qu.y, scu, offu, xv0, xv1, xv2, xv3);
-                g_sum += mg_dot16_q(qg.z, qg.w, scg, offg, xv4, xv5, xv6, xv7);
-                u_sum += mg_dot16_q(qu.z, qu.w, scu, offu, xv4, xv5, xv6, xv7);
-            }
+            g_sum += mg_dot16_q(qg.x, qg.y, scg, offg, xv0, xv1, xv2, xv3);
+            u_sum += mg_dot16_q(qu.x, qu.y, scu, offu, xv0, xv1, xv2, xv3);
+            xv0 = float4(x4[xb + 4u]); xv1 = float4(x4[xb + 5u]); xv2 = float4(x4[xb + 6u]); xv3 = float4(x4[xb + 7u]);
+            g_sum += mg_dot16_q(qg.z, qg.w, scg, offg, xv0, xv1, xv2, xv3);
+            u_sum += mg_dot16_q(qu.z, qu.w, scu, offu, xv0, xv1, xv2, xv3);
         } else {
             ushort sg = sgr[pr];
             ushort su = sur[pr];
@@ -1053,15 +956,10 @@ kernel void mg_nvfp4_gate_up_swiglu_multi_m(
             half2 sou = reinterpret_cast<device const half2*>(wu_sc)[s_idx4];
             float scg = float(sog.x), offg = float(sog.y);
             float scu = float(sou.x), offu = float(sou.y);
-            if (kMgInt4Fast) {
-                mg_dot32_multi_m_u4_fast(qg, scg, offg, x, K_u, off0, g0, g1, g2, g3, g4, g5, g6, g7);
-                mg_dot32_multi_m_u4_fast(qu, scu, offu, x, K_u, off0, u0, u1, u2, u3, u4, u5, u6, u7);
-            } else {
-                mg_dot16_multi_m_q(qg.x, qg.y, scg, offg, x, K_u, off0, g0, g1, g2, g3, g4, g5, g6, g7);
-                mg_dot16_multi_m_q(qu.x, qu.y, scu, offu, x, K_u, off0, u0, u1, u2, u3, u4, u5, u6, u7);
-                mg_dot16_multi_m_q(qg.z, qg.w, scg, offg, x, K_u, off0 + 16u, g0, g1, g2, g3, g4, g5, g6, g7);
-                mg_dot16_multi_m_q(qu.z, qu.w, scu, offu, x, K_u, off0 + 16u, u0, u1, u2, u3, u4, u5, u6, u7);
-            }
+            mg_dot16_multi_m_q(qg.x, qg.y, scg, offg, x, K_u, off0, g0, g1, g2, g3, g4, g5, g6, g7);
+            mg_dot16_multi_m_q(qu.x, qu.y, scu, offu, x, K_u, off0, u0, u1, u2, u3, u4, u5, u6, u7);
+            mg_dot16_multi_m_q(qg.z, qg.w, scg, offg, x, K_u, off0 + 16u, g0, g1, g2, g3, g4, g5, g6, g7);
+            mg_dot16_multi_m_q(qu.z, qu.w, scu, offu, x, K_u, off0 + 16u, u0, u1, u2, u3, u4, u5, u6, u7);
         } else {
             ushort sg = sgr[pr];
             ushort su = sur[pr];
@@ -1510,7 +1408,6 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8_k128(
     uint gn_load = n0 + wr;
     uint sg_c = sg_id * 8u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
 
     for (uint k0 = 0u; k0 < p.K; k0 += 128u) {
         threadgroup bfloat4* dx0 = reinterpret_cast<threadgroup bfloat4*>(smX + xr * 132u + xc0);
@@ -1646,7 +1543,6 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8_dbuf(
     uint gn_load = n0 + wr;
     uint sg_c = sg_id * 8u;
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
 
     uint num_kt = (p.K + 63u) >> 6u;
     uint num_stages = num_kt << 1u;
@@ -1802,7 +1698,6 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8_sglocal(
     float gs = is_up ? p.gsu : p.gsg;
     threadgroup bfloat* smW_dst = is_up ? smWU[sg_id] : smWG[sg_id];
     ulong w_stride = ulong(p.K >> 1u);
-    ulong sc_stride = ulong(p.K >> 4u);
 
     for (uint k0 = 0u; k0 < p.K; k0 += 32u) {
         uint xk = k0 + xc;
@@ -5025,57 +4920,28 @@ kernel void mg_nvfp4_lm_head_softcap_t1(
         if (kMgIsInt4) {
             half2 so0 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc0 = float(so0.x), off0 = float(so0.y);
-            if (kMgInt4Fast) {
-                float4 xsum4 = ((xv0 + xv1) + (xv2 + xv3)) + ((xv4 + xv5) + (xv6 + xv7));
-                float x_sum32 = (xsum4.x + xsum4.y) + (xsum4.z + xsum4.w);
-                float raw0 = mg_dot16_u4_raw(q0.x, q0.y, xv0, xv1, xv2, xv3) +
-                             mg_dot16_u4_raw(q0.z, q0.w, xv4, xv5, xv6, xv7);
-                sum0 = fma(fma(off0, x_sum32, raw0), sc0, sum0);
-                if (ok1) {
-                    uint4 q1 = w1[pr];
-                    half2 so1 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 1u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                    float raw1 = mg_dot16_u4_raw(q1.x, q1.y, xv0, xv1, xv2, xv3) +
-                                 mg_dot16_u4_raw(q1.z, q1.w, xv4, xv5, xv6, xv7);
-                    sum1 = fma(fma(float(so1.y), x_sum32, raw1), float(so1.x), sum1);
-                }
-                if (ok2) {
-                    uint4 q2 = w2[pr];
-                    half2 so2 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 2u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                    float raw2 = mg_dot16_u4_raw(q2.x, q2.y, xv0, xv1, xv2, xv3) +
-                                 mg_dot16_u4_raw(q2.z, q2.w, xv4, xv5, xv6, xv7);
-                    sum2 = fma(fma(float(so2.y), x_sum32, raw2), float(so2.x), sum2);
-                }
-                if (ok3) {
-                    uint4 q3 = w3[pr];
-                    half2 so3 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 3u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                    float raw3 = mg_dot16_u4_raw(q3.x, q3.y, xv0, xv1, xv2, xv3) +
-                                 mg_dot16_u4_raw(q3.z, q3.w, xv4, xv5, xv6, xv7);
-                    sum3 = fma(fma(float(so3.y), x_sum32, raw3), float(so3.x), sum3);
-                }
-            } else {
-                sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
-                sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
-                if (ok1) {
-                    uint4 q1 = w1[pr];
-                    half2 so1 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 1u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                    float sc1 = float(so1.x), off1 = float(so1.y);
-                    sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
-                    sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
-                }
-                if (ok2) {
-                    uint4 q2 = w2[pr];
-                    half2 so2 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 2u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                    float sc2 = float(so2.x), off2 = float(so2.y);
-                    sum2 += mg_dot16_q(q2.x, q2.y, sc2, off2, xv0, xv1, xv2, xv3);
-                    sum2 += mg_dot16_q(q2.z, q2.w, sc2, off2, xv4, xv5, xv6, xv7);
-                }
-                if (ok3) {
-                    uint4 q3 = w3[pr];
-                    half2 so3 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 3u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
-                    float sc3 = float(so3.x), off3 = float(so3.y);
-                    sum3 += mg_dot16_q(q3.x, q3.y, sc3, off3, xv0, xv1, xv2, xv3);
-                    sum3 += mg_dot16_q(q3.z, q3.w, sc3, off3, xv4, xv5, xv6, xv7);
-                }
+            sum0 += mg_dot16_q(q0.x, q0.y, sc0, off0, xv0, xv1, xv2, xv3);
+            sum0 += mg_dot16_q(q0.z, q0.w, sc0, off0, xv4, xv5, xv6, xv7);
+            if (ok1) {
+                uint4 q1 = w1[pr];
+                half2 so1 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 1u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                float sc1 = float(so1.x), off1 = float(so1.y);
+                sum1 += mg_dot16_q(q1.x, q1.y, sc1, off1, xv0, xv1, xv2, xv3);
+                sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
+            }
+            if (ok2) {
+                uint4 q2 = w2[pr];
+                half2 so2 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 2u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                float sc2 = float(so2.x), off2 = float(so2.y);
+                sum2 += mg_dot16_q(q2.x, q2.y, sc2, off2, xv0, xv1, xv2, xv3);
+                sum2 += mg_dot16_q(q2.z, q2.w, sc2, off2, xv4, xv5, xv6, xv7);
+            }
+            if (ok3) {
+                uint4 q3 = w3[pr];
+                half2 so3 = reinterpret_cast<device const half2*>(w_sc)[ulong(row0 + 3u) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
+                float sc3 = float(so3.x), off3 = float(so3.y);
+                sum3 += mg_dot16_q(q3.x, q3.y, sc3, off3, xv0, xv1, xv2, xv3);
+                sum3 += mg_dot16_q(q3.z, q3.w, sc3, off3, xv4, xv5, xv6, xv7);
             }
         } else {
             ushort sc0 = s0[pr];
@@ -5154,12 +5020,8 @@ kernel void mg_nvfp4_lm_head_softcap_multi_m(
         if (kMgIsInt4) {
             half2 so = reinterpret_cast<device const half2*>(w_sc)[ulong(row) * ulong(p.K >> 8u) + ulong(pr >> 3u)];
             float sc = float(so.x), off_q = float(so.y);
-            if (kMgInt4Fast) {
-                mg_dot32_multi_m_u4_fast(qw, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-            } else {
-                mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-                mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
-            }
+            mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+            mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
         } else {
             ushort sp = sr[pr];
             mg_dot16_multi_m(qw.x, qw.y, kMgE4M3Lut[sp & 0xFFu], x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);

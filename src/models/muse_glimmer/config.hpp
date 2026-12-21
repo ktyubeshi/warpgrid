@@ -1219,8 +1219,8 @@ inline MgEnvParseResult parse_mg_int4_fast_env(const char* ev) {
 }
 
 inline bool resolve_mg_int4_fast_enabled(int mode) {
-    // Auto initially resolves to on for E18b A/B verification; set WARPGRID_MG_INT4_FAST=off to rollback.
-    return (mode != 0);
+    // Standalone auto -> off per §10.3 (DF2 code median +1.83% < 3.0%); enabled in E16 m3_ultra profile.
+    return (mode == 1);
 }
 
 }
