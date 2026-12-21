@@ -27302,6 +27302,38 @@ int main(int argc, char** argv) {
             EXPECT_EQ(p_g4.splits_actual, 1u);
         }
     });
+    run_test("muse_glimmer_e13_spec_policy_and_bounds", []() {
+        for (const char* s : {(const char*)nullptr, "", "auto"}) {
+            auto r = ink::muse_glimmer_parse_spec_policy_env(s);
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgSpecPolicy::Auto);
+        }
+        EXPECT_TRUE(ink::muse_glimmer_parse_spec_policy_env("fixed").mode == (int)ink::MgSpecPolicy::Fixed);
+        EXPECT_TRUE(ink::muse_glimmer_parse_spec_policy_env("vcap_only").mode == (int)ink::MgSpecPolicy::VcapOnly);
+        EXPECT_TRUE(ink::muse_glimmer_parse_spec_policy_env("draft_only").mode == (int)ink::MgSpecPolicy::DraftOnly);
+        EXPECT_TRUE(ink::muse_glimmer_parse_spec_policy_env("both").mode == (int)ink::MgSpecPolicy::Both);
+        EXPECT_TRUE(!ink::muse_glimmer_parse_spec_policy_env("bogus").valid);
+        EXPECT_EQ(ink::mg_m3_clamp_adaptive_k(15, 100, 100, 16, 15), 7);
+        EXPECT_EQ(ink::mg_m3_clamp_adaptive_k(7, 3, 100, 16, 15), 3);
+        EXPECT_EQ(ink::mg_m3_clamp_adaptive_k(7, 100, 2, 16, 15), 2);
+        EXPECT_EQ(ink::mg_m3_clamp_adaptive_k(7, 100, 100, 6, 15), 5);
+        ink::MgM3SpecCostModel cm;
+        float high_confs[7] = {0.95f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+        EXPECT_EQ(ink::mg_m3_select_verify_k(7, 100, 100, high_confs, 1024, cm), 7);
+        float zero_confs[7] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        EXPECT_EQ(ink::mg_m3_select_verify_k(7, 100, 100, zero_confs, 1024, cm), 1);
+        ink::MgM3DraftLengthController dc;
+        dc.reset(7);
+        EXPECT_EQ(dc.select_draft_k(7, 100, 100, 16, 15), 7);
+        // Must resist stepping down on single bad round, step down only after sustained low acceptance
+        dc.observe(7, 7, 0, 1, 50.0, 7, cm, 1024);
+        EXPECT_EQ(dc.select_draft_k(7, 100, 100, 16, 15), 7);
+        for (int i = 0; i < 6; ++i) dc.observe(7, 7, 0, 1, 50.0, 7, cm, 1024);
+        EXPECT_TRUE(dc.select_draft_k(7, 100, 100, 16, 15) <= 3);
+        // Full acceptance recovers back to 7
+        int cur = dc.select_draft_k(7, 100, 100, 16, 15);
+        dc.observe(cur, cur, cur, cur + 1, 35.0, 7, cm, 1024);
+        EXPECT_EQ(dc.select_draft_k(7, 100, 100, 16, 15), 7);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }
