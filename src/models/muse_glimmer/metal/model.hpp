@@ -67,6 +67,8 @@ public:
         uint64_t attn_decode_legacy = 0;
         uint64_t attn_decode_splitkv = 0;
         uint64_t attn_prefill_legacy = 0;
+        uint64_t df2_gpu_selector_calls = 0;
+        uint64_t df2_chained_round_calls = 0;
         uint32_t splits_req_min = 0;
         uint32_t splits_req_max = 0;
         uint32_t splits_act_min = 0;

@@ -4350,3 +4350,101 @@ kernel void mg_argmax_f32(
     }
     if (tid == 0u) out_ids[tgid] = sm_i[0];
 }
+
+struct MgDf2SelectParams {
+    uint nd;
+    uint sel_rank;
+    uint vocab_size;
+    int32_t anchor_tok;
+    uint write_verify_tokens;
+};
+
+// E14.1: 1-threadgroup greedy Top-16 DFlash-2 candidate selector.
+// Sequential across pos=0..nd-1 (pred chaining), parallel across 16 candidates (each lane sums r=0..sel_rank-1
+// in exact sequential order matching CPU reference). Strict '>' preserves first-wins tie-break.
+kernel void mg_df2_select_top16_greedy(
+    device const float* top_v        [[buffer(0)]],
+    device const int32_t* top_i      [[buffer(1)]],
+    device const bfloat* h_sel       [[buffer(2)]],
+    device const bfloat* pred_cb     [[buffer(3)]],
+    device const bfloat* succ_cb     [[buffer(4)]],
+    device int32_t* out_drafts       [[buffer(5)]],
+    device int32_t* out_verify_toks  [[buffer(6)]],
+    device float* out_pre_conf       [[buffer(7)]],
+    constant MgDf2SelectParams& p    [[buffer(8)]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    if (p.nd == 0u || p.sel_rank == 0u || p.sel_rank > 512u || p.vocab_size == 0u) return;
+
+    threadgroup float sm_pv[512];
+    threadgroup float sm_sc[16];
+    threadgroup int32_t sm_id[16];
+    threadgroup int32_t sm_pred;
+
+    if (tid == 0u) {
+        sm_pred = p.anchor_tok;
+        if (p.write_verify_tokens != 0u) {
+            out_verify_toks[0] = p.anchor_tok;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint pos = 0u; pos < p.nd; ++pos) {
+        int32_t pred = sm_pred;
+        bool pred_ok = (pred >= 0 && uint(pred) < p.vocab_size);
+        ulong p_base = pred_ok ? (ulong(uint(pred)) * ulong(p.sel_rank)) : 0ul;
+        ulong h_base = ulong(pos) * ulong(p.sel_rank);
+        for (uint r = tid; r < p.sel_rank; r += 256u) {
+            float pr = pred_ok ? float(pred_cb[p_base + ulong(r)]) : 0.0f;
+            float hr = float(h_sel[h_base + ulong(r)]);
+            sm_pv[r] = pr * hr;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid < 16u) {
+            int32_t cid = top_i[pos * 16u + tid];
+            bool cid_ok = (cid >= 0 && uint(cid) < p.vocab_size);
+            float corr = 0.0f;
+            if (cid_ok) {
+                ulong s_base = ulong(uint(cid)) * ulong(p.sel_rank);
+                for (uint r = 0u; r < p.sel_rank; ++r) {
+                    float prod = sm_pv[r] * float(succ_cb[s_base + ulong(r)]);
+                    corr = corr + prod;
+                }
+            }
+            sm_sc[tid] = top_v[pos * 16u + tid] + corr;
+            sm_id[tid] = cid;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            float best_s = -1e30f;
+            int32_t best_tok = sm_id[0];
+            for (uint k = 0u; k < 16u; ++k) {
+                float sc = sm_sc[k];
+                if (sc > best_s) {
+                    best_s = sc;
+                    best_tok = sm_id[k];
+                }
+            }
+            out_drafts[pos] = best_tok;
+            if (p.write_verify_tokens != 0u) {
+                out_verify_toks[1u + pos] = best_tok;
+            }
+            float sum = 0.0f;
+            for (uint k = 0u; k < 16u; ++k) {
+                float diff = sm_sc[k] - best_s;
+                if (diff > 0.0f) diff = 0.0f;
+                if (diff > -80.0f) sum += exp(diff);
+            }
+            float conf = 1.0f;
+            if (sum > 0.0f) {
+                float pc = 1.0f / sum;
+                conf = (pc < 0.0f) ? 0.0f : ((pc > 1.0f) ? 1.0f : pc);
+            }
+            out_pre_conf[pos] = conf;
+            sm_pred = best_tok;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}

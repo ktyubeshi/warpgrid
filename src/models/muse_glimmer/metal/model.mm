@@ -183,6 +183,15 @@ struct MgAttnGqaParams {
 };
 static_assert(sizeof(MgAttnGqaParams) == 48, "MgAttnGqaParams layout");
 
+struct MgDf2SelectParams {
+    uint32_t nd;
+    uint32_t sel_rank;
+    uint32_t vocab_size;
+    int32_t anchor_tok;
+    uint32_t write_verify_tokens;
+};
+static_assert(sizeof(MgDf2SelectParams) == 20, "MgDf2SelectParams layout");
+
 struct MgSg8LinearParams {
     uint32_t M;
     uint32_t N;
@@ -367,6 +376,7 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_df2_attn = nil;
     id<MTLComputePipelineState> p_df2_topk16_split = nil;
     id<MTLComputePipelineState> p_df2_topk16_merge = nil;
+    id<MTLComputePipelineState> p_df2_select_top16 = nil;
 
     MetalNvfp4Weight embed_tokens;
     MetalNvfp4Weight lm_head;
@@ -454,6 +464,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLBuffer> df2_part_i = nil;
     id<MTLBuffer> df2_top_v = nil;
     id<MTLBuffer> df2_top_i = nil;
+    id<MTLBuffer> df2_sel_drafts = nil;
+    id<MTLBuffer> df2_sel_pre_conf = nil;
 
     struct StageProfile {
         double embed_ms = 0.0;
@@ -524,6 +536,7 @@ struct MuseGlimmerModel::Impl {
     int sg8_mode = -1;
     int prefill_gemm_mode = -1;
     int prefix_snaps_mode = -1;
+    MgGpuDf2VerifyMode gpu_df2_verify_mode = MgGpuDf2VerifyMode::Auto;
     bool trace_dispatch = false;
     bool trace_printed = false;
     std::vector<int> full_layer_ids;
@@ -579,6 +592,8 @@ struct MuseGlimmerModel::Impl {
     uint64_t blit_calls = 0;
     uint64_t blit_bytes = 0;
     uint64_t wait_count = 0;
+    uint64_t df2_gpu_selector_calls = 0;
+    uint64_t df2_chained_round_calls = 0;
     double gpu_cb_ms = 0.0;
     bool saved_trace_dispatch = false;
     bool bench_trial_active = false;
@@ -639,6 +654,8 @@ struct MuseGlimmerModel::Impl {
         blit_calls = 0;
         blit_bytes = 0;
         wait_count = 0;
+        df2_gpu_selector_calls = 0;
+        df2_chained_round_calls = 0;
         gpu_cb_ms = 0.0;
         verify_calls = 0;
         std::memset(verify_L_hist, 0, sizeof(verify_L_hist));
@@ -1905,6 +1922,7 @@ struct MuseGlimmerModel::Impl {
         p_attn_gqa_sram32 = nil;
         p_attn_gqa_devq64 = nil;
         p_attn_gqa_reduce = nil;
+        p_df2_select_top16 = nil;
         for (auto& s : test_saved_e5_pso) s = nil;
         for (auto& s : test_saved_e6_pso) s = nil;
         d_attn_part_ml = nil;
@@ -1976,6 +1994,8 @@ struct MuseGlimmerModel::Impl {
         d.blit_calls = blit_calls;
         d.blit_bytes = blit_bytes;
         d.wait_count = wait_count;
+        d.df2_gpu_selector_calls = df2_gpu_selector_calls;
+        d.df2_chained_round_calls = df2_chained_round_calls;
         d.gpu_cb_ms = gpu_cb_ms;
         d.attn_gqa_sram32 = attn_gqa_sram32_calls;
         d.attn_gqa_devq64 = attn_gqa_devq64_calls;
@@ -2511,6 +2531,16 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     } else {
         impl_->trace_dispatch = false;
     }
+    {
+        const char* gv = std::getenv("WARPGRID_MG_GPU_DF2_VERIFY");
+        const auto parsed = muse_glimmer_parse_gpu_df2_verify_env(gv);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_GPU_DF2_VERIFY='%s'; keeping default auto\n",
+                    gv);
+        }
+        impl_->gpu_df2_verify_mode = (MgGpuDf2VerifyMode)parsed.mode;
+    }
     cfg = MuseGlimmerConfig::load(model_dir + "/config.json");
     impl_->logit_softcap = cfg.final_logit_softcapping;
     cfg.final_logit_softcapping = 0.0f;
@@ -2854,6 +2884,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_df2_attn = impl_->make_pso("dflash2_block_attn_kernel");
         impl_->p_df2_topk16_split = impl_->make_pso("dflash2_topk16_split_kernel");
         impl_->p_df2_topk16_merge = impl_->make_pso("dflash2_topk16_merge_kernel");
+        impl_->p_df2_select_top16 = impl_->make_pso_optional("mg_df2_select_top16_greedy");
 
         SafetensorsFile df2_st;
         df2_st.open(dflash2_dir);
@@ -2927,6 +2958,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->df2_part_i = impl_->alloc_private(max_B * 32u * 16u * sizeof(int32_t));
         impl_->df2_top_v = impl_->alloc_shared(max_B * 16u * sizeof(float));
         impl_->df2_top_i = impl_->alloc_shared(max_B * 16u * sizeof(int32_t));
+        impl_->df2_sel_drafts = impl_->alloc_shared(max_B * sizeof(int32_t));
+        impl_->df2_sel_pre_conf = impl_->alloc_shared(max_B * sizeof(float));
 
         impl_->df2_loaded = true;
         df2.loaded = true;
@@ -3930,10 +3963,47 @@ void MuseGlimmerModel::draft_tokens(
         [enc setBytes:&tksp length:sizeof(tksp) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake((uint32_t)nd, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+        const bool use_gpu_sel = (sel_params == nullptr &&
+                                  (impl_->gpu_df2_verify_mode == MgGpuDf2VerifyMode::Selector ||
+                                   impl_->gpu_df2_verify_mode == MgGpuDf2VerifyMode::Chained) &&
+                                  impl_->p_df2_select_top16 != nil &&
+                                  impl_->df2_sel_rank > 0 && impl_->df2_sel_rank <= 512);
+        if (use_gpu_sel) {
+            MgDf2SelectParams sp{(uint32_t)nd, (uint32_t)impl_->df2_sel_rank,
+                                 (uint32_t)cfg.vocab_size, anchor_tok, 0u};
+            [enc setComputePipelineState:impl_->p_df2_select_top16];
+            [enc setBuffer:impl_->df2_top_v offset:0 atIndex:0];
+            [enc setBuffer:impl_->df2_top_i offset:0 atIndex:1];
+            [enc setBuffer:impl_->df2_h_sel offset:0 atIndex:2];
+            [enc setBuffer:impl_->df2_sel_pred_cb offset:0 atIndex:3];
+            [enc setBuffer:impl_->df2_sel_succ_cb offset:0 atIndex:4];
+            [enc setBuffer:impl_->df2_sel_drafts offset:0 atIndex:5];
+            [enc setBuffer:impl_->df2_sel_drafts offset:0 atIndex:6];
+            [enc setBuffer:impl_->df2_sel_pre_conf offset:0 atIndex:7];
+            [enc setBytes:&sp length:sizeof(sp) atIndex:8];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (impl_->trace_dispatch) impl_->df2_gpu_selector_calls++;
+        }
+
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
         impl_->record_cb_completed(cb);
+
+        if (use_gpu_sel) {
+            const int32_t* gd = reinterpret_cast<const int32_t*>(impl_->df2_sel_drafts.contents);
+            const float* gc = reinterpret_cast<const float*>(impl_->df2_sel_pre_conf.contents);
+            std::memcpy(h_out_drafts, gd, (size_t)nd * sizeof(int32_t));
+            if (h_out_q) {
+                for (int pos = 0; pos < nd; ++pos) {
+                    h_out_q[pos].count = 1;
+                    h_out_q[pos].ids[0] = gd[pos];
+                    h_out_q[pos].probs[0] = 1.0f;
+                    h_out_q[pos].pre_conf = gc[pos];
+                }
+            }
+            return;
+        }
 
         const float* top_v = reinterpret_cast<const float*>(impl_->df2_top_v.contents);
         const int32_t* top_i = reinterpret_cast<const int32_t*>(impl_->df2_top_i.contents);
@@ -4372,6 +4442,8 @@ struct E7TraceSnapshot {
     uint64_t blit_calls = 0;
     uint64_t blit_bytes = 0;
     uint64_t wait_count = 0;
+    uint64_t df2_gpu_selector_calls = 0;
+    uint64_t df2_chained_round_calls = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
 };
@@ -4409,6 +4481,8 @@ E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m) {
     s.blit_calls = impl->blit_calls;
     s.blit_bytes = impl->blit_bytes;
     s.wait_count = impl->wait_count;
+    s.df2_gpu_selector_calls = impl->df2_gpu_selector_calls;
+    s.df2_chained_round_calls = impl->df2_chained_round_calls;
     s.gpu_cb_ms = impl->gpu_cb_ms;
     const size_t n_copy = std::min<size_t>((size_t)MgAttnFallback::Count, 16u);
     for (size_t i = 0; i < n_copy; ++i) s.attn_fallback_counts[i] = impl->attn_fallback_counts[i];
@@ -4457,6 +4531,52 @@ void fill_attn_scratch_nan(MuseGlimmerModel& m) {
         [bl endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+    }
+}
+
+void run_df2_select_probe(MuseGlimmerModel& m, uint32_t nd, uint32_t sel_rank, uint32_t vocab,
+                          int32_t anchor_tok, const float* h_top_v, const int32_t* h_top_i,
+                          const uint16_t* h_h_sel, const uint16_t* h_pred_cb, const uint16_t* h_succ_cb,
+                          int32_t* h_out_drafts, int32_t* h_out_verify_toks, float* h_out_conf) {
+    auto* impl = MgTestAccess::impl(m);
+    id<MTLComputePipelineState> pso = impl->make_pso("mg_df2_select_top16_greedy");
+    @autoreleasepool {
+        id<MTLBuffer> bTv = impl->alloc_shared((size_t)nd * 16u * sizeof(float));
+        id<MTLBuffer> bTi = impl->alloc_shared((size_t)nd * 16u * sizeof(int32_t));
+        id<MTLBuffer> bHs = impl->alloc_shared((size_t)nd * sel_rank * 2u);
+        id<MTLBuffer> bPr = impl->alloc_shared((size_t)vocab * sel_rank * 2u);
+        id<MTLBuffer> bSu = impl->alloc_shared((size_t)vocab * sel_rank * 2u);
+        id<MTLBuffer> bOd = impl->alloc_shared((size_t)nd * sizeof(int32_t));
+        id<MTLBuffer> bOv = impl->alloc_shared((size_t)(nd + 1u) * sizeof(int32_t));
+        id<MTLBuffer> bOc = impl->alloc_shared((size_t)nd * sizeof(float));
+        std::memcpy(bTv.contents, h_top_v, (size_t)nd * 16u * sizeof(float));
+        std::memcpy(bTi.contents, h_top_i, (size_t)nd * 16u * sizeof(int32_t));
+        std::memcpy(bHs.contents, h_h_sel, (size_t)nd * sel_rank * 2u);
+        std::memcpy(bPr.contents, h_pred_cb, (size_t)vocab * sel_rank * 2u);
+        std::memcpy(bSu.contents, h_succ_cb, (size_t)vocab * sel_rank * 2u);
+        MgDf2SelectParams sp{nd, sel_rank, vocab, anchor_tok, 1u};
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bTv offset:0 atIndex:0];
+        [enc setBuffer:bTi offset:0 atIndex:1];
+        [enc setBuffer:bHs offset:0 atIndex:2];
+        [enc setBuffer:bPr offset:0 atIndex:3];
+        [enc setBuffer:bSu offset:0 atIndex:4];
+        [enc setBuffer:bOd offset:0 atIndex:5];
+        [enc setBuffer:bOv offset:0 atIndex:6];
+        [enc setBuffer:bOc offset:0 atIndex:7];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error("mg_df2_select_top16_greedy probe failed");
+        }
+        std::memcpy(h_out_drafts, bOd.contents, (size_t)nd * sizeof(int32_t));
+        std::memcpy(h_out_verify_toks, bOv.contents, (size_t)(nd + 1u) * sizeof(int32_t));
+        std::memcpy(h_out_conf, bOc.contents, (size_t)nd * sizeof(float));
     }
 }
 

@@ -63,6 +63,8 @@ struct E7TraceSnapshot {
     uint64_t blit_calls = 0;
     uint64_t blit_bytes = 0;
     uint64_t wait_count = 0;
+    uint64_t df2_gpu_selector_calls = 0;
+    uint64_t df2_chained_round_calls = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
 };
@@ -86,6 +88,10 @@ struct RuntimeStateSnapshot {
 E7TraceSnapshot read_e7_trace(const MuseGlimmerModel& m);
 RuntimeStateSnapshot inspect_runtime_state(const MuseGlimmerModel& m);
 void fill_attn_scratch_nan(MuseGlimmerModel& m);
+void run_df2_select_probe(MuseGlimmerModel& m, uint32_t nd, uint32_t sel_rank, uint32_t vocab,
+                          int32_t anchor_tok, const float* h_top_v, const int32_t* h_top_i,
+                          const uint16_t* h_h_sel, const uint16_t* h_pred_cb, const uint16_t* h_succ_cb,
+                          int32_t* h_out_drafts, int32_t* h_out_verify_toks, float* h_out_conf);
 int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
                      const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
                      float gscale, uint16_t* h_y, uint32_t guard_elems,
@@ -16481,6 +16487,111 @@ int main() {
                     auto rs_after = ink::mg_test_internal::inspect_runtime_state(m);
                     EXPECT_TRUE(!rs_after.has_decode_splitkv && !rs_after.has_decode_reduce && !rs_after.has_gqa_reduce);
                     EXPECT_TRUE(rs_after.d_attn_part_ml_bytes == 0u && rs_after.d_attn_part_o_bytes == 0u);
+                }
+            }
+        });
+        run_test("muse_glimmer_metal_e14_gpu_selector", []() {
+            namespace fs = std::filesystem;
+            const fs::path base = fs::temp_directory_path() / "wg_test_mg_e14_sel";
+            struct Cleanup { fs::path p; ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); } } cl{base};
+            std::error_code ec; fs::remove_all(base, ec); fs::create_directories(base);
+            const int V = 128, D = 128, I = 256, Hq = 4, Hkv = 2, HD = 128;
+            {
+                std::ofstream cf(base / "config.json");
+                cf << R"({"model_type":"muse_glimmer_text","vocab_size":128,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"sliding_window":128,"max_position_embeddings":1024,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})";
+            }
+            {
+                std::mt19937 rng(20261230u); std::uniform_int_distribution<int> bdist(0, 255);
+                std::vector<uint8_t> pay; std::string hdr = "{"; bool first = true;
+                auto add_t = [&](const std::string& name, const std::string& dt, const std::vector<int>& sh, const void* ptr, size_t nb) {
+                    while (pay.size() & 15u) pay.push_back(0u);
+                    size_t st = pay.size(); pay.insert(pay.end(), (const uint8_t*)ptr, (const uint8_t*)ptr + nb);
+                    if (!first) hdr += ','; first = false;
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                    for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(sh[i]); }
+                    hdr += "],\"data_offsets\":[" + std::to_string(st) + "," + std::to_string(st + nb) + "]}";
+                };
+                auto add_bf16 = [&](const std::string& name, int n, float bias) {
+                    std::vector<uint16_t> w((size_t)n, f32_to_bf16(bias)); add_t(name, "BF16", {n}, w.data(), w.size() * 2u);
+                };
+                auto add_fp4 = [&](const std::string& pref, int N, int K) {
+                    std::vector<uint8_t> f((size_t)N * (K / 2)), s((size_t)N * (K / 16));
+                    for (auto& b : f) b = (uint8_t)bdist(rng); for (auto& b : s) b = 0x30u; float gs = 0.05f;
+                    add_t(pref + ".weight", "U8", {N, K / 2}, f.data(), f.size());
+                    add_t(pref + ".weight_scale", "F8_E4M3", {N, K / 16}, s.data(), s.size());
+                    add_t(pref + ".weight_scale_2", "F32", {1}, &gs, 4u);
+                };
+                add_fp4("model.language_model.embed_tokens", V, D); add_fp4("lm_head", V, D);
+                add_bf16("model.language_model.norm.weight", D, 1.0f);
+                for (int l = 0; l < 2; ++l) {
+                    std::string lp = "model.language_model.layers." + std::to_string(l);
+                    add_bf16(lp + ".input_layernorm.weight", D, 1.0f); add_bf16(lp + ".post_attention_layernorm.weight", D, 0.0f);
+                    add_bf16(lp + ".pre_feedforward_layernorm.weight", D, 1.0f); add_bf16(lp + ".post_feedforward_layernorm.weight", D, 0.0f);
+                    add_fp4(lp + ".self_attn.q_proj", Hq * HD, D); add_fp4(lp + ".self_attn.k_proj", Hkv * HD, D);
+                    add_fp4(lp + ".self_attn.v_proj", Hkv * HD, D); add_fp4(lp + ".self_attn.gate_proj", Hq * HD, D);
+                    add_fp4(lp + ".self_attn.o_proj", D, Hq * HD);
+                    add_fp4(lp + ".mlp.gate_proj", I, D); add_fp4(lp + ".mlp.up_proj", I, D); add_fp4(lp + ".mlp.down_proj", D, I);
+                }
+                hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                std::ofstream sf(base / "model.safetensors", std::ios::binary);
+                uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+            }
+            ink::MuseGlimmerModel m; m.load(base.string(), 1024, 512, 1);
+            std::mt19937 rng(99u);
+            std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+            for (uint32_t sel_rank : {16u, 256u}) {
+                for (uint32_t nd : {1u, 3u, 5u, 7u, 15u}) {
+                    for (int tie_case = 0; tie_case < 2; ++tie_case) {
+                        std::vector<float> tv((size_t)nd * 16u);
+                        std::vector<int32_t> ti((size_t)nd * 16u);
+                        std::vector<uint16_t> hs((size_t)nd * sel_rank), pr((size_t)V * sel_rank), su((size_t)V * sel_rank);
+                        for (uint32_t p = 0; p < nd; ++p) {
+                            for (uint32_t k = 0; k < 16u; ++k) {
+                                tv[(size_t)p * 16u + k] = tie_case ? 3.5f : (5.0f + fdist(rng) * 4.0f);
+                                ti[(size_t)p * 16u + k] = (int32_t)((p * 19u + k * 7u + (tie_case ? 3u : 0u)) % (uint32_t)V);
+                            }
+                        }
+                        for (auto& x : hs) x = tie_case ? f32_to_bf16(0.0f) : f32_to_bf16(fdist(rng) * 0.5f);
+                        for (auto& x : pr) x = tie_case ? f32_to_bf16(0.0f) : f32_to_bf16(fdist(rng) * 0.5f);
+                        for (auto& x : su) x = tie_case ? f32_to_bf16(0.0f) : f32_to_bf16(fdist(rng) * 0.5f);
+                        const int32_t anchor = 17;
+                        // Exact CPU reference
+                        std::vector<int32_t> ref_d(nd), ref_v(nd + 1u);
+                        std::vector<float> ref_c(nd);
+                        ref_v[0] = anchor;
+                        int32_t pred = anchor;
+                        for (uint32_t p = 0; p < nd; ++p) {
+                            std::vector<float> pv(sel_rank);
+                            for (uint32_t r = 0; r < sel_rank; ++r) {
+                                pv[r] = bf16_to_f32(pr[(size_t)pred * sel_rank + r]) * bf16_to_f32(hs[(size_t)p * sel_rank + r]);
+                            }
+                            float scs[16], best_s = -1e30f;
+                            int32_t best_t = ti[(size_t)p * 16u];
+                            for (uint32_t k = 0; k < 16u; ++k) {
+                                int32_t cid = ti[(size_t)p * 16u + k];
+                                float corr = 0.0f;
+                                for (uint32_t r = 0; r < sel_rank; ++r) {
+                                    corr = corr + (pv[r] * bf16_to_f32(su[(size_t)cid * sel_rank + r]));
+                                }
+                                float sc = tv[(size_t)p * 16u + k] + corr;
+                                scs[k] = sc;
+                                if (sc > best_s) { best_s = sc; best_t = cid; }
+                            }
+                            ref_d[p] = best_t; ref_v[p + 1u] = best_t;
+                            ref_c[p] = ink::compute_topk_pre_conf(scs, 16, best_s);
+                            pred = best_t;
+                        }
+                        std::vector<int32_t> got_d(nd, -9), got_v(nd + 1u, -9);
+                        std::vector<float> got_c(nd, -1.0f);
+                        ink::mg_test_internal::run_df2_select_probe(
+                            m, nd, sel_rank, (uint32_t)V, anchor, tv.data(), ti.data(),
+                            hs.data(), pr.data(), su.data(), got_d.data(), got_v.data(), got_c.data());
+                        EXPECT_TRUE(got_d == ref_d);
+                        EXPECT_TRUE(got_v == ref_v);
+                        for (uint32_t p = 0; p < nd; ++p) {
+                            EXPECT_TRUE(std::fabs(got_c[p] - ref_c[p]) < 1e-5f);
+                        }
+                    }
                 }
             }
         });
