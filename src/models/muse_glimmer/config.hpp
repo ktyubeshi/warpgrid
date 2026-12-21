@@ -619,4 +619,42 @@ inline MgAttnPlan muse_glimmer_resolve_attention_plan(const MgAttnPlanInput& in)
     return plan;
 }
 
+enum class MgOutputNeed : uint8_t {
+    KvOnly = 0,
+    LastLogits = 1,
+    LastGreedy = 2,
+    AllLogits = 3,
+    AllGreedy = 4
+};
+
+inline const char* mg_output_need_name(MgOutputNeed n) {
+    switch (n) {
+        case MgOutputNeed::KvOnly: return "kv_only";
+        case MgOutputNeed::LastLogits: return "last_logits";
+        case MgOutputNeed::LastGreedy: return "last_greedy";
+        case MgOutputNeed::AllLogits: return "all_logits";
+        case MgOutputNeed::AllGreedy: return "all_greedy";
+    }
+    return "unknown";
+}
+
+inline MgEnvParseResult muse_glimmer_parse_kv_only_prefill_env(const char* ev) {
+    MgEnvParseResult r{-1, true, false};
+    if (!ev || ev[0] == '\0' || std::strcmp(ev, "auto") == 0) {
+        r.mode = -1;
+        return r;
+    }
+    if (std::strcmp(ev, "0") == 0 || std::strcmp(ev, "off") == 0 || std::strcmp(ev, "false") == 0) {
+        r.mode = 0;
+        return r;
+    }
+    if (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "on") == 0 || std::strcmp(ev, "true") == 0) {
+        r.mode = 1;
+        return r;
+    }
+    r.mode = -1;
+    r.valid = false;
+    return r;
+}
+
 }

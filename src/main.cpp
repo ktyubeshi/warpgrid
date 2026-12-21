@@ -3044,6 +3044,7 @@ int main(int argc, char** argv) {
                    << ",\"sg8_verify\":\"" << wg_json_escape(sd.sg8_verify) << "\""
                    << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
                    << ",\"prefix_snaps\":\"" << wg_json_escape(sd.prefix_snaps) << "\""
+                   << ",\"kv_only_prefill\":\"" << wg_json_escape(sd.kv_only_prefill) << "\""
                    << ",\"resident_bf16\":\"" << wg_json_escape(sd.resident_bf16) << "\""
                    << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
                    << ",\"max_seq_len\":" << mgmodel.max_seq_len
@@ -3092,6 +3093,8 @@ int main(int argc, char** argv) {
                    << ",\"dequant_ffn_calls\":" << d.dequant_ffn_calls
                    << ",\"dequant_qkvg_calls\":" << d.dequant_qkvg_calls
                    << ",\"dequant_other_calls\":" << d.dequant_other_calls
+                   << ",\"target_lm_head_calls\":" << d.target_lm_head_calls
+                   << ",\"kv_only_chunks\":" << d.kv_only_chunks
                    << ",\"blit_calls\":" << d.blit_calls
                    << ",\"blit_bytes\":" << d.blit_bytes
                    << ",\"wait_count\":" << d.wait_count
