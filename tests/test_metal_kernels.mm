@@ -65,6 +65,7 @@ struct E7TraceSnapshot {
     uint64_t wait_count = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
+    uint64_t gqa_balanced_split_calls = 0;
 };
 struct RuntimeStateSnapshot {
     bool metal4_lib = false;
@@ -15665,7 +15666,10 @@ int main() {
                 uint32_t slot_id;
                 uint32_t num_splits;
                 uint32_t t_padded;
+                uint32_t balanced_split = 0u;
+                uint32_t pad0 = 0u;
             };
+            static_assert(sizeof(MgAttnGqaParams) == 56, "MgAttnGqaParams layout");
             struct EnvGuard {
                 const char* key;
                 bool had = false;
@@ -15910,7 +15914,7 @@ int main() {
                         for (uint32_t sp : {1u, 4u, 16u}) {
                             std::fill_n((uint16_t*)bout.contents, hq.size() + kGuard, kCanary);
                             MgAttnGqaParams gp{slot_stride, dc.T, dc.start_pos, dc.Hq, dc.Hkv, HD,
-                                               kv_cap, dc.sw, slot_id, sp, dc.T};
+                                               kv_cap, dc.sw, slot_id, sp, dc.T, 0u, 0u};
                             id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
                             id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                             [enc setComputePipelineState:pso];
@@ -16483,6 +16487,348 @@ int main() {
                     EXPECT_TRUE(rs_after.d_attn_part_ml_bytes == 0u && rs_after.d_attn_part_o_bytes == 0u);
                 }
             }
+        });
+
+        run_test("muse_glimmer_metal_e10a_gqa_balanced_split", []() {
+            namespace fs = std::filesystem;
+            if (!g_ctx.lib) return;
+            id<MTLComputePipelineState> p_sram32 = nil;
+            id<MTLComputePipelineState> p_devq64 = nil;
+            id<MTLComputePipelineState> p_red = nil;
+            {
+                id<MTLFunction> f0 = [g_ctx.lib newFunctionWithName:@"mg_attn_gqa_sram_32x64"];
+                id<MTLFunction> f1 = [g_ctx.lib newFunctionWithName:@"mg_attn_gqa_devq_64x64"];
+                id<MTLFunction> f2 = [g_ctx.lib newFunctionWithName:@"mg_attn_gqa_splitkv_reduce"];
+                if (!f0 || !f1 || !f2) {
+                    printf("  SKIP muse_glimmer_metal_e10a_gqa_balanced_split (no Metal 4 GQA PSOs)\n");
+                    return;
+                }
+                NSError* e = nil;
+                p_sram32 = [g_ctx.dev newComputePipelineStateWithFunction:f0 error:&e];
+                p_devq64 = [g_ctx.dev newComputePipelineStateWithFunction:f1 error:&e];
+                p_red = [g_ctx.dev newComputePipelineStateWithFunction:f2 error:&e];
+                if (!p_sram32 || !p_devq64 || !p_red) {
+                    printf("  SKIP muse_glimmer_metal_e10a_gqa_balanced_split (PSO compile skipped)\n");
+                    return;
+                }
+            }
+
+            struct MgAttnGqaParams {
+                uint64_t slot_stride;
+                uint32_t T;
+                uint32_t start_pos;
+                uint32_t Hq;
+                uint32_t Hkv;
+                uint32_t HD;
+                uint32_t kv_cap;
+                uint32_t sliding_window;
+                uint32_t slot_id;
+                uint32_t num_splits;
+                uint32_t t_padded;
+                uint32_t balanced_split;
+                uint32_t pad0;
+            };
+            static_assert(sizeof(MgAttnGqaParams) == 56, "MgAttnGqaParams layout");
+            struct EnvGuard {
+                const char* key;
+                bool had = false;
+                std::string old;
+                EnvGuard(const char* k, const char* val) : key(k) {
+                    if (const char* cur = std::getenv(k)) { had = true; old = cur; }
+                    if (val) setenv(k, val, 1); else unsetenv(k);
+                }
+                ~EnvGuard() {
+                    if (had) setenv(key, old.c_str(), 1); else unsetenv(key);
+                }
+            };
+
+            auto rel_l2 = [](const std::vector<double>& ref, const std::vector<float>& got) {
+                double d2 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    double d = (double)got[i] - ref[i];
+                    d2 += d * d;
+                    r2 += ref[i] * ref[i];
+                }
+                return (r2 > 0.0) ? std::sqrt(d2 / r2) : std::sqrt(d2);
+            };
+            auto rel_l2_ff = [](const std::vector<float>& ref, const std::vector<float>& got) {
+                double d2 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < ref.size(); ++i) {
+                    double d = (double)got[i] - (double)ref[i];
+                    d2 += d * d;
+                    r2 += (double)ref[i] * (double)ref[i];
+                }
+                return (r2 > 0.0) ? std::sqrt(d2 / r2) : std::sqrt(d2);
+            };
+
+            std::mt19937 rng(0xE10A51u);
+            std::normal_distribution<float> nd(0.0f, 0.35f);
+            std::uniform_int_distribution<int> byte_dist(0, 255);
+            std::uniform_int_distribution<int> sc_dist(36, 56);
+            std::uniform_real_distribution<float> xdist(-0.35f, 0.35f);
+
+            auto cpu_ref_attn = [&](const std::vector<uint16_t>& q, const std::vector<uint16_t>& gate,
+                                    const std::vector<uint16_t>& kc, const std::vector<uint16_t>& vc,
+                                    uint32_t T, uint32_t start_pos, uint32_t Hq, uint32_t Hkv,
+                                    uint32_t HD, uint32_t kv_cap, uint32_t slot_id, uint32_t sw) {
+                const uint64_t slot_stride = (uint64_t)kv_cap * Hkv * HD;
+                const uint64_t slot_base = (uint64_t)slot_id * slot_stride;
+                const uint32_t G = Hq / Hkv;
+                const double scale = 1.0 / std::sqrt((double)HD);
+                std::vector<double> out((size_t)T * Hq * HD, 0.0);
+                for (uint32_t t = 0; t < T; ++t) {
+                    uint32_t pos = start_pos + t;
+                    uint32_t ks = (sw > 0u && pos >= sw) ? (pos - sw + 1u) : 0u;
+                    uint32_t ke = pos + 1u;
+                    for (uint32_t h = 0; h < Hq; ++h) {
+                        uint32_t kh = h / G;
+                        const uint16_t* qp = q.data() + ((size_t)t * Hq + h) * HD;
+                        std::vector<double> sc(ke - ks, 0.0);
+                        double mx = -1e300;
+                        for (uint32_t k = ks; k < ke; ++k) {
+                            uint32_t sk = k % kv_cap;
+                            const uint16_t* kp = kc.data() + slot_base + ((size_t)sk * Hkv + kh) * HD;
+                            double s = 0.0;
+                            for (uint32_t d = 0; d < HD; ++d) {
+                                s += (double)bf16_to_f32(qp[d]) * (double)bf16_to_f32(kp[d]);
+                            }
+                            s *= scale;
+                            sc[k - ks] = s;
+                            if (s > mx) mx = s;
+                        }
+                        double den = 0.0;
+                        for (double& s : sc) { s = std::exp(s - mx); den += s; }
+                        for (uint32_t d = 0; d < HD; ++d) {
+                            double acc = 0.0;
+                            for (uint32_t k = ks; k < ke; ++k) {
+                                uint32_t sk = k % kv_cap;
+                                acc += sc[k - ks] *
+                                       (double)bf16_to_f32(vc[slot_base + ((size_t)sk * Hkv + kh) * HD + d]);
+                            }
+                            size_t off = ((size_t)t * Hq + h) * HD + d;
+                            double g = (double)bf16_to_f32(gate[off]);
+                            double sig = 1.0 / (1.0 + std::exp(-g));
+                            out[off] = (den > 0.0 ? acc / den : 0.0) * sig;
+                        }
+                    }
+                }
+                return out;
+            };
+
+            struct BalCase {
+                uint32_t T;
+                uint32_t start_pos;
+                uint32_t sp;
+                uint32_t kv_cap;
+                uint32_t sw;
+            };
+            // Covers 9/8, 17/16, 65/32, unaligned remainders, empty splits (3/8, 5/16, 7/32), and SWA ring wrap
+            const BalCase cases[] = {
+                {4u, 572u, 8u, 1024u, 0u},      // 9 tiles / 8 splits
+                {4u, 529u, 8u, 1024u, 0u},      // 533 KV unaligned
+                {4u, 1084u, 16u, 2048u, 0u},    // 17 tiles / 16 splits
+                {4u, 1041u, 16u, 2048u, 0u},    // 1045 KV unaligned
+                {4u, 4156u, 32u, 4608u, 0u},    // 65 tiles / 32 splits
+                {4u, 4113u, 32u, 4608u, 0u},    // 4117 KV unaligned
+                {4u, 180u, 8u, 1024u, 0u},      // 3 tiles / 8 splits (empty splits)
+                {4u, 300u, 16u, 1024u, 0u},     // 5 tiles / 16 splits (empty splits)
+                {4u, 430u, 32u, 1024u, 0u},     // 7 tiles / 32 splits (empty splits)
+                {4u, 1400u, 16u, 1024u, 576u},  // SWA ring wrap
+            };
+            const uint32_t Hq = 32u, Hkv = 2u, HD = 128u, G = 16u, slot_id = 1u;
+            const uint32_t kGuard = 64u;
+            const uint16_t kCanary = 0x7E2Bu;
+
+            for (const auto& dc : cases) {
+                const uint64_t slot_stride = (uint64_t)dc.kv_cap * Hkv * HD;
+                std::vector<uint16_t> hq((size_t)dc.T * Hq * HD), hg((size_t)dc.T * Hq * HD);
+                std::vector<uint16_t> hkc((size_t)2u * slot_stride), hvc((size_t)2u * slot_stride);
+                for (auto& v : hq) v = f32_to_bf16(nd(rng));
+                for (auto& v : hg) v = f32_to_bf16(nd(rng));
+                for (auto& v : hkc) v = f32_to_bf16(nd(rng));
+                for (auto& v : hvc) v = f32_to_bf16(nd(rng));
+                std::vector<uint16_t> hq_gqa(hq.size());
+                for (uint32_t t = 0; t < dc.T; ++t) {
+                    for (uint32_t h = 0; h < Hq; ++h) {
+                        uint32_t kh = h / G, gh = h % G;
+                        std::memcpy(&hq_gqa[((size_t)kh * dc.T + t) * G * HD + gh * HD],
+                                    &hq[((size_t)t * Hq + h) * HD], HD * 2u);
+                    }
+                }
+                auto ref = cpu_ref_attn(hq, hg, hkc, hvc, dc.T, dc.start_pos, Hq, Hkv,
+                                        HD, dc.kv_cap, slot_id, dc.sw);
+                auto bq = g_ctx.buf(hq.size() * 2u, hq.data());
+                auto bqg = g_ctx.buf(hq_gqa.size() * 2u, hq_gqa.data());
+                auto bg = g_ctx.buf(hg.size() * 2u, hg.data());
+                auto bkc = g_ctx.buf(hkc.size() * 2u, hkc.data());
+                auto bvc = g_ctx.buf(hvc.size() * 2u, hvc.data());
+                auto bout = g_ctx.buf((hq.size() + kGuard) * 2u);
+                const size_t n_ml = (size_t)dc.T * Hq * dc.sp;
+                auto bpml = g_ctx.buf(n_ml * sizeof(float) * 2u);
+                auto bpo = g_ctx.buf(n_ml * HD * sizeof(float));
+
+                for (int mode = 0; mode < 2; ++mode) {
+                    const uint32_t mt = (mode == 0) ? 32u : 64u;
+                    const uint32_t bt = mt / G;
+                    id<MTLComputePipelineState> pso = (mode == 0) ? p_sram32 : p_devq64;
+                    for (uint32_t bal : {0u, 1u}) {
+                        std::fill_n((uint16_t*)bout.contents, hq.size() + kGuard, kCanary);
+                        std::fill_n((uint32_t*)bpml.contents, n_ml * 2u, 0x7FC00000u);
+                        std::fill_n((uint32_t*)bpo.contents, n_ml * HD, 0x7FC00000u);
+                        MgAttnGqaParams gp{slot_stride, dc.T, dc.start_pos, Hq, Hkv, HD,
+                                           dc.kv_cap, dc.sw, slot_id, dc.sp, dc.T, bal, 0u};
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:pso];
+                        [enc setBuffer:(mode == 0 ? bq : bqg) offset:0 atIndex:0];
+                        [enc setBuffer:bg offset:0 atIndex:1];
+                        [enc setBuffer:bkc offset:0 atIndex:2];
+                        [enc setBuffer:bvc offset:0 atIndex:3];
+                        [enc setBuffer:bout offset:0 atIndex:4];
+                        [enc setBuffer:bpml offset:0 atIndex:5];
+                        [enc setBuffer:bpo offset:0 atIndex:6];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake(Hkv, (dc.T + bt - 1u) / bt, dc.sp)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc setComputePipelineState:p_red];
+                        [enc setBuffer:bpml offset:0 atIndex:0];
+                        [enc setBuffer:bpo offset:0 atIndex:1];
+                        [enc setBuffer:bg offset:0 atIndex:2];
+                        [enc setBuffer:bout offset:0 atIndex:3];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((Hq + 3u) / 4u, dc.T, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc endEncoding];
+                        EXPECT_TRUE(g_ctx.run_cb(cb));
+                        const uint16_t* got = (const uint16_t*)bout.contents;
+                        for (uint32_t g = 0; g < kGuard; ++g) EXPECT_TRUE(got[hq.size() + g] == kCanary);
+                        std::vector<float> got_f(ref.size());
+                        for (size_t i = 0; i < ref.size(); ++i) {
+                            float v = bf16_to_f32(got[i]);
+                            EXPECT_TRUE(std::isfinite(v));
+                            got_f[i] = v;
+                        }
+                        EXPECT_TRUE(rel_l2(ref, got_f) < 5e-3);
+                    }
+                }
+            }
+
+            // Synthetic MuseGlimmerModel test for G=16 and G=2
+            auto run_synth_geom = [&](int Hq_s, int Hkv_s, const char* tag) {
+                const fs::path base = fs::temp_directory_path() / (std::string("warpgrid_mg_e10a_") + tag);
+                std::error_code ec;
+                fs::remove_all(base, ec);
+                fs::create_directories(base);
+                struct DirGuard {
+                    fs::path p;
+                    ~DirGuard() { std::error_code e; fs::remove_all(p, e); }
+                } dg{base};
+
+                const int D = 128, I = 256, HD_s = 128, V = 256, L = 2;
+                const int Qdim = Hq_s * HD_s, KVdim = Hkv_s * HD_s;
+                {
+                    std::ofstream cf(base / "config.json");
+                    cf << "{\"model_type\":\"muse_glimmer\",\"hidden_size\":128,\"intermediate_size\":256,"
+                          "\"num_hidden_layers\":2,\"num_attention_heads\":" << Hq_s
+                       << ",\"num_key_value_heads\":" << Hkv_s
+                       << ",\"head_dim\":128,\"vocab_size\":256,\"max_position_embeddings\":2560,"
+                          "\"rms_norm_eps\":1e-5,\"post_norm_eps\":1e-5,\"sliding_window\":512,"
+                          "\"layer_types\":[\"sliding_attention\",\"full_attention\"],"
+                          "\"rope_theta\":500000.0,\"rope_local_base_freq\":10000.0,"
+                          "\"qk_scale_factor\":1.0,\"output_multiplier\":1.0,\"final_logit_softcapping\":20.0}";
+                }
+                std::string hdr = "{";
+                std::vector<uint8_t> pay;
+                bool first = true;
+                auto add_tensor = [&](const std::string& name, const std::string& dtype,
+                                      const std::vector<size_t>& shape, const void* data, size_t nbytes) {
+                    size_t start = pay.size();
+                    pay.insert(pay.end(), (const uint8_t*)data, (const uint8_t*)data + nbytes);
+                    size_t end = pay.size();
+                    if (!first) hdr += ",";
+                    first = false;
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+                    for (size_t i = 0; i < shape.size(); ++i) {
+                        if (i > 0) hdr += ",";
+                        hdr += std::to_string(shape[i]);
+                    }
+                    hdr += "],\"data_offsets\":[" + std::to_string(start) + "," + std::to_string(end) + "]}";
+                };
+                auto add_bf16 = [&](const std::string& name, const std::vector<size_t>& shape) {
+                    size_t n = 1;
+                    for (size_t d : shape) n *= d;
+                    std::vector<uint16_t> v(n);
+                    for (auto& x : v) x = f32_to_bf16(xdist(rng));
+                    add_tensor(name, "BF16", shape, v.data(), v.size() * 2u);
+                };
+                auto add_nvfp4 = [&](const std::string& prefix, size_t N, size_t K) {
+                    std::vector<uint8_t> w(N * (K / 2u)), sc(N * (K / 16u));
+                    for (auto& b : w) b = (uint8_t)byte_dist(rng);
+                    for (auto& s : sc) s = (uint8_t)sc_dist(rng);
+                    float gs = 0.0625f;
+                    add_tensor(prefix + ".weight", "U8", {N, K / 2u}, w.data(), w.size());
+                    add_tensor(prefix + ".weight_scale", "U8", {N, K / 16u}, sc.data(), sc.size());
+                    add_tensor(prefix + ".weight_scale_2", "F32", {1}, &gs, sizeof(gs));
+                };
+                add_nvfp4("model.embed_tokens", (size_t)V, (size_t)D);
+                add_nvfp4("lm_head", (size_t)V, (size_t)D);
+                add_bf16("model.norm.weight", {(size_t)D});
+                for (int l = 0; l < L; ++l) {
+                    std::string lp = "model.layers." + std::to_string(l);
+                    add_bf16(lp + ".input_layernorm.weight", {(size_t)D});
+                    add_bf16(lp + ".post_attention_layernorm.weight", {(size_t)D});
+                    add_bf16(lp + ".pre_feedforward_layernorm.weight", {(size_t)D});
+                    add_bf16(lp + ".post_feedforward_layernorm.weight", {(size_t)D});
+                    add_nvfp4(lp + ".self_attn.q_proj", (size_t)Qdim, (size_t)D);
+                    add_nvfp4(lp + ".self_attn.k_proj", (size_t)KVdim, (size_t)D);
+                    add_nvfp4(lp + ".self_attn.v_proj", (size_t)KVdim, (size_t)D);
+                    add_nvfp4(lp + ".self_attn.gate_proj", (size_t)Qdim, (size_t)D);
+                    add_nvfp4(lp + ".self_attn.o_proj", (size_t)D, (size_t)Qdim);
+                    add_nvfp4(lp + ".mlp.gate_proj", (size_t)I, (size_t)D);
+                    add_nvfp4(lp + ".mlp.up_proj", (size_t)I, (size_t)D);
+                    add_nvfp4(lp + ".mlp.down_proj", (size_t)D, (size_t)I);
+                }
+                hdr += "}";
+                {
+                    std::ofstream sf(base / "model.safetensors", std::ios::binary);
+                    uint64_t hlen = (uint64_t)hdr.size();
+                    sf.write((const char*)&hlen, sizeof(hlen));
+                    sf.write(hdr.data(), (std::streamsize)hdr.size());
+                    sf.write((const char*)pay.data(), (std::streamsize)pay.size());
+                }
+                std::vector<int32_t> pfx(568), qtok(8);
+                std::uniform_int_distribution<int32_t> tdist(0, V - 1);
+                for (auto& t : pfx) t = tdist(rng);
+                for (auto& t : qtok) t = tdist(rng);
+
+                std::vector<float> lo_off, lo_auto, lo_on;
+                uint64_t bal_off = 0, bal_auto = 0, bal_on = 0;
+                for (int mode = 0; mode < 3; ++mode) {
+                    const char* val = (mode == 0) ? "off" : (mode == 1) ? "auto" : "on";
+                    EnvGuard eb("WARPGRID_MG_GQA_BALANCED_SPLIT", val);
+                    EnvGuard eg("WARPGRID_MG_GQA_ATTN", "on");
+                    EnvGuard es("WARPGRID_MG_ATTN_SPLIT_KV", "8");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2560, 2048, 1);
+                    std::vector<float> tmp;
+                    m.forward_logits(pfx.data(), (int)pfx.size(), 0, tmp, 0);
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    std::vector<float>& dst = (mode == 0) ? lo_off : (mode == 1) ? lo_auto : lo_on;
+                    m.forward_logits(qtok.data(), (int)qtok.size(), (int)pfx.size(), dst, 0);
+                    auto e7 = ink::mg_test_internal::read_e7_trace(m);
+                    if (mode == 0) bal_off = e7.gqa_balanced_split_calls;
+                    else if (mode == 1) bal_auto = e7.gqa_balanced_split_calls;
+                    else bal_on = e7.gqa_balanced_split_calls;
+                }
+                EXPECT_TRUE(bal_off == 0u);
+                EXPECT_TRUE(bal_auto == 0u);
+                EXPECT_TRUE(bal_on > 0u);
+                EXPECT_TRUE(std::memcmp(lo_off.data(), lo_auto.data(), lo_off.size() * sizeof(float)) == 0);
+                EXPECT_TRUE(rel_l2_ff(lo_off, lo_on) < 1.5e-2);
+            };
+            run_synth_geom(16, 1, "g16");
+            run_synth_geom(4, 2, "g2");
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
