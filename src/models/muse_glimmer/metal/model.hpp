@@ -53,6 +53,7 @@ public:
         std::string prefill_gemm;
         std::string prefix_snaps;
         std::string prefix_blit_coalesce;
+        std::string kv_only_prefill;
         std::string resident_bf16;
         std::string pso_summary;
         std::string fallback_reason;
@@ -71,6 +72,10 @@ public:
         uint64_t attn_decode_legacy = 0;
         uint64_t attn_decode_splitkv = 0;
         uint64_t attn_prefill_legacy = 0;
+        uint64_t target_lm_head_calls = 0;
+        uint64_t kv_only_chunks = 0;
+        uint64_t last_layer_kv_stop_chunks = 0;
+        uint64_t last_layer_kv_proj_chunks = 0;
         uint32_t splits_req_min = 0;
         uint32_t splits_req_max = 0;
         uint32_t splits_act_min = 0;
@@ -90,6 +95,7 @@ public:
     size_t kv_bytes_allocated() const;
     void fill_runtime_profile(RuntimeProfile& p) const;
 
+    void forward_kv_only(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
 

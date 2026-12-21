@@ -833,6 +833,14 @@ class OpenAIServer : public HttpServerBase {
                     }
                     first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
                                              model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
+                } else if (!last) {
+                    if constexpr (requires(ModelT& m, const int32_t* t, int cnt, int pos, int sid) {
+                        m.forward_kv_only(t, cnt, pos, sid);
+                    }) {
+                        model_.forward_kv_only(r->prompt_ids.data() + p, n, p, r->slot_id);
+                    } else {
+                        (void)model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
+                    }
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }

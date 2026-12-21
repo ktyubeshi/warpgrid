@@ -27531,6 +27531,50 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::resolve_mg_prefix_blit_coalesce_enabled(0));
         EXPECT_TRUE(ink::resolve_mg_prefix_blit_coalesce_enabled(1));
     });
+
+    run_test("muse_glimmer_e12a_output_need_and_env", []() {
+        for (const char* s : {(const char*)nullptr, "", "auto"}) {
+            auto r = ink::muse_glimmer_parse_kv_only_prefill_env(s);
+            EXPECT_TRUE(r.valid && r.mode == -1);
+        }
+        for (const char* s : {"0", "off", "false"}) {
+            auto r = ink::muse_glimmer_parse_kv_only_prefill_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 0);
+        }
+        for (const char* s : {"1", "lm_head", "e12a"}) {
+            auto r = ink::muse_glimmer_parse_kv_only_prefill_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 1);
+        }
+        for (const char* s : {"2", "kv_stop", "e12b1"}) {
+            auto r = ink::muse_glimmer_parse_kv_only_prefill_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 2);
+        }
+        for (const char* s : {"3", "kv_proj", "on", "true", "e12b2"}) {
+            auto r = ink::muse_glimmer_parse_kv_only_prefill_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 3);
+        }
+        for (const char* bad : {" on", "4", "invalid"}) {
+            auto r = ink::muse_glimmer_parse_kv_only_prefill_env(bad);
+            EXPECT_TRUE(!r.valid && r.mode == -1);
+        }
+        EXPECT_EQ(std::string(ink::mg_kv_only_prefill_mode_name(0)), std::string("off"));
+        EXPECT_EQ(std::string(ink::mg_kv_only_prefill_mode_name(1)), std::string("lm_head"));
+        EXPECT_EQ(std::string(ink::mg_kv_only_prefill_mode_name(2)), std::string("kv_stop"));
+        EXPECT_EQ(std::string(ink::mg_kv_only_prefill_mode_name(3)), std::string("kv_proj"));
+        EXPECT_EQ(std::string(ink::mg_output_need_name(ink::MgOutputNeed::KvOnly)), std::string("kv_only"));
+        EXPECT_EQ(std::string(ink::mg_output_need_name(ink::MgOutputNeed::LastGreedy)), std::string("last_greedy"));
+        struct WithKvOnly {
+            void forward_kv_only(const int32_t*, int, int, int) {}
+        };
+        struct WithoutKvOnly {};
+        auto has_kv_only = []<typename M>(M*) constexpr -> bool {
+            return requires(M& m, const int32_t* t, int n, int p, int s) {
+                m.forward_kv_only(t, n, p, s);
+            };
+        };
+        EXPECT_TRUE(has_kv_only((WithKvOnly*)nullptr));
+        EXPECT_TRUE(!has_kv_only((WithoutKvOnly*)nullptr));
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

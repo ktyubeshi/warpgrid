@@ -3047,6 +3047,7 @@ int main(int argc, char** argv) {
                    << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
                    << ",\"prefix_snaps\":\"" << wg_json_escape(sd.prefix_snaps) << "\""
                    << ",\"prefix_blit_coalesce\":\"" << wg_json_escape(sd.prefix_blit_coalesce) << "\""
+                   << ",\"kv_only_prefill\":\"" << wg_json_escape(sd.kv_only_prefill) << "\
                    << ",\"resident_bf16\":\"" << wg_json_escape(sd.resident_bf16) << "\""
                    << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
                    << ",\"max_seq_len\":" << mgmodel.max_seq_len
@@ -3095,6 +3096,10 @@ int main(int argc, char** argv) {
                    << ",\"dequant_ffn_calls\":" << d.dequant_ffn_calls
                    << ",\"dequant_qkvg_calls\":" << d.dequant_qkvg_calls
                    << ",\"dequant_other_calls\":" << d.dequant_other_calls
+                   << ",\"target_lm_head_calls\":" << d.target_lm_head_calls
+                   << ",\"kv_only_chunks\":" << d.kv_only_chunks
+                   << ",\"last_layer_kv_stop_chunks\":" << d.last_layer_kv_stop_chunks
+                   << ",\"last_layer_kv_proj_chunks\":" << d.last_layer_kv_proj_chunks
                    << ",\"blit_calls\":" << d.blit_calls
                    << ",\"blit_bytes\":" << d.blit_bytes
                    << ",\"wait_count\":" << d.wait_count
