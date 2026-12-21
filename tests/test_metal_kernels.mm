@@ -20792,19 +20792,36 @@ int main() {
 
                 EnvGuard eg_p("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
                 EnvGuard eg_gu("WARPGRID_MG_GATE_UP_SG8_MODE", "8sg");
-                EnvGuard eg_pu("WARPGRID_MG_PACKED_UNPACK", "1");
-                ink::MuseGlimmerModel m;
-                m.enable_prefix_snapshots = false;
-                m.load(tmp.string(), 1024, 512, 1);
-                EXPECT_TRUE(m.startup_diagnostics().packed_unpack == "on");
-                EXPECT_TRUE(m.startup_diagnostics().gate_up_sg8 == "8sg");
-                int32_t toks[8] = {2, 5, 9, 13, 17, 21, 25, 29};
-                int32_t out[8] = {};
-                ink::mg_test_internal::begin_silent_trace(m);
-                m.forward_verify_greedy(toks, 8, 0, out, 0);
-                auto es = ink::mg_test_internal::read_e7_trace(m);
-                EXPECT_TRUE(es.gate_up_sg8_variant_calls[6] == 2u);
-                EXPECT_TRUE(es.lm_head_bn64_sg8 == 1u);
+                {
+                    EnvGuard eg_pu("WARPGRID_MG_PACKED_UNPACK", "1");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(tmp.string(), 1024, 512, 1);
+                    EXPECT_TRUE(m.startup_diagnostics().packed_unpack == "on");
+                    EXPECT_TRUE(m.startup_diagnostics().gate_up_sg8 == "8sg");
+                    int32_t toks[8] = {2, 5, 9, 13, 17, 21, 25, 29};
+                    int32_t out[8] = {};
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    m.forward_verify_greedy(toks, 8, 0, out, 0);
+                    auto es = ink::mg_test_internal::read_e7_trace(m);
+                    EXPECT_TRUE(es.gate_up_sg8_variant_calls[6] == 2u);
+                    EXPECT_TRUE(es.lm_head_bn64_sg8 == 0u);
+                }
+                {
+                    EnvGuard eg_pu("WARPGRID_MG_PACKED_UNPACK", "bn64");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(tmp.string(), 1024, 512, 1);
+                    EXPECT_TRUE(m.startup_diagnostics().packed_unpack == "bn64");
+                    EXPECT_TRUE(m.startup_diagnostics().gate_up_sg8 == "8sg");
+                    int32_t toks[8] = {2, 5, 9, 13, 17, 21, 25, 29};
+                    int32_t out[8] = {};
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    m.forward_verify_greedy(toks, 8, 0, out, 0);
+                    auto es = ink::mg_test_internal::read_e7_trace(m);
+                    EXPECT_TRUE(es.gate_up_sg8_variant_calls[6] == 2u);
+                    EXPECT_TRUE(es.lm_head_bn64_sg8 == 1u);
+                }
             }
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);

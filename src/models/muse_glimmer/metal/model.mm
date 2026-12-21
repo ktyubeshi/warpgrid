@@ -729,6 +729,7 @@ struct MuseGlimmerModel::Impl {
     bool df2_fusion_enabled = false;
     int packed_unpack_mode = -1;
     bool packed_unpack_enabled = false;
+    bool lm_head_bn64_enabled = false;
     struct PendingDf2Commit {
         bool valid = false;
         int count = 0;
@@ -2517,7 +2518,7 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> l_lm_bn64_sg8 = i4 ? int4_psos.p_lm_bn64_sg8 : p_lm_bn64_sg8;
         id<MTLComputePipelineState> l_lm_mpp32 = i4 ? int4_psos.p_lm_mpp32 : p_lm_mpp32;
         id<MTLComputePipelineState> l_lm1 = i4 ? int4_psos.p_lm1 : p_lm1;
-        if (packed_unpack_enabled && n_logits >= 4u && n_logits <= 8u && V > 0u && D > 0u &&
+        if (lm_head_bn64_enabled && n_logits >= 4u && n_logits <= 8u && V > 0u && D > 0u &&
             (D & 15u) == 0u && k_ok_q && l_lm_bn64_sg8 != nil) {
             if (trace_dispatch) lm_head_bn64_sg8_calls++;
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
@@ -2944,6 +2945,7 @@ struct MuseGlimmerModel::Impl {
         verify_v2_enabled = false;
         df2_fusion_enabled = false;
         packed_unpack_enabled = false;
+        lm_head_bn64_enabled = false;
         pending_df2_commit = {};
         for (auto& s : test_saved_e5_pso) s = nil;
         for (auto& s : test_saved_e6_pso) s = nil;
@@ -3022,7 +3024,7 @@ struct MuseGlimmerModel::Impl {
         d.int4_fast = int4_fast_enabled ? "on" : "off";
         d.verify_v2 = mg_verify_v2_mode_name(verify_v2_min_m);
         d.df2_fusion = df2_fusion_enabled ? "on" : "off";
-        d.packed_unpack = packed_unpack_enabled ? "on" : "off";
+        d.packed_unpack = mg_packed_unpack_mode_name(packed_unpack_enabled, lm_head_bn64_enabled);
         d.opt_profile_req = mg_opt_profile_name(opt_profile_req);
         d.opt_profile = mg_opt_profile_name(opt_profile_effective);
         d.gpu_df2_verify = mg_gpu_df2_verify_mode_name(gpu_df2_verify_mode);
@@ -4270,6 +4272,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
         impl_->packed_unpack_mode = parsed.mode;
         impl_->packed_unpack_enabled = resolve_mg_packed_unpack_enabled(parsed.mode);
+        impl_->lm_head_bn64_enabled = resolve_mg_lm_bn64_enabled(parsed.mode);
     }
     {
         const char* opev = std::getenv("WARPGRID_MG_OPT_PROFILE");
@@ -4402,6 +4405,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->verify_v2_enabled = (prof_plan.verify_v2_min_m > 0u);
         impl_->df2_fusion_enabled = prof_plan.df2_fusion_enabled;
         impl_->packed_unpack_enabled = prof_plan.packed_unpack_enabled;
+        impl_->lm_head_bn64_enabled = prof_plan.lm_head_bn64_enabled;
         if (std::strcmp(prof_plan.fallback_reason, "none") != 0) {
             impl_->last_fallback_reason = prof_plan.fallback_reason;
             fprintf(stderr,
@@ -4565,7 +4569,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 impl_->int4_fast_enabled ? "on" : "off",
                 mg_verify_v2_mode_name(impl_->verify_v2_min_m),
                 impl_->df2_fusion_enabled ? "on" : "off",
-                impl_->packed_unpack_enabled ? "on" : "off",
+                mg_packed_unpack_mode_name(impl_->packed_unpack_enabled, impl_->lm_head_bn64_enabled),
                 impl_->trace_dispatch ? 1 : 0, psnaps_str.c_str(), opt_summary.c_str());
     }
 

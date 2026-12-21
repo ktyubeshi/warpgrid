@@ -27872,11 +27872,21 @@ int main(int argc, char** argv) {
             EXPECT_TRUE(r.valid && r.mode == 0);
             EXPECT_TRUE(!ink::resolve_mg_packed_unpack_enabled(r.mode));
         }
-        for (const char* s : {"1", "on", "true"}) {
+        for (const char* s : {"1", "on", "true", "magic"}) {
             auto r = ink::parse_mg_packed_unpack_env(s);
             EXPECT_TRUE(r.valid && r.mode == 1);
             EXPECT_TRUE(ink::resolve_mg_packed_unpack_enabled(r.mode));
+            EXPECT_TRUE(!ink::resolve_mg_lm_bn64_enabled(r.mode));
         }
+        for (const char* s : {"2", "bn64", "all"}) {
+            auto r = ink::parse_mg_packed_unpack_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 2);
+            EXPECT_TRUE(ink::resolve_mg_packed_unpack_enabled(r.mode));
+            EXPECT_TRUE(ink::resolve_mg_lm_bn64_enabled(r.mode));
+        }
+        EXPECT_EQ(std::string(ink::mg_packed_unpack_mode_name(false, false)), std::string("off"));
+        EXPECT_EQ(std::string(ink::mg_packed_unpack_mode_name(true, false)), std::string("on"));
+        EXPECT_EQ(std::string(ink::mg_packed_unpack_mode_name(true, true)), std::string("bn64"));
         EXPECT_TRUE(!ink::parse_mg_packed_unpack_env("bogus").valid);
 
         ink::MgExecProfileInput in;
@@ -27889,14 +27899,19 @@ int main(int argc, char** argv) {
         in.Hq = 32u;
         in.Hkv = 2u;
         in.HD = 128u;
-        EXPECT_TRUE(!ink::muse_glimmer_resolve_exec_profile(in).packed_unpack_enabled);
+        auto p0 = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(!p0.packed_unpack_enabled && !p0.lm_head_bn64_enabled);
         in.packed_unpack_mode = 1;
         in.gate_up_sg8_mode = ink::MgGateUpSg8Mode::EightSg;
         auto p = ink::muse_glimmer_resolve_exec_profile(in);
-        EXPECT_TRUE(p.packed_unpack_enabled);
+        EXPECT_TRUE(p.packed_unpack_enabled && !p.lm_head_bn64_enabled);
         EXPECT_TRUE(p.gate_up_sg8_mode == ink::MgGateUpSg8Mode::EightSg);
+        in.packed_unpack_mode = 2;
+        auto p2 = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(p2.packed_unpack_enabled && p2.lm_head_bn64_enabled);
         in.packed_unpack_mode = 0;
-        EXPECT_TRUE(!ink::muse_glimmer_resolve_exec_profile(in).packed_unpack_enabled);
+        auto p_off = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(!p_off.packed_unpack_enabled && !p_off.lm_head_bn64_enabled);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

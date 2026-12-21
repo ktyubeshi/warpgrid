@@ -1302,11 +1302,35 @@ inline bool resolve_mg_df2_fusion_enabled(int mode) {
 }
 
 inline MgEnvParseResult parse_mg_packed_unpack_env(const char* raw) {
-    return muse_glimmer_parse_gqa_attn_env(raw);
+    MgEnvParseResult r{-1, true, false};
+    if (!raw || raw[0] == '\0' || std::strcmp(raw, "auto") == 0) {
+        r.mode = -1;
+    } else if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0 ||
+               std::strcmp(raw, "false") == 0) {
+        r.mode = 0;
+    } else if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0 ||
+               std::strcmp(raw, "true") == 0 || std::strcmp(raw, "magic") == 0) {
+        r.mode = 1;
+    } else if (std::strcmp(raw, "2") == 0 || std::strcmp(raw, "bn64") == 0 ||
+               std::strcmp(raw, "all") == 0) {
+        r.mode = 2;
+    } else {
+        r.mode = -1;
+        r.valid = false;
+    }
+    return r;
 }
 
 inline bool resolve_mg_packed_unpack_enabled(int mode) {
-    return mode == 1;
+    return mode >= 1;
+}
+
+inline bool resolve_mg_lm_bn64_enabled(int mode) {
+    return mode == 2;
+}
+
+inline const char* mg_packed_unpack_mode_name(bool magic_en, bool bn64_en) {
+    return bn64_en ? "bn64" : (magic_en ? "on" : "off");
 }
 
 inline uint32_t mg_select_v2_linear_tg_splits(uint32_t M, uint32_t tg_n, uint32_t K) {
@@ -1426,6 +1450,7 @@ struct MgExecProfilePlan {
     uint32_t verify_v2_min_m = 0u;
     bool df2_fusion_enabled = false;
     bool packed_unpack_enabled = false;
+    bool lm_head_bn64_enabled = false;
     bool prefers_fixed_spec_k = false;
 };
 
@@ -1508,7 +1533,8 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
         p.df2_fusion_enabled = (in.df2_fusion_mode == 1);
     }
     if (in.packed_unpack_mode != -1) {
-        p.packed_unpack_enabled = (in.packed_unpack_mode == 1);
+        p.packed_unpack_enabled = resolve_mg_packed_unpack_enabled(in.packed_unpack_mode);
+        p.lm_head_bn64_enabled = resolve_mg_lm_bn64_enabled(in.packed_unpack_mode);
     }
     return p;
 }
