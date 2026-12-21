@@ -311,24 +311,37 @@ class OpenAIServer : public HttpServerBase {
         };
 
         VcapCostTracker vcap_cost_tracker;
-        const bool env_vcap_enabled = !(getenv("WARPGRID_DFLASH2_VCAP") != nullptr && atoi(getenv("WARPGRID_DFLASH2_VCAP")) == 0);
+        const char* vcap_raw = getenv("WARPGRID_DFLASH2_VCAP");
+        const bool vcap_explicit_off = (vcap_raw != nullptr && atoi(vcap_raw) == 0);
+        const bool vcap_explicit_on = (vcap_raw != nullptr && atoi(vcap_raw) != 0);
+        bool model_prefers_fixed_k = false;
+        if constexpr (requires(const ModelT& m) { { m.prefers_fixed_spec_k() } -> std::same_as<bool>; }) {
+            model_prefers_fixed_k = model_.prefers_fixed_spec_k();
+        }
         const int force_verify_k = (getenv("WARPGRID_BATCH_K") != nullptr) ? atoi(getenv("WARPGRID_BATCH_K")) : 0;
 #if defined(WARPGRID_METAL)
+        const bool is_mg = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer);
         const char* mg_spec_env = getenv("WARPGRID_MG_SPEC_POLICY");
         const auto mg_spec_parsed = muse_glimmer_parse_spec_policy_env(mg_spec_env);
-        if (!mg_spec_parsed.valid && tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
+        if (!mg_spec_parsed.valid && is_mg) {
             fprintf(stderr, "[warpgrid] Warning: invalid WARPGRID_MG_SPEC_POLICY='%s'; using auto\n", mg_spec_env);
         }
         const MgSpecPolicy mg_spec_policy = (MgSpecPolicy)mg_spec_parsed.mode;
-        // Default Auto resolves to Fixed (legacy VCAP disabled on M3 unless explicitly opted in; updated after E13 policy sweep).
-        const MgSpecPolicy eff_mg_spec_policy = (mg_spec_policy == MgSpecPolicy::Auto) ? MgSpecPolicy::Fixed : mg_spec_policy;
-        const bool use_m3_mg_spec = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) &&
+        const bool mg_fixed_k = is_mg && !vcap_explicit_on &&
+            (mg_spec_policy == MgSpecPolicy::Fixed ||
+             (mg_spec_policy == MgSpecPolicy::Auto && model_prefers_fixed_k));
+        const bool env_vcap_enabled = !vcap_explicit_off && !mg_fixed_k;
+        const MgSpecPolicy eff_mg_spec_policy = (mg_spec_policy == MgSpecPolicy::Auto)
+            ? MgSpecPolicy::Fixed : mg_spec_policy;
+        const bool use_m3_mg_spec = is_mg &&
                                     (mg_spec_policy == MgSpecPolicy::VcapOnly ||
                                      mg_spec_policy == MgSpecPolicy::DraftOnly ||
                                      mg_spec_policy == MgSpecPolicy::Both);
         const MgM3SpecCostModel mg_m3_cost;
         std::vector<MgM3DraftLengthController> mg_draft_ctrls((size_t)std::max(1, max_slots));
         (void)eff_mg_spec_policy;
+#else
+        const bool env_vcap_enabled = !vcap_explicit_off;
 #endif
 
         while (!stop_worker_) {

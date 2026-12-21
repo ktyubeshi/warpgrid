@@ -3054,6 +3054,9 @@ int main(int argc, char** argv) {
                    << ",\"quant_format\":\"" << wg_json_escape(sd.quant_format) << "\""
                    << ",\"int4_fast\":\"" << wg_json_escape(sd.int4_fast) << "\""
                    << ",\"verify_v2\":\"" << wg_json_escape(sd.verify_v2) << "\""
+                   << ",\"opt_profile_req\":\"" << wg_json_escape(sd.opt_profile_req) << "\""
+                   << ",\"opt_profile\":\"" << wg_json_escape(sd.opt_profile) << "\""
+                   << ",\"gpu_df2_verify\":\"" << wg_json_escape(sd.gpu_df2_verify) << "\""
                    << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
                    << ",\"max_seq_len\":" << mgmodel.max_seq_len
                    << ",\"max_chunk\":" << mgmodel.max_batch_tokens
@@ -3489,18 +3492,30 @@ int main(int argc, char** argv) {
                     std::vector<int32_t> vout((size_t)(k + 1));
                     while (gen_steps + 1 < bench_tokens) {
                         if (tok.is_stop_token(next_tok)) break;
-                        int nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
-                        if (nd <= 0) {
-                            next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
-                            mgmodel.commit_dspark_context(1, pos, 0, 0);
-                            pos += 1;
-                            gen_ids.push_back(next_tok);
-                            ++gen_steps;
-                            continue;
+                        int nd = 0;
+                        bool did_chained = false;
+#if defined(WARPGRID_METAL)
+                        if (!profile_mode && mgmodel.df2.loaded) {
+                            if (mgmodel.draft_and_verify_greedy_round(next_tok, pos, k, drafts.data(), vout.data(), 0)) {
+                                nd = k;
+                                did_chained = true;
+                            }
                         }
-                        vin[0] = next_tok;
-                        for (int i = 0; i < nd; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
-                        mgmodel.forward_verify_greedy(vin.data(), nd + 1, pos, vout.data(), 0);
+#endif
+                        if (!did_chained) {
+                            nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
+                            if (nd <= 0) {
+                                next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                                mgmodel.commit_dspark_context(1, pos, 0, 0);
+                                pos += 1;
+                                gen_ids.push_back(next_tok);
+                                ++gen_steps;
+                                continue;
+                            }
+                            vin[0] = next_tok;
+                            for (int i = 0; i < nd; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                            mgmodel.forward_verify_greedy(vin.data(), nd + 1, pos, vout.data(), 0);
+                        }
                         int acc = 0;
                         while (acc < nd && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
                         int emitted = acc + 1;

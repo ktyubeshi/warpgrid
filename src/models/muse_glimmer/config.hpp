@@ -1252,12 +1252,39 @@ inline bool resolve_mg_int4_fast_enabled(int mode) {
 }
 
 inline MgEnvParseResult parse_mg_verify_v2_env(const char* ev) {
-    return muse_glimmer_parse_gqa_attn_env(ev);
+    MgEnvParseResult r{-1, true, false};
+    if (!ev || ev[0] == '\0' || std::strcmp(ev, "auto") == 0) {
+        r.mode = -1;
+    } else if (std::strcmp(ev, "0") == 0 || std::strcmp(ev, "off") == 0 ||
+               std::strcmp(ev, "false") == 0) {
+        r.mode = 0;
+    } else if (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "on") == 0 ||
+               std::strcmp(ev, "true") == 0) {
+        r.mode = 1;
+    } else if (std::strcmp(ev, "2") == 0 || std::strcmp(ev, "sg16") == 0) {
+        r.mode = 2;
+    } else {
+        r.mode = -1;
+        r.valid = false;
+    }
+    return r;
+}
+
+inline uint32_t resolve_mg_verify_v2_min_m(int mode) {
+    if (mode == 1) return 4u;
+    if (mode == 2) return 9u;
+    return 0u;
 }
 
 inline bool resolve_mg_verify_v2_enabled(int mode) {
-    // Auto initially resolves to off until E19 A/B measurement confirms adoption gate.
-    return (mode == 1);
+    // Auto initially resolves to off until E19 A/B measurement / E16 profile enables it.
+    return resolve_mg_verify_v2_min_m(mode) > 0u;
+}
+
+inline const char* mg_verify_v2_mode_name(uint32_t min_m) {
+    if (min_m == 0u) return "off";
+    if (min_m == 9u) return "sg16";
+    return "on";
 }
 
 inline uint32_t mg_select_v2_linear_tg_splits(uint32_t M, uint32_t tg_n, uint32_t K) {
@@ -1296,6 +1323,162 @@ inline uint32_t mg_select_v2_gate_up_splits(uint32_t M, uint32_t I, uint32_t K) 
     if (k_tiles < 8u || K < 2048u || tg_n == 0u || M <= 8u) return 1u;
     const uint32_t max_auto = std::min<uint32_t>(4u, std::max(1u, k_tiles / 4u));
     return std::min<uint32_t>(2u, max_auto);
+}
+
+enum class MgOptProfile : int8_t {
+    Auto = -1,
+    Legacy = 0,
+    M3Ultra = 1,
+    M3UltraFast = 2
+};
+
+inline const char* mg_opt_profile_name(MgOptProfile p) {
+    switch (p) {
+        case MgOptProfile::Auto: return "auto";
+        case MgOptProfile::Legacy: return "legacy";
+        case MgOptProfile::M3Ultra: return "m3_ultra";
+        case MgOptProfile::M3UltraFast: return "m3_ultra_fast";
+    }
+    return "legacy";
+}
+
+inline MgEnvParseResult parse_mg_opt_profile_env(const char* ev) {
+    MgEnvParseResult r{(int)MgOptProfile::Auto, true, false};
+    if (!ev || ev[0] == '\0' || std::strcmp(ev, "auto") == 0) {
+        r.mode = (int)MgOptProfile::Auto;
+    } else if (std::strcmp(ev, "0") == 0 || std::strcmp(ev, "off") == 0 ||
+               std::strcmp(ev, "false") == 0 || std::strcmp(ev, "legacy") == 0) {
+        r.mode = (int)MgOptProfile::Legacy;
+    } else if (std::strcmp(ev, "1") == 0 || std::strcmp(ev, "on") == 0 ||
+               std::strcmp(ev, "m3_ultra") == 0) {
+        r.mode = (int)MgOptProfile::M3Ultra;
+    } else if (std::strcmp(ev, "2") == 0 || std::strcmp(ev, "fast") == 0 ||
+               std::strcmp(ev, "m3_ultra_fast") == 0) {
+        r.mode = (int)MgOptProfile::M3UltraFast;
+    } else {
+        r.mode = (int)MgOptProfile::Auto;
+        r.valid = false;
+    }
+    return r;
+}
+
+inline bool mg_is_m3_ultra_gpu_name(const char* gpu_name) {
+    return gpu_name != nullptr && std::strstr(gpu_name, "M3 Ultra") != nullptr;
+}
+
+struct MgExecProfileInput {
+    MgOptProfile profile_req = MgOptProfile::Auto;
+    bool is_m3_ultra = false;
+    bool metal4_lib = false;
+    bool is_int4 = false;
+    uint32_t num_layers = 0u;
+    uint32_t D = 0u;
+    uint32_t I = 0u;
+    uint32_t Hq = 0u;
+    uint32_t Hkv = 0u;
+    uint32_t HD = 0u;
+    int gqa_balanced_split_mode = -1;
+    int attn_t1_gqa_mode = -1;
+    int df2_attn_gqa_mode = -1;
+    int prefix_blit_coalesce_mode = -1;
+    int kv_only_prefill_mode = -1;
+    MgGateUpSg8Mode gate_up_sg8_mode = MgGateUpSg8Mode::Auto;
+    MgGpuDf2VerifyMode gpu_df2_verify_mode = MgGpuDf2VerifyMode::Auto;
+    int int4_fast_mode = -1;
+    int verify_v2_mode = -1;
+};
+
+struct MgExecProfilePlan {
+    MgOptProfile profile_effective = MgOptProfile::Legacy;
+    const char* fallback_reason = "none";
+    bool gqa_balanced_split_enabled = false;
+    bool attn_t1_gqa_enabled = false;
+    bool df2_attn_gqa_enabled = false;
+    bool prefix_blit_coalesce_enabled = false;
+    int kv_only_prefill_mode = -1;
+    MgGateUpSg8Mode gate_up_sg8_mode = MgGateUpSg8Mode::Auto;
+    MgGpuDf2VerifyMode gpu_df2_verify_mode = MgGpuDf2VerifyMode::Off;
+    bool int4_fast_enabled = false;
+    uint32_t verify_v2_min_m = 0u;
+    bool prefers_fixed_spec_k = false;
+};
+
+inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileInput& in) {
+    MgExecProfilePlan p;
+    const bool is_30b_geo = (in.num_layers == 52u && in.D == 6656u && in.I == 19968u &&
+                             in.Hq == 32u && in.Hkv == 2u && in.HD == 128u);
+    const bool align_ok = (in.D > 0u && (in.D & 15u) == 0u &&
+                           in.I > 0u && (in.I & 15u) == 0u &&
+                           (!in.is_int4 || ((in.D & 255u) == 0u && (in.I & 255u) == 0u)));
+
+    if (in.profile_req == MgOptProfile::Legacy) {
+        p.profile_effective = MgOptProfile::Legacy;
+    } else if (!in.metal4_lib) {
+        p.profile_effective = MgOptProfile::Legacy;
+        if (in.profile_req != MgOptProfile::Auto) {
+            p.fallback_reason = "profile_non_metal4";
+        }
+    } else if (in.profile_req == MgOptProfile::Auto) {
+        p.profile_effective = (in.is_m3_ultra && is_30b_geo)
+            ? MgOptProfile::M3Ultra
+            : MgOptProfile::Legacy;
+    } else {
+        if (align_ok) {
+            p.profile_effective = in.profile_req;
+        } else {
+            p.profile_effective = MgOptProfile::Legacy;
+            p.fallback_reason = "profile_unaligned_geometry";
+        }
+    }
+
+    if (p.profile_effective == MgOptProfile::M3Ultra ||
+        p.profile_effective == MgOptProfile::M3UltraFast) {
+        p.gate_up_sg8_mode = MgGateUpSg8Mode::TwoPlane;
+        p.kv_only_prefill_mode = 3;
+        p.prefix_blit_coalesce_enabled = true;
+        p.gpu_df2_verify_mode = MgGpuDf2VerifyMode::Chained;
+        p.int4_fast_enabled = in.is_int4;
+        p.verify_v2_min_m = in.is_int4 ? 9u : 4u;
+        p.gqa_balanced_split_enabled = false;
+        p.df2_attn_gqa_enabled = false;
+        p.attn_t1_gqa_enabled = false;
+        p.prefers_fixed_spec_k = true;
+        if (p.profile_effective == MgOptProfile::M3UltraFast) {
+            p.verify_v2_min_m = 4u;
+            p.gqa_balanced_split_enabled = true;
+            p.df2_attn_gqa_enabled = true;
+            p.attn_t1_gqa_enabled = true;
+        }
+    }
+
+    if (in.gqa_balanced_split_mode != -1) {
+        p.gqa_balanced_split_enabled = (in.gqa_balanced_split_mode == 1);
+    }
+    if (in.attn_t1_gqa_mode != -1) {
+        p.attn_t1_gqa_enabled = (in.attn_t1_gqa_mode == 1);
+    }
+    if (in.df2_attn_gqa_mode != -1) {
+        p.df2_attn_gqa_enabled = (in.df2_attn_gqa_mode == 1);
+    }
+    if (in.prefix_blit_coalesce_mode != -1) {
+        p.prefix_blit_coalesce_enabled = (in.prefix_blit_coalesce_mode == 1);
+    }
+    if (in.kv_only_prefill_mode != -1) {
+        p.kv_only_prefill_mode = in.kv_only_prefill_mode;
+    }
+    if (in.gate_up_sg8_mode != MgGateUpSg8Mode::Auto) {
+        p.gate_up_sg8_mode = in.gate_up_sg8_mode;
+    }
+    if (in.gpu_df2_verify_mode != MgGpuDf2VerifyMode::Auto) {
+        p.gpu_df2_verify_mode = in.gpu_df2_verify_mode;
+    }
+    if (in.int4_fast_mode != -1) {
+        p.int4_fast_enabled = (in.int4_fast_mode == 1);
+    }
+    if (in.verify_v2_mode != -1) {
+        p.verify_v2_min_m = resolve_mg_verify_v2_min_m(in.verify_v2_mode);
+    }
+    return p;
 }
 
 }

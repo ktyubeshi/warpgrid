@@ -27710,6 +27710,116 @@ int main(int argc, char** argv) {
         small_buf.max_buffer_length = p_all.qkvg_mat_bytes - 1ULL;
         EXPECT_TRUE(!ink::muse_glimmer_plan_resident_bf16_budget(small_buf).allowed);
     });
+
+    run_test("muse_glimmer_e16_exec_profile_resolution", []() {
+        for (const char* s : {(const char*)nullptr, "", "auto"}) {
+            auto r = ink::parse_mg_opt_profile_env(s);
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgOptProfile::Auto);
+        }
+        for (const char* s : {"0", "off", "false", "legacy"}) {
+            auto r = ink::parse_mg_opt_profile_env(s);
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgOptProfile::Legacy);
+        }
+        for (const char* s : {"1", "on", "m3_ultra"}) {
+            auto r = ink::parse_mg_opt_profile_env(s);
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgOptProfile::M3Ultra);
+        }
+        for (const char* s : {"2", "fast", "m3_ultra_fast"}) {
+            auto r = ink::parse_mg_opt_profile_env(s);
+            EXPECT_TRUE(r.valid && r.mode == (int)ink::MgOptProfile::M3UltraFast);
+        }
+        EXPECT_TRUE(!ink::parse_mg_opt_profile_env("bogus").valid);
+
+        auto v2_sg16 = ink::parse_mg_verify_v2_env("sg16");
+        EXPECT_TRUE(v2_sg16.valid && v2_sg16.mode == 2);
+        EXPECT_EQ(ink::resolve_mg_verify_v2_min_m(2), 9u);
+        EXPECT_TRUE(ink::resolve_mg_verify_v2_enabled(2));
+        EXPECT_EQ(std::string(ink::mg_verify_v2_mode_name(0u)), std::string("off"));
+        EXPECT_EQ(std::string(ink::mg_verify_v2_mode_name(4u)), std::string("on"));
+        EXPECT_EQ(std::string(ink::mg_verify_v2_mode_name(9u)), std::string("sg16"));
+
+        EXPECT_TRUE(ink::mg_is_m3_ultra_gpu_name("Apple M3 Ultra"));
+        EXPECT_TRUE(!ink::mg_is_m3_ultra_gpu_name("Apple M5 Max"));
+        EXPECT_TRUE(!ink::mg_is_m3_ultra_gpu_name(nullptr));
+
+        // Auto on M3 Ultra 30B NVFP4
+        ink::MgExecProfileInput in;
+        in.profile_req = ink::MgOptProfile::Auto;
+        in.is_m3_ultra = true;
+        in.metal4_lib = true;
+        in.is_int4 = false;
+        in.num_layers = 52u;
+        in.D = 6656u;
+        in.I = 19968u;
+        in.Hq = 32u;
+        in.Hkv = 2u;
+        in.HD = 128u;
+        auto p_fp4 = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(p_fp4.profile_effective == ink::MgOptProfile::M3Ultra);
+        EXPECT_TRUE(p_fp4.gate_up_sg8_mode == ink::MgGateUpSg8Mode::TwoPlane);
+        EXPECT_EQ(p_fp4.kv_only_prefill_mode, 3);
+        EXPECT_TRUE(p_fp4.prefix_blit_coalesce_enabled);
+        EXPECT_TRUE(p_fp4.gpu_df2_verify_mode == ink::MgGpuDf2VerifyMode::Chained);
+        EXPECT_TRUE(!p_fp4.int4_fast_enabled);
+        EXPECT_EQ(p_fp4.verify_v2_min_m, 4u);
+        EXPECT_TRUE(!p_fp4.gqa_balanced_split_enabled);
+        EXPECT_TRUE(!p_fp4.df2_attn_gqa_enabled);
+        EXPECT_TRUE(!p_fp4.attn_t1_gqa_enabled);
+        EXPECT_TRUE(p_fp4.prefers_fixed_spec_k);
+
+        // Auto on M3 Ultra 30B INT4 -> int4_fast=on, verify_v2=sg16 (min_m=9)
+        auto in_i4 = in;
+        in_i4.is_int4 = true;
+        auto p_i4 = ink::muse_glimmer_resolve_exec_profile(in_i4);
+        EXPECT_TRUE(p_i4.profile_effective == ink::MgOptProfile::M3Ultra);
+        EXPECT_TRUE(p_i4.int4_fast_enabled);
+        EXPECT_EQ(p_i4.verify_v2_min_m, 9u);
+
+        // Auto fallbacks to Legacy: non-M3-Ultra, non-Metal-4, synthetic geometry
+        auto in_m5 = in; in_m5.is_m3_ultra = false;
+        EXPECT_TRUE(ink::muse_glimmer_resolve_exec_profile(in_m5).profile_effective == ink::MgOptProfile::Legacy);
+        auto in_m31 = in; in_m31.metal4_lib = false;
+        EXPECT_TRUE(ink::muse_glimmer_resolve_exec_profile(in_m31).profile_effective == ink::MgOptProfile::Legacy);
+        auto in_syn = in; in_syn.num_layers = 2u; in_syn.D = 256u; in_syn.I = 512u;
+        EXPECT_TRUE(ink::muse_glimmer_resolve_exec_profile(in_syn).profile_effective == ink::MgOptProfile::Legacy);
+
+        // Explicit M3Ultra on non-Metal-4 reports fallback reason
+        auto in_exp_m31 = in_m31; in_exp_m31.profile_req = ink::MgOptProfile::M3Ultra;
+        auto p_exp_m31 = ink::muse_glimmer_resolve_exec_profile(in_exp_m31);
+        EXPECT_TRUE(p_exp_m31.profile_effective == ink::MgOptProfile::Legacy);
+        EXPECT_EQ(std::string(p_exp_m31.fallback_reason), std::string("profile_non_metal4"));
+
+        // M3UltraFast enables verify_v2=on (4u) + long-ctx GQA/Split-KV
+        auto in_fast = in_i4; in_fast.profile_req = ink::MgOptProfile::M3UltraFast;
+        auto p_fast = ink::muse_glimmer_resolve_exec_profile(in_fast);
+        EXPECT_TRUE(p_fast.profile_effective == ink::MgOptProfile::M3UltraFast);
+        EXPECT_EQ(p_fast.verify_v2_min_m, 4u);
+        EXPECT_TRUE(p_fast.gqa_balanced_split_enabled);
+        EXPECT_TRUE(p_fast.df2_attn_gqa_enabled);
+        EXPECT_TRUE(p_fast.attn_t1_gqa_enabled);
+        EXPECT_TRUE(p_fast.int4_fast_enabled);
+
+        // Explicit per-flag env overrides always win over profile defaults
+        auto in_ov = in_i4;
+        in_ov.gate_up_sg8_mode = ink::MgGateUpSg8Mode::OnePlane;
+        in_ov.kv_only_prefill_mode = 0;
+        in_ov.gpu_df2_verify_mode = ink::MgGpuDf2VerifyMode::Off;
+        in_ov.int4_fast_mode = 0;
+        in_ov.verify_v2_mode = 1;
+        in_ov.df2_attn_gqa_mode = 1;
+        auto p_ov = ink::muse_glimmer_resolve_exec_profile(in_ov);
+        EXPECT_TRUE(p_ov.profile_effective == ink::MgOptProfile::M3Ultra);
+        EXPECT_TRUE(p_ov.gate_up_sg8_mode == ink::MgGateUpSg8Mode::OnePlane);
+        EXPECT_EQ(p_ov.kv_only_prefill_mode, 0);
+        EXPECT_TRUE(p_ov.gpu_df2_verify_mode == ink::MgGpuDf2VerifyMode::Off);
+        EXPECT_TRUE(!p_ov.int4_fast_enabled);
+        EXPECT_EQ(p_ov.verify_v2_min_m, 4u);
+        EXPECT_TRUE(p_ov.df2_attn_gqa_enabled);
+
+        auto in_ov_off = in_fast;
+        in_ov_off.verify_v2_mode = 0;
+        EXPECT_EQ(ink::muse_glimmer_resolve_exec_profile(in_ov_off).verify_v2_min_m, 0u);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

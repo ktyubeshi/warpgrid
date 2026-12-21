@@ -60,6 +60,9 @@ public:
         std::string quant_format;
         std::string int4_fast;
         std::string verify_v2;
+        std::string opt_profile_req;
+        std::string opt_profile;
+        std::string gpu_df2_verify;
         std::string pso_summary;
         std::string fallback_reason;
         uint64_t dequant_calls = 0;
@@ -104,6 +107,7 @@ public:
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
     size_t kv_bytes_allocated() const;
     void fill_runtime_profile(RuntimeProfile& p) const;
+    bool prefers_fixed_spec_k() const;
 
     void forward_kv_only(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);

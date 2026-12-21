@@ -19970,6 +19970,222 @@ int main() {
                 EXPECT_TRUE(rs_fb.resident_bf16_active && d_fb == "ffn" && rs_fb.load_dequant_calls == 6u);
             }
         });
+
+        run_test("muse_glimmer_metal_e16_opt_profile_precedence", []() {
+            namespace fs = std::filesystem;
+            struct EnvGuard {
+                const char* key; bool had_old = false; std::string old_val;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* cur = getenv(k)) { had_old = true; old_val = cur; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            struct M31OverrideGuard {
+                explicit M31OverrideGuard(const char* p) { ink::mg_test_internal::set_metal31_source_override(p); }
+                ~M31OverrideGuard() { ink::mg_test_internal::set_metal31_source_override(nullptr); }
+            };
+            auto f32_to_f16 = [](float f) -> uint16_t { _Float16 h = (_Float16)f; uint16_t b = 0; std::memcpy(&b, &h, 2); return b; };
+            auto tmp = fs::temp_directory_path() / ("wg_e16_prof_" + std::to_string((long)getpid()));
+            struct Guard { fs::path p; ~Guard() { std::error_code ec; fs::remove_all(p, ec); } } guard{tmp};
+            std::mt19937 rng(16001u);
+            std::uniform_int_distribution<int> bdist(0, 255);
+            std::uniform_real_distribution<float> sc_dist(0.005f, 0.06f);
+            std::uniform_real_distribution<float> off_dist(-8.0f, 2.0f);
+            const int sV = 256, sD = 256, sI = 512, sHq = 32, sHkv = 2, sHD = 128;
+
+            for (bool is_i4 : {false, true}) {
+                fs::path base = tmp / (is_i4 ? "i4_base" : "fp4_base");
+                fs::path df2d = tmp / (is_i4 ? "i4_df2" : "fp4_df2");
+                fs::create_directories(base); fs::create_directories(df2d);
+                auto write_st = [&](const fs::path& dir, const std::string& cfg_json, auto&& pop) {
+                    std::ofstream cf(dir / "config.json"); cf << cfg_json; cf.close();
+                    std::vector<uint8_t> pay; std::string hdr = "{"; bool first = true;
+                    auto add_t = [&](const std::string& name, const std::string& dt, const std::vector<int>& sh, const void* ptr, size_t nb) {
+                        while (pay.size() & 15u) pay.push_back(0u);
+                        size_t st = pay.size(); pay.insert(pay.end(), (const uint8_t*)ptr, (const uint8_t*)ptr + nb);
+                        if (!first) hdr += ','; first = false;
+                        hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                        for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(sh[i]); }
+                        hdr += "],\"data_offsets\":[" + std::to_string(st) + "," + std::to_string(st + nb) + "]}";
+                    };
+                    auto ab = [&](const std::string& name, int n, float bias) {
+                        std::vector<uint16_t> w((size_t)n);
+                        for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(bias + 0.04f * std::sin((float)(i + 1) * 0.17f));
+                        add_t(name, "BF16", {n}, w.data(), w.size() * 2u);
+                    };
+                    auto abs = [&](const std::string& name, const std::vector<int>& sh) {
+                        int n = 1; for (int d : sh) n *= d;
+                        std::vector<uint16_t> w((size_t)n);
+                        for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(0.03f * std::cos((float)(i + 1) * 0.11f));
+                        add_t(name, "BF16", sh, w.data(), w.size() * 2u);
+                    };
+                    auto aq = [&](const std::string& pref, int N, int K2) {
+                        std::vector<uint8_t> pk((size_t)N * (K2 / 2));
+                        for (auto& b : pk) b = (uint8_t)bdist(rng);
+                        if (is_i4) {
+                            std::vector<uint16_t> sc((size_t)N * (K2 / 256)), off((size_t)N * (K2 / 256));
+                            for (size_t i = 0; i < sc.size(); ++i) { sc[i] = f32_to_f16(sc_dist(rng)); off[i] = f32_to_f16(off_dist(rng)); }
+                            add_t(pref + ".weight_packed", "U8", {N, K2 / 2}, pk.data(), pk.size());
+                            add_t(pref + ".weight_scale", "F16", {N, K2 / 256}, sc.data(), sc.size() * 2u);
+                            add_t(pref + ".weight_offset", "F16", {N, K2 / 256}, off.data(), off.size() * 2u);
+                        } else {
+                            std::vector<uint8_t> sc((size_t)N * (K2 / 16));
+                            for (auto& b : sc) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                            float g = 0.05f;
+                            add_t(pref + ".weight", "U8", {N, K2 / 2}, pk.data(), pk.size());
+                            add_t(pref + ".weight_scale", "F8_E4M3", {N, K2 / 16}, sc.data(), sc.size());
+                            add_t(pref + ".weight_scale_2", "F32", {1}, &g, 4u);
+                        }
+                    };
+                    pop(ab, abs, aq);
+                    hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                    uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+                    sf.close();
+                };
+                write_st(base,
+                    R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})",
+                    [&](auto& ab, auto&, auto& aq) {
+                        aq("model.language_model.embed_tokens", sV, sD); aq("lm_head", sV, sD); ab("model.language_model.norm.weight", sD, 1.0f);
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "model.language_model.layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 0.0f);
+                            ab(lp + ".pre_feedforward_layernorm.weight", sD, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", sD, 0.0f);
+                            aq(lp + ".self_attn.q_proj", sHq * sHD, sD); aq(lp + ".self_attn.k_proj", sHkv * sHD, sD);
+                            aq(lp + ".self_attn.v_proj", sHkv * sHD, sD); aq(lp + ".self_attn.gate_proj", sHq * sHD, sD);
+                            aq(lp + ".self_attn.o_proj", sD, sHq * sHD);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+                write_st(df2d,
+                    R"({"num_hidden_layers":1,"hidden_size":256,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"intermediate_size":512,"rms_norm_eps":1e-5,"sliding_window":256,"rope_theta":500000.0,"dflash_config":{"block_size":16,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1]}})",
+                    [&](auto& ab, auto& abs, auto& aq) {
+                        aq("fc", sD, sD); ab("hidden_norm.weight", sD, 1.0f); ab("norm.weight", sD, 1.0f);
+                        abs("candidate_selector.hidden_projection.weight", {16, sD});
+                        abs("candidate_selector.predecessor_codebook", {sV, 16});
+                        abs("candidate_selector.successor_codebook", {sV, 16});
+                        std::string lp = "layers.0";
+                        ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 1.0f);
+                        ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                        abs(lp + ".attention_conv.base_kernel", {sD, 4});
+                        abs(lp + ".attention_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                        abs(lp + ".mlp_conv.base_kernel", {sD, 4});
+                        abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                        aq(lp + ".self_attn.q_proj", 512, sD); aq(lp + ".self_attn.k_proj", 256, sD);
+                        aq(lp + ".self_attn.v_proj", 256, sD); aq(lp + ".self_attn.o_proj", sD, 512);
+                        aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                    });
+
+                EnvGuard clr_p("WARPGRID_MG_OPT_PROFILE", nullptr);
+                EnvGuard clr_v2("WARPGRID_MG_VERIFY_V2", nullptr);
+                EnvGuard clr_i4("WARPGRID_MG_INT4_FAST", nullptr);
+                EnvGuard clr_gu("WARPGRID_MG_GATE_UP_SG8_MODE", nullptr);
+                EnvGuard clr_kv("WARPGRID_MG_KV_ONLY_PREFILL", nullptr);
+                EnvGuard clr_gd("WARPGRID_MG_GPU_DF2_VERIFY", nullptr);
+                EnvGuard clr_pb("WARPGRID_MG_PREFIX_BLIT_COALESCE", nullptr);
+
+                // 1) Auto on synthetic D=256 resolves to legacy
+                {
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+                    auto sd = m.startup_diagnostics();
+                    EXPECT_TRUE(sd.opt_profile == "legacy");
+                    EXPECT_TRUE(sd.verify_v2 == "off");
+                    EXPECT_TRUE(sd.int4_fast == "off");
+                    EXPECT_TRUE(!m.prefers_fixed_spec_k());
+                }
+
+                // 2) Explicit m3_ultra enables calibrated defaults + INT4 sg16 split behavior
+                {
+                    EnvGuard eg_p("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.dflash2_dir = df2d.string();
+                    m.draft_k = 7;
+                    m.load(base.string(), 2048, 512, 1);
+                    auto sd = m.startup_diagnostics();
+                    EXPECT_TRUE(sd.opt_profile == "m3_ultra");
+                    EXPECT_TRUE(sd.gate_up_sg8 == "2p");
+                    EXPECT_TRUE(sd.kv_only_prefill == "kv_proj");
+                    EXPECT_TRUE(sd.gpu_df2_verify == "chained");
+                    EXPECT_TRUE(sd.prefix_blit_coalesce == "on");
+                    EXPECT_TRUE(sd.int4_fast == (is_i4 ? "on" : "off"));
+                    EXPECT_TRUE(sd.verify_v2 == (is_i4 ? "sg16" : "on"));
+                    EXPECT_TRUE(m.prefers_fixed_spec_k());
+
+                    std::vector<int32_t> prompt = {2, 5, 9, 13, 17, 21, 25, 29};
+                    m.forward_kv_only(prompt.data(), (int)prompt.size(), 0, 0);
+                    m.commit_dspark_context((int)prompt.size(), 0, 0, 0);
+
+                    // k=7 (M=8)
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    int32_t d7[7] = {}, v7[8] = {};
+                    EXPECT_TRUE(m.draft_and_verify_greedy_round(prompt.back(), (int)prompt.size(), 7, d7, v7, 0));
+                    auto ds7 = ink::mg_test_internal::read_trace(m);
+                    auto es7 = ink::mg_test_internal::read_e7_trace(m);
+                    EXPECT_TRUE(es7.df2_chained_round_calls == 1u);
+                    if (is_i4) {
+                        EXPECT_TRUE(ds7.linear_by_path[12] + ds7.linear_by_path[13] +
+                                    ds7.linear_by_path[14] + ds7.linear_by_path[15] == 0u);
+                        EXPECT_TRUE(es7.qkvg_v2_sg8 == 0u && es7.qkvg_v2_sg16 == 0u &&
+                                    es7.gate_up_v2_sg8 == 0u && es7.gate_up_v2_sg16 == 0u &&
+                                    es7.lm_head_v2_sg8 == 0u && es7.lm_head_v2_sg16 == 0u &&
+                                    es7.df2_qkv_v2 == 0u && es7.df2_gate_up_v2 == 0u &&
+                                    es7.df2_qk_rope_fused == 0u);
+                        EXPECT_TRUE(ds7.linear_by_path[7] + ds7.linear_by_path[8] > 0u);
+                    } else {
+                        EXPECT_TRUE(es7.qkvg_v2_sg8 > 0u && es7.lm_head_v2_sg8 > 0u &&
+                                    es7.df2_qkv_v2 > 0u && es7.df2_gate_up_v2 > 0u &&
+                                    es7.df2_qk_rope_fused > 0u);
+                    }
+
+                    // k=15 (M=16) -> both formats use v2_sg16
+                    ink::mg_test_internal::begin_silent_trace(m);
+                    int32_t d15[15] = {}, v15[16] = {};
+                    EXPECT_TRUE(m.draft_and_verify_greedy_round(prompt.back(), (int)prompt.size(), 15, d15, v15, 0));
+                    auto ds15 = ink::mg_test_internal::read_trace(m);
+                    auto es15 = ink::mg_test_internal::read_e7_trace(m);
+                    EXPECT_TRUE(es15.df2_chained_round_calls == 1u);
+                    EXPECT_TRUE(ds15.linear_by_path[14] + ds15.linear_by_path[15] > 0u);
+                    EXPECT_TRUE(es15.qkvg_v2_sg16 > 0u && es15.gate_up_v2_sg16 > 0u &&
+                                es15.lm_head_v2_sg16 > 0u && es15.df2_qkv_v2 > 0u &&
+                                es15.df2_gate_up_v2 > 0u && es15.df2_qk_rope_fused > 0u);
+                }
+
+                // 3) Explicit per-flag env overrides take precedence over m3_ultra
+                {
+                    EnvGuard eg_p("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                    EnvGuard eg_v2("WARPGRID_MG_VERIFY_V2", "off");
+                    EnvGuard eg_gu("WARPGRID_MG_GATE_UP_SG8_MODE", "1p");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+                    auto sd = m.startup_diagnostics();
+                    EXPECT_TRUE(sd.opt_profile == "m3_ultra");
+                    EXPECT_TRUE(sd.verify_v2 == "off");
+                    EXPECT_TRUE(sd.gate_up_sg8 == "1p");
+                }
+
+                // 4) Metal 3.1 fallback: explicit m3_ultra degrades cleanly to legacy
+                {
+                    M31OverrideGuard m31("src/models/muse_glimmer/metal/kernels.metal");
+                    EnvGuard eg_p("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+                    auto sd = m.startup_diagnostics();
+                    EXPECT_TRUE(sd.opt_profile == "legacy");
+                    EXPECT_TRUE(sd.fallback_reason == "profile_non_metal4");
+                    std::vector<int32_t> toks = {1, 3, 5, 7};
+                    std::vector<float> logits;
+                    m.forward_logits(toks.data(), (int)toks.size(), 0, logits, 0);
+                    EXPECT_TRUE((int)logits.size() == sV);
+                    for (float v : logits) EXPECT_TRUE(std::isfinite(v));
+                }
+            }
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;
     }
