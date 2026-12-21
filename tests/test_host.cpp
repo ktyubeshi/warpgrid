@@ -27639,6 +27639,38 @@ int main(int argc, char** argv) {
         auto bad = ink::parse_mg_int4_fast_env("bogus");
         EXPECT_TRUE(!bad.valid && bad.mode == -1);
     });
+
+    run_test("muse_glimmer_e19_verify_v2_splits_and_env", []() {
+        for (const char* s : {(const char*)nullptr, "", "auto"}) {
+            auto r = ink::parse_mg_verify_v2_env(s);
+            EXPECT_TRUE(r.valid && r.mode == -1);
+            EXPECT_TRUE(!ink::resolve_mg_verify_v2_enabled(r.mode));
+        }
+        for (const char* s : {"0", "off", "false"}) {
+            auto r = ink::parse_mg_verify_v2_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 0);
+            EXPECT_TRUE(!ink::resolve_mg_verify_v2_enabled(r.mode));
+        }
+        for (const char* s : {"1", "on", "true"}) {
+            auto r = ink::parse_mg_verify_v2_env(s);
+            EXPECT_TRUE(r.valid && r.mode == 1);
+            EXPECT_TRUE(ink::resolve_mg_verify_v2_enabled(r.mode));
+        }
+        EXPECT_TRUE(!ink::parse_mg_verify_v2_env("bogus").valid);
+
+        // M=8 (sg8) & M=16 (sg16) calibrated wave-aware split counts for 30B shapes
+        EXPECT_EQ(ink::mg_select_v2_linear_splits(8u, 6656u, 6656u), 5u);
+        EXPECT_EQ(ink::mg_select_v2_linear_splits(8u, 6656u, 19968u), 6u);
+        EXPECT_EQ(ink::mg_select_v2_linear_splits(16u, 6656u, 19968u), 8u);
+        EXPECT_EQ(ink::mg_select_v2_linear_splits(8u, 19968u, 6656u), 1u);
+        EXPECT_EQ(ink::mg_select_v2_qkvg_splits(8u, 9216u, 6656u), 8u);
+        EXPECT_EQ(ink::mg_select_v2_qkvg_splits(16u, 9216u, 6656u), 6u);
+        EXPECT_EQ(ink::mg_select_v2_qkvg_splits(8u, 8704u, 6656u), 8u);
+        EXPECT_EQ(ink::mg_select_v2_qkvg_splits(8u, 2048u, 6656u), 5u);
+        EXPECT_EQ(ink::mg_select_v2_gate_up_splits(8u, 19968u, 6656u), 1u);
+        EXPECT_EQ(ink::mg_select_v2_gate_up_splits(16u, 19968u, 6656u), 2u);
+        EXPECT_EQ(ink::mg_select_v2_linear_splits(8u, 256u, 128u), 1u);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

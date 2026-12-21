@@ -59,6 +59,7 @@ public:
         std::string resident_bf16;
         std::string quant_format;
         std::string int4_fast;
+        std::string verify_v2;
         std::string pso_summary;
         std::string fallback_reason;
         uint64_t dequant_calls = 0;

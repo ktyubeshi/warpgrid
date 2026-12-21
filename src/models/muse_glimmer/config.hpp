@@ -1223,4 +1223,51 @@ inline bool resolve_mg_int4_fast_enabled(int mode) {
     return (mode == 1);
 }
 
+inline MgEnvParseResult parse_mg_verify_v2_env(const char* ev) {
+    return muse_glimmer_parse_gqa_attn_env(ev);
+}
+
+inline bool resolve_mg_verify_v2_enabled(int mode) {
+    // Auto initially resolves to off until E19 A/B measurement confirms adoption gate.
+    return (mode == 1);
+}
+
+inline uint32_t mg_select_v2_linear_tg_splits(uint32_t M, uint32_t tg_n, uint32_t K) {
+    const uint32_t k_tiles = (K + 63u) >> 6u;
+    if (k_tiles < 4u || tg_n == 0u || tg_n >= 512u) return 1u;
+    const bool is_sg16 = (M > 8u);
+    const uint32_t max_auto = std::min<uint32_t>(8u, std::max(1u, k_tiles / 4u));
+    uint32_t target_tgs = 320u;
+    if (K >= 16384u) {
+        target_tgs = is_sg16 ? 1664u : 1280u;
+    } else if (K >= 6144u) {
+        if (tg_n >= 240u) target_tgs = is_sg16 ? 1600u : 2176u;
+        else if (tg_n >= 160u) target_tgs = 960u;
+        else target_tgs = 320u;
+    } else if (K >= 2048u) {
+        target_tgs = 640u;
+    } else {
+        if (tg_n >= 160u) return 1u;
+        target_tgs = 320u;
+    }
+    uint32_t sp = (target_tgs + (tg_n >> 1u)) / tg_n;
+    return std::clamp(sp, 1u, max_auto);
+}
+
+inline uint32_t mg_select_v2_linear_splits(uint32_t M, uint32_t N, uint32_t K) {
+    return mg_select_v2_linear_tg_splits(M, (N + 31u) >> 5u, K);
+}
+
+inline uint32_t mg_select_v2_qkvg_splits(uint32_t M, uint32_t total_N, uint32_t K) {
+    return mg_select_v2_linear_tg_splits(M, (total_N + 31u) >> 5u, K);
+}
+
+inline uint32_t mg_select_v2_gate_up_splits(uint32_t M, uint32_t I, uint32_t K) {
+    const uint32_t tg_n = (I + 31u) >> 5u;
+    const uint32_t k_tiles = (K + 63u) >> 6u;
+    if (k_tiles < 8u || K < 2048u || tg_n == 0u || M <= 8u) return 1u;
+    const uint32_t max_auto = std::min<uint32_t>(4u, std::max(1u, k_tiles / 4u));
+    return std::min<uint32_t>(2u, max_auto);
+}
+
 }

@@ -30,7 +30,7 @@ namespace ink {
 namespace mg_test_internal {
 struct DispatchSnapshot {
     bool metal4_lib = false;
-    uint64_t linear_by_path[12] = {};
+    uint64_t linear_by_path[16] = {};
     uint64_t qkvg_mpp32 = 0;
     uint64_t qkvg_mpp64 = 0;
     uint64_t qkvg_deq_sg8 = 0;
@@ -78,6 +78,15 @@ struct E7TraceSnapshot {
     uint64_t gqa_balanced_split_calls = 0;
     double snapshot_save_ms = 0.0;
     double snapshot_restore_ms = 0.0;
+    uint64_t qkvg_v2_sg8 = 0;
+    uint64_t qkvg_v2_sg16 = 0;
+    uint64_t gate_up_v2_sg8 = 0;
+    uint64_t gate_up_v2_sg16 = 0;
+    uint64_t lm_head_v2_sg8 = 0;
+    uint64_t lm_head_v2_sg16 = 0;
+    uint64_t df2_qkv_v2 = 0;
+    uint64_t df2_gate_up_v2 = 0;
+    uint64_t df2_qk_rope_fused = 0;
 };
 struct GateUpPsoInfo {
     bool present = false;
@@ -15489,7 +15498,7 @@ int main() {
                     a.gate_up_deq_sg8 != b.gate_up_deq_sg8) {
                     return false;
                 }
-                for (size_t i = 0; i < 12u; ++i) {
+                for (size_t i = 0; i < 16u; ++i) {
                     if (a.linear_by_path[i] != b.linear_by_path[i]) return false;
                 }
                 return true;
@@ -19384,6 +19393,452 @@ int main() {
                     }
                 }
                 EXPECT_TRUE(bad == 0u);
+            }
+        });
+
+        run_test("muse_glimmer_metal_e19_df2_and_verify_v2", []() {
+            namespace fs = std::filesystem;
+            struct EnvGuard {
+                const char* key; bool had_old = false; std::string old_val;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* cur = getenv(k)) { had_old = true; old_val = cur; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            struct LinP { uint32_t M, N, K; float gscale; uint32_t num_splits, split_stride; };
+            struct QkvgP {
+                uint32_t M, K, Nq, Nk, Nv, Ng;
+                float gsq, gsk, gsv, gsg;
+                uint32_t num_splits, pad0, sq, sk, sv, sg, off_q, off_k, off_v, off_g;
+            };
+            struct RedP { uint32_t n, split_stride, num_splits, base_offset; };
+            struct GuP { uint32_t M, inter, K; float gsg, gsu; uint32_t num_splits, split_half, split_stride; };
+            struct LmP { uint32_t M, V, K; float gscale, out_mult, softcap; };
+            struct QrP { uint32_t start_pos, T, n_heads, head_dim; float rope_theta, eps; };
+            struct QrFusedP { uint32_t anchor_pos, B, Hq, Hkv, head_dim; float rope_theta, eps; };
+
+            auto make_spec_pso = [&](const char* name, bool is_int4, bool i4_fast) -> id<MTLComputePipelineState> {
+                NSString* ns = [NSString stringWithUTF8String:name];
+                id<MTLFunction> fn = [g_ctx.lib newFunctionWithName:ns];
+                if (!fn) { fprintf(stderr, "E19 missing fn %s\n", name); return nil; }
+                NSError* err = nil;
+                if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
+                    MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+                    bool spec = false;
+                    for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
+                        if (c.index == 1) { [cv setConstantValue:&is_int4 type:MTLDataTypeBool atIndex:1]; spec = true; }
+                        else if (c.index == 2) { [cv setConstantValue:&i4_fast type:MTLDataTypeBool atIndex:2]; spec = true; }
+                    }
+                    if (spec) fn = [g_ctx.lib newFunctionWithName:ns constantValues:cv error:&err];
+                }
+                if (!fn) { fprintf(stderr, "E19 fn fail %s: %s\n", name, err ? err.localizedDescription.UTF8String : "?"); return nil; }
+                id<MTLComputePipelineState> p = [g_ctx.dev newComputePipelineStateWithFunction:fn error:&err];
+                if (!p) { fprintf(stderr, "E19 pso fail %s: %s\n", name, err ? err.localizedDescription.UTF8String : "?"); }
+                return p;
+            };
+            auto f32_to_f16 = [](float f) -> uint16_t { _Float16 h = (_Float16)f; uint16_t b = 0; std::memcpy(&b, &h, 2); return b; };
+            auto f16_to_f32 = [](uint16_t b) -> float { _Float16 h = 0; std::memcpy(&h, &b, 2); return (float)h; };
+            static const float kE2M1[16] = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+            };
+            auto e4m3_to_f32 = [](uint8_t x) -> float {
+                int s = (x >> 7) & 1, e = (x >> 3) & 0xF, m = x & 7;
+                float v = (e == 0) ? std::ldexp((float)m, -9) : std::ldexp(1.0f + (float)m / 8.0f, e - 7);
+                return s ? -v : v;
+            };
+
+            // 1. Occupancy / static threadgroup memory limits
+            auto p_red = make_spec_pso("mg_splitk_reduce_bf16", false, false);
+            auto p_qred = make_spec_pso("mg_qkvg_splitk_reduce_bf16", false, false);
+            auto p_gred = make_spec_pso("mg_gate_up_splitk_reduce_swiglu", false, false);
+            auto p_qr_ref = make_spec_pso("qk_norm_rope_kernel", false, false);
+            auto p_qr_f = make_spec_pso("mg_df2_qk_rope_fused", false, false);
+            EXPECT_TRUE(p_red && p_qred && p_gred && p_qr_ref && p_qr_f);
+
+            const char* sg8_names[4] = {"mg_nvfp4_linear_v2_sg8", "mg_nvfp4_qkvg_v2_sg8", "mg_nvfp4_gate_up_v2_sg8", "mg_nvfp4_lm_head_v2_sg8"};
+            const char* sg16_names[4] = {"mg_nvfp4_linear_v2_sg16", "mg_nvfp4_qkvg_v2_sg16", "mg_nvfp4_gate_up_v2_sg16", "mg_nvfp4_lm_head_v2_sg16"};
+            for (int cfg_i = 0; cfg_i < 3; ++cfg_i) {
+                bool is_i4 = (cfg_i > 0), i4_fast = (cfg_i == 2);
+                for (int k = 0; k < 4; ++k) {
+                    auto p8 = make_spec_pso(sg8_names[k], is_i4, i4_fast);
+                    auto p16 = make_spec_pso(sg16_names[k], is_i4, i4_fast);
+                    EXPECT_TRUE(p8 != nil && p16 != nil);
+                    EXPECT_TRUE((size_t)[p8 staticThreadgroupMemoryLength] <= 5461u);
+                    EXPECT_TRUE((size_t)[p16 staticThreadgroupMemoryLength] <= 6553u);
+                }
+            }
+
+            std::mt19937 rng(19001u);
+            std::uniform_int_distribution<int> bdist(0, 255);
+            std::uniform_real_distribution<float> sc_dist(0.005f, 0.06f);
+            std::uniform_real_distribution<float> off_dist(-8.5f, 2.5f);
+            std::normal_distribution<float> nd(0.0f, 0.4f);
+
+            // 2. Fused Q+K RoPE bit-exact parity vs 2x qk_norm_rope_kernel
+            {
+                const uint32_t B = 8u, Hq = 32u, Hkv = 8u, HD = 128u, anchor = 137u;
+                std::vector<uint16_t> q0((size_t)B * Hq * HD), k0((size_t)B * Hkv * HD);
+                std::vector<uint16_t> qn(HD), kn(HD);
+                for (auto& v : q0) v = f32_to_bf16(nd(rng));
+                for (auto& v : k0) v = f32_to_bf16(nd(rng));
+                for (auto& v : qn) v = f32_to_bf16(1.0f + 0.1f * nd(rng));
+                for (auto& v : kn) v = f32_to_bf16(1.0f + 0.1f * nd(rng));
+                id<MTLBuffer> bq_r = g_ctx.buf(q0.size() * 2u, q0.data());
+                id<MTLBuffer> bk_r = g_ctx.buf(k0.size() * 2u, k0.data());
+                id<MTLBuffer> bq_f = g_ctx.buf(q0.size() * 2u, q0.data());
+                id<MTLBuffer> bk_f = g_ctx.buf(k0.size() * 2u, k0.data());
+                id<MTLBuffer> bqn = g_ctx.buf(qn.size() * 2u, qn.data());
+                id<MTLBuffer> bkn = g_ctx.buf(kn.size() * 2u, kn.data());
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                QrP pq{anchor, B, Hq, HD, 500000.0f, 1e-5f};
+                [enc setComputePipelineState:p_qr_ref];
+                [enc setBuffer:bq_r offset:0 atIndex:0]; [enc setBuffer:bqn offset:0 atIndex:1];
+                [enc setBytes:&pq length:sizeof(pq) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(Hq, B, 1) threadsPerThreadgroup:MTLSizeMake(HD / 2, 1, 1)];
+                QrP pk{anchor, B, Hkv, HD, 500000.0f, 1e-5f};
+                [enc setBuffer:bk_r offset:0 atIndex:0]; [enc setBuffer:bkn offset:0 atIndex:1];
+                [enc setBytes:&pk length:sizeof(pk) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(HD / 2, 1, 1)];
+                QrFusedP pf{anchor, B, Hq, Hkv, HD, 500000.0f, 1e-5f};
+                [enc setComputePipelineState:p_qr_f];
+                [enc setBuffer:bq_f offset:0 atIndex:0]; [enc setBuffer:bk_f offset:0 atIndex:1];
+                [enc setBuffer:bqn offset:0 atIndex:2]; [enc setBuffer:bkn offset:0 atIndex:3];
+                [enc setBytes:&pf length:sizeof(pf) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, B, 1) threadsPerThreadgroup:MTLSizeMake(HD / 2, 1, 1)];
+                [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                EXPECT_TRUE(std::memcmp(bq_r.contents, bq_f.contents, q0.size() * 2u) == 0);
+                EXPECT_TRUE(std::memcmp(bk_r.contents, bk_f.contents, k0.size() * 2u) == 0);
+            }
+
+            // 3. Direct V2 kernel parity vs FP64 across M={4,7,8,9,12,16}, NVFP4 + INT4(off/on)
+            auto make_mat = [&](uint32_t N, uint32_t K, bool is_i4, float gs,
+                                id<MTLBuffer> __strong& b_fp4, id<MTLBuffer> __strong& b_sc, std::vector<double>& ref_w) {
+                std::vector<uint8_t> w((size_t)N * (K / 2u));
+                for (auto& b : w) b = (uint8_t)bdist(rng);
+                ref_w.assign((size_t)N * K, 0.0);
+                if (is_i4) {
+                    std::vector<uint32_t> h2((size_t)N * (K / 256u));
+                    for (size_t i = 0; i < h2.size(); ++i) {
+                        h2[i] = (uint32_t)f32_to_f16(sc_dist(rng)) | ((uint32_t)f32_to_f16(off_dist(rng)) << 16u);
+                    }
+                    for (uint32_t r = 0; r < N; ++r) {
+                        for (uint32_t c = 0; c < K; ++c) {
+                            uint8_t byte = w[(size_t)r * (K / 2u) + c / 2u];
+                            uint32_t q = (c & 1u) ? (byte >> 4u) : (byte & 0xFu);
+                            uint32_t pair = h2[(size_t)r * (K / 256u) + c / 256u];
+                            ref_w[(size_t)r * K + c] = (double)((float(q) + f16_to_f32((uint16_t)(pair >> 16u))) *
+                                                                f16_to_f32((uint16_t)(pair & 0xFFFFu)));
+                        }
+                    }
+                    b_sc = g_ctx.buf(h2.size() * 4u, h2.data());
+                } else {
+                    std::vector<uint8_t> sc((size_t)N * (K / 16u));
+                    for (auto& b : sc) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                    for (uint32_t r = 0; r < N; ++r) {
+                        for (uint32_t c = 0; c < K; ++c) {
+                            uint8_t byte = w[(size_t)r * (K / 2u) + c / 2u];
+                            uint32_t q = (c & 1u) ? (byte >> 4u) : (byte & 0xFu);
+                            ref_w[(size_t)r * K + c] = (double)(kE2M1[q] * e4m3_to_f32(sc[(size_t)r * (K / 16u) + c / 16u]) * gs);
+                        }
+                    }
+                    b_sc = g_ctx.buf(sc.size(), sc.data());
+                }
+                b_fp4 = g_ctx.buf(w.size(), w.data());
+            };
+            auto rel_l2_bf16 = [&](const std::vector<uint16_t>& x, const std::vector<double>& rw,
+                                   const uint16_t* got, uint32_t M, uint32_t N, uint32_t K) -> double {
+                double e2 = 0.0, r2 = 0.0;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (uint32_t k = 0; k < K; ++k) acc += (double)bf16_to_f32(x[(size_t)m * K + k]) * rw[(size_t)n * K + k];
+                        double gv = (double)bf16_to_f32(got[(size_t)m * N + n]);
+                        if (!std::isfinite(gv)) return 1e9;
+                        double d = gv - acc; e2 += d * d; r2 += acc * acc;
+                    }
+                }
+                return std::sqrt(e2 / std::max(r2, 1e-30));
+            };
+
+            const uint32_t K = 512u, Nq = 128u, Nk = 64u, Nv = 64u, Ng = 128u, V = 160u;
+            const float gs = 0.05f;
+            for (int cfg_i = 0; cfg_i < 3; ++cfg_i) {
+                bool is_i4 = (cfg_i > 0), i4_fast = (cfg_i == 2);
+                auto p_lin8 = make_spec_pso("mg_nvfp4_linear_v2_sg8", is_i4, i4_fast);
+                auto p_lin16 = make_spec_pso("mg_nvfp4_linear_v2_sg16", is_i4, i4_fast);
+                auto p_qkv8 = make_spec_pso("mg_nvfp4_qkvg_v2_sg8", is_i4, i4_fast);
+                auto p_qkv16 = make_spec_pso("mg_nvfp4_qkvg_v2_sg16", is_i4, i4_fast);
+                auto p_gu8 = make_spec_pso("mg_nvfp4_gate_up_v2_sg8", is_i4, i4_fast);
+                auto p_gu16 = make_spec_pso("mg_nvfp4_gate_up_v2_sg16", is_i4, i4_fast);
+                auto p_lm8 = make_spec_pso("mg_nvfp4_lm_head_v2_sg8", is_i4, i4_fast);
+                auto p_lm16 = make_spec_pso("mg_nvfp4_lm_head_v2_sg16", is_i4, i4_fast);
+
+                id<MTLBuffer> fq, sq, fk, sk, fv, sv, fg, sg, fu, su, flm, slm;
+                std::vector<double> rwq, rwk, rwv, rwg, rwu, rwlm;
+                make_mat(Nq, K, is_i4, gs, fq, sq, rwq);
+                make_mat(Nk, K, is_i4, gs, fk, sk, rwk);
+                make_mat(Nv, K, is_i4, gs, fv, sv, rwv);
+                make_mat(Ng, K, is_i4, gs, fg, sg, rwg);
+                make_mat(Ng, K, is_i4, gs, fu, su, rwu);
+                make_mat(V, K, is_i4, gs, flm, slm, rwlm);
+
+                for (uint32_t M : {4u, 7u, 8u, 9u, 12u, 16u}) {
+                    bool sg16 = (M > 8u);
+                    std::vector<uint16_t> x((size_t)M * K);
+                    for (auto& v : x) v = f32_to_bf16(nd(rng));
+                    id<MTLBuffer> bx = g_ctx.buf(x.size() * 2u, x.data());
+                    id<MTLBuffer> bpart = [g_ctx.dev newBufferWithLength:4 * 1024 * 1024 options:MTLResourceStorageModeShared];
+
+                    // linear_v2 splits=3
+                    {
+                        uint32_t sp = 3u, st = (M * Nq + 3u) & ~3u;
+                        id<MTLBuffer> by = [g_ctx.dev newBufferWithLength:(size_t)M * Nq * 2u options:MTLResourceStorageModeShared];
+                        LinP lp{M, Nq, K, gs, sp, st};
+                        RedP rp{M * Nq, st, sp, 0u};
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:(sg16 ? p_lin16 : p_lin8)];
+                        [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:fq offset:0 atIndex:1]; [enc setBuffer:sq offset:0 atIndex:2];
+                        [enc setBuffer:by offset:0 atIndex:3]; [enc setBuffer:bpart offset:0 atIndex:4]; [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((Nq + 31u) / 32u, 1, sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:p_red];
+                        [enc setBuffer:bpart offset:0 atIndex:0]; [enc setBuffer:by offset:0 atIndex:1]; [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(((M * Nq + 3u) / 4u + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        EXPECT_TRUE(rel_l2_bf16(x, rwq, (const uint16_t*)by.contents, M, Nq, K) < 0.005);
+                    }
+                    // qkvg_v2: (0) full QKVG, (1) DF2 QKV (Ng=0), (2) DF2 KV (Nq=0,Ng=0)
+                    for (int mode = 0; mode < 3; ++mode) {
+                        uint32_t mq = (mode == 2) ? 0u : Nq;
+                        uint32_t mg = (mode == 0) ? Ng : 0u;
+                        uint32_t sp = 3u;
+                        uint32_t stq = (M * mq + 3u) & ~3u, stk = (M * Nk + 3u) & ~3u, stv = (M * Nv + 3u) & ~3u, stg = (M * mg + 3u) & ~3u;
+                        uint32_t oq = 0u, ok = sp * stq, ov = ok + sp * stk, og = ov + sp * stv;
+                        id<MTLBuffer> yq = [g_ctx.dev newBufferWithLength:std::max<size_t>(16, (size_t)M * Nq * 2u) options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> yk = [g_ctx.dev newBufferWithLength:(size_t)M * Nk * 2u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> yv = [g_ctx.dev newBufferWithLength:(size_t)M * Nv * 2u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> yg = [g_ctx.dev newBufferWithLength:std::max<size_t>(16, (size_t)M * Ng * 2u) options:MTLResourceStorageModeShared];
+                        QkvgP qp{M, K, mq, Nk, Nv, mg, gs, gs, gs, gs, sp, 0u, stq, stk, stv, stg, oq, ok, ov, og};
+                        uint32_t tgs = ((mq + 31u) / 32u) + ((Nk + 31u) / 32u) + ((Nv + 31u) / 32u) + ((mg + 31u) / 32u);
+                        uint32_t tot_n4 = ((M * mq + 3u) >> 2u) + ((M * Nk + 3u) >> 2u) + ((M * Nv + 3u) >> 2u) + ((M * mg + 3u) >> 2u);
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:(sg16 ? p_qkv16 : p_qkv8)];
+                        [enc setBuffer:bx offset:0 atIndex:0];
+                        [enc setBuffer:fq offset:0 atIndex:1]; [enc setBuffer:sq offset:0 atIndex:2];
+                        [enc setBuffer:fk offset:0 atIndex:3]; [enc setBuffer:sk offset:0 atIndex:4];
+                        [enc setBuffer:fv offset:0 atIndex:5]; [enc setBuffer:sv offset:0 atIndex:6];
+                        [enc setBuffer:fg offset:0 atIndex:7]; [enc setBuffer:sg offset:0 atIndex:8];
+                        [enc setBuffer:yq offset:0 atIndex:9]; [enc setBuffer:yk offset:0 atIndex:10];
+                        [enc setBuffer:yv offset:0 atIndex:11]; [enc setBuffer:yg offset:0 atIndex:12];
+                        [enc setBuffer:bpart offset:0 atIndex:13]; [enc setBytes:&qp length:sizeof(qp) atIndex:14];
+                        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:p_qred];
+                        [enc setBuffer:bpart offset:0 atIndex:0];
+                        [enc setBuffer:yq offset:0 atIndex:1]; [enc setBuffer:yk offset:0 atIndex:2];
+                        [enc setBuffer:yv offset:0 atIndex:3]; [enc setBuffer:yg offset:0 atIndex:4];
+                        [enc setBytes:&qp length:sizeof(qp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake((tot_n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        if (mq > 0u) EXPECT_TRUE(rel_l2_bf16(x, rwq, (const uint16_t*)yq.contents, M, mq, K) < 0.005);
+                        EXPECT_TRUE(rel_l2_bf16(x, rwk, (const uint16_t*)yk.contents, M, Nk, K) < 0.005);
+                        EXPECT_TRUE(rel_l2_bf16(x, rwv, (const uint16_t*)yv.contents, M, Nv, K) < 0.005);
+                        if (mg > 0u) EXPECT_TRUE(rel_l2_bf16(x, rwg, (const uint16_t*)yg.contents, M, mg, K) < 0.005);
+                    }
+                    // gate_up_v2 splits=2 + fused SwiGLU
+                    {
+                        uint32_t sp = 2u, hst = (M * Ng + 3u) & ~3u;
+                        id<MTLBuffer> by = [g_ctx.dev newBufferWithLength:(size_t)M * Ng * 2u options:MTLResourceStorageModeShared];
+                        GuP gp{M, Ng, K, gs, gs, sp, hst, 2u * hst};
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:(sg16 ? p_gu16 : p_gu8)];
+                        [enc setBuffer:bx offset:0 atIndex:0];
+                        [enc setBuffer:fg offset:0 atIndex:1]; [enc setBuffer:sg offset:0 atIndex:2];
+                        [enc setBuffer:fu offset:0 atIndex:3]; [enc setBuffer:su offset:0 atIndex:4];
+                        [enc setBuffer:by offset:0 atIndex:5]; [enc setBuffer:bpart offset:0 atIndex:6];
+                        [enc setBytes:&gp length:sizeof(gp) atIndex:7];
+                        [enc dispatchThreadgroups:MTLSizeMake((Ng + 31u) / 32u, 1, sp) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:p_gred];
+                        [enc setBuffer:bpart offset:0 atIndex:0]; [enc setBuffer:by offset:0 atIndex:1]; [enc setBytes:&gp length:sizeof(gp) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake(((M * Ng + 3u) / 4u + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        double e2 = 0.0, r2 = 0.0;
+                        const uint16_t* gy = (const uint16_t*)by.contents;
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t n = 0; n < Ng; ++n) {
+                                double ga = 0.0, ua = 0.0;
+                                for (uint32_t k = 0; k < K; ++k) {
+                                    double xv = (double)bf16_to_f32(x[(size_t)m * K + k]);
+                                    ga += xv * rwg[(size_t)n * K + k]; ua += xv * rwu[(size_t)n * K + k];
+                                }
+                                double ref = (ga / (1.0 + std::exp(-ga))) * ua;
+                                double gv = (double)bf16_to_f32(gy[(size_t)m * Ng + n]);
+                                EXPECT_TRUE(std::isfinite(gv));
+                                double d = gv - ref; e2 += d * d; r2 += ref * ref;
+                            }
+                        }
+                        EXPECT_TRUE(std::sqrt(e2 / std::max(r2, 1e-30)) < 0.005);
+                    }
+                    // lm_head_v2 with softcap
+                    {
+                        float om = 0.196f, sc = 20.0f;
+                        id<MTLBuffer> bl = [g_ctx.dev newBufferWithLength:(size_t)M * V * sizeof(float) options:MTLResourceStorageModeShared];
+                        LmP lp{M, V, K, gs, om, sc};
+                        id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        [enc setComputePipelineState:(sg16 ? p_lm16 : p_lm8)];
+                        [enc setBuffer:bx offset:0 atIndex:0]; [enc setBuffer:flm offset:0 atIndex:1]; [enc setBuffer:slm offset:0 atIndex:2];
+                        [enc setBuffer:bl offset:0 atIndex:3]; [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake((V + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        double e2 = 0.0, r2 = 0.0;
+                        const float* gl = (const float*)bl.contents;
+                        for (uint32_t m = 0; m < M; ++m) {
+                            for (uint32_t v = 0; v < V; ++v) {
+                                double acc = 0.0;
+                                for (uint32_t k = 0; k < K; ++k) acc += (double)bf16_to_f32(x[(size_t)m * K + k]) * rwlm[(size_t)v * K + k];
+                                double ref = (double)sc * std::tanh(acc * (double)(om / sc));
+                                double gv = (double)gl[(size_t)m * V + v];
+                                EXPECT_TRUE(std::isfinite(gv));
+                                double d = gv - ref; e2 += d * d; r2 += ref * ref;
+                            }
+                        }
+                        EXPECT_TRUE(std::sqrt(e2 / std::max(r2, 1e-30)) < 0.005);
+                    }
+                }
+            }
+
+            // 4. Synthetic end-to-end Target + DF2 speculative decode (k=7 & k=15, NVFP4 & INT4)
+            auto tmp = fs::temp_directory_path() / ("wg_e19_v2_" + std::to_string((long)getpid()));
+            struct Guard { fs::path p; ~Guard() { std::error_code ec; fs::remove_all(p, ec); } } guard{tmp};
+            const int sV = 256, sD = 256, sI = 512, sHq = 32, sHkv = 2, sHD = 128;
+            for (bool is_i4 : {false, true}) {
+                fs::path base = tmp / (is_i4 ? "i4_base" : "fp4_base");
+                fs::path df2d = tmp / (is_i4 ? "i4_df2" : "fp4_df2");
+                fs::create_directories(base); fs::create_directories(df2d);
+                auto write_st = [&](const fs::path& dir, const std::string& cfg_json, auto&& pop) {
+                    std::ofstream(dir / "config.json") << cfg_json;
+                    std::vector<uint8_t> pay; std::string hdr = "{"; bool first = true;
+                    auto add_t = [&](const std::string& name, const std::string& dt, const std::vector<int>& sh, const void* ptr, size_t nb) {
+                        while (pay.size() & 15u) pay.push_back(0u);
+                        size_t st = pay.size(); pay.insert(pay.end(), (const uint8_t*)ptr, (const uint8_t*)ptr + nb);
+                        if (!first) hdr += ','; first = false;
+                        hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                        for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(sh[i]); }
+                        hdr += "],\"data_offsets\":[" + std::to_string(st) + "," + std::to_string(st + nb) + "]}";
+                    };
+                    auto ab = [&](const std::string& name, int n, float bias) {
+                        std::vector<uint16_t> w((size_t)n);
+                        for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(bias + 0.04f * std::sin((float)(i + 1) * 0.17f));
+                        add_t(name, "BF16", {n}, w.data(), w.size() * 2u);
+                    };
+                    auto abs = [&](const std::string& name, const std::vector<int>& sh) {
+                        int n = 1; for (int d : sh) n *= d;
+                        std::vector<uint16_t> w((size_t)n);
+                        for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(0.03f * std::cos((float)(i + 1) * 0.11f));
+                        add_t(name, "BF16", sh, w.data(), w.size() * 2u);
+                    };
+                    auto aq = [&](const std::string& pref, int N, int K2) {
+                        std::vector<uint8_t> pk((size_t)N * (K2 / 2));
+                        for (auto& b : pk) b = (uint8_t)bdist(rng);
+                        if (is_i4) {
+                            std::vector<uint16_t> sc((size_t)N * (K2 / 256)), off((size_t)N * (K2 / 256));
+                            for (size_t i = 0; i < sc.size(); ++i) { sc[i] = f32_to_f16(sc_dist(rng)); off[i] = f32_to_f16(off_dist(rng)); }
+                            add_t(pref + ".weight_packed", "U8", {N, K2 / 2}, pk.data(), pk.size());
+                            add_t(pref + ".weight_scale", "F16", {N, K2 / 256}, sc.data(), sc.size() * 2u);
+                            add_t(pref + ".weight_offset", "F16", {N, K2 / 256}, off.data(), off.size() * 2u);
+                        } else {
+                            std::vector<uint8_t> sc((size_t)N * (K2 / 16));
+                            for (auto& b : sc) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                            float g = 0.05f;
+                            add_t(pref + ".weight", "U8", {N, K2 / 2}, pk.data(), pk.size());
+                            add_t(pref + ".weight_scale", "F8_E4M3", {N, K2 / 16}, sc.data(), sc.size());
+                            add_t(pref + ".weight_scale_2", "F32", {1}, &g, 4u);
+                        }
+                    };
+                    pop(ab, abs, aq);
+                    hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                    uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+                };
+                write_st(base,
+                    R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})",
+                    [&](auto& ab, auto&, auto& aq) {
+                        aq("model.language_model.embed_tokens", sV, sD); aq("lm_head", sV, sD); ab("model.language_model.norm.weight", sD, 1.0f);
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "model.language_model.layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 0.0f);
+                            ab(lp + ".pre_feedforward_layernorm.weight", sD, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", sD, 0.0f);
+                            aq(lp + ".self_attn.q_proj", sHq * sHD, sD); aq(lp + ".self_attn.k_proj", sHkv * sHD, sD);
+                            aq(lp + ".self_attn.v_proj", sHkv * sHD, sD); aq(lp + ".self_attn.gate_proj", sHq * sHD, sD);
+                            aq(lp + ".self_attn.o_proj", sD, sHq * sHD);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+                write_st(df2d,
+                    R"({"num_hidden_layers":1,"hidden_size":256,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"intermediate_size":512,"rms_norm_eps":1e-5,"sliding_window":256,"rope_theta":500000.0,"dflash_config":{"block_size":16,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1]}})",
+                    [&](auto& ab, auto& abs, auto& aq) {
+                        aq("fc", sD, sD); ab("hidden_norm.weight", sD, 1.0f); ab("norm.weight", sD, 1.0f);
+                        abs("candidate_selector.hidden_projection.weight", {16, sD});
+                        abs("candidate_selector.predecessor_codebook", {sV, 16});
+                        abs("candidate_selector.successor_codebook", {sV, 16});
+                        std::string lp = "layers.0";
+                        ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 1.0f);
+                        ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                        abs(lp + ".attention_conv.base_kernel", {sD, 4});
+                        abs(lp + ".attention_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                        abs(lp + ".mlp_conv.base_kernel", {sD, 4});
+                        abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                        aq(lp + ".self_attn.q_proj", 512, sD); aq(lp + ".self_attn.k_proj", 256, sD);
+                        aq(lp + ".self_attn.v_proj", 256, sD); aq(lp + ".self_attn.o_proj", sD, 512);
+                        aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                    });
+
+                for (int dk : {7, 15}) {
+                    std::vector<int32_t> prompt = {2, 5, 9, 13, 17, 21, 25, 29};
+                    auto run_v2 = [&](const char* v2_val, ink::mg_test_internal::DispatchSnapshot& ds,
+                                      ink::mg_test_internal::E7TraceSnapshot& es,
+                                      std::vector<int32_t>& drafts_out, std::vector<int32_t>& v_out) {
+                        EnvGuard eg_v2("WARPGRID_MG_VERIFY_V2", v2_val);
+                        EnvGuard eg_i4("WARPGRID_MG_INT4_FAST", is_i4 ? "on" : "off");
+                        EnvGuard eg_g("WARPGRID_MG_GPU_DF2_VERIFY", "off");
+                        ink::MuseGlimmerModel m;
+                        m.enable_prefix_snapshots = false;
+                        m.dflash2_dir = df2d.string();
+                        m.draft_k = dk;
+                        m.load(base.string(), 2048, 512, 1);
+                        EXPECT_TRUE(m.startup_diagnostics().verify_v2 == v2_val);
+                        ink::mg_test_internal::begin_silent_trace(m);
+                        m.forward_kv_only(prompt.data(), (int)prompt.size(), 0, 0);
+                        m.commit_dspark_context((int)prompt.size(), 0, 0, 0);
+                        drafts_out.assign((size_t)dk, 0);
+                        m.draft_tokens(prompt.back(), (int)prompt.size(), dk, drafts_out.data(), 0);
+                        for (int32_t t : drafts_out) EXPECT_TRUE(t >= 0 && t < sV);
+                        std::vector<int32_t> vt; vt.push_back(prompt.back());
+                        for (int32_t t : drafts_out) vt.push_back(t);
+                        v_out.assign(vt.size(), -1);
+                        m.forward_verify_greedy(vt.data(), (int)vt.size(), (int)prompt.size(), v_out.data(), 0);
+                        for (int32_t t : v_out) EXPECT_TRUE(t >= 0 && t < sV);
+                        ds = ink::mg_test_internal::read_trace(m);
+                        es = ink::mg_test_internal::read_e7_trace(m);
+                    };
+                    ink::mg_test_internal::DispatchSnapshot ds_off, ds_on;
+                    ink::mg_test_internal::E7TraceSnapshot es_off, es_on;
+                    std::vector<int32_t> d_off, d_on, v_off, v_on;
+                    run_v2("off", ds_off, es_off, d_off, v_off);
+                    run_v2("on", ds_on, es_on, d_on, v_on);
+                    EXPECT_TRUE(ds_off.linear_by_path[12] + ds_off.linear_by_path[13] + ds_off.linear_by_path[14] + ds_off.linear_by_path[15] == 0u);
+                    EXPECT_TRUE(es_off.df2_qkv_v2 == 0u && es_off.df2_gate_up_v2 == 0u && es_off.df2_qk_rope_fused == 0u);
+                    EXPECT_TRUE(es_off.qkvg_v2_sg8 == 0u && es_off.qkvg_v2_sg16 == 0u && es_off.lm_head_v2_sg8 == 0u && es_off.lm_head_v2_sg16 == 0u);
+                    EXPECT_TRUE(ds_on.linear_by_path[12] + ds_on.linear_by_path[13] + ds_on.linear_by_path[14] + ds_on.linear_by_path[15] > 0u);
+                    EXPECT_TRUE(es_on.df2_qkv_v2 > 0u && es_on.df2_gate_up_v2 > 0u && es_on.df2_qk_rope_fused > 0u);
+                    if (dk == 7) EXPECT_TRUE(es_on.qkvg_v2_sg8 > 0u && es_on.lm_head_v2_sg8 > 0u);
+                    else EXPECT_TRUE(es_on.qkvg_v2_sg16 > 0u && es_on.gate_up_v2_sg16 > 0u && es_on.lm_head_v2_sg16 > 0u);
+                }
             }
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);

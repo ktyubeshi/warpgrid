@@ -3053,6 +3053,7 @@ int main(int argc, char** argv) {
                    << ",\"resident_bf16\":\"" << wg_json_escape(sd.resident_bf16) << "\""
                    << ",\"quant_format\":\"" << wg_json_escape(sd.quant_format) << "\""
                    << ",\"int4_fast\":\"" << wg_json_escape(sd.int4_fast) << "\""
+                   << ",\"verify_v2\":\"" << wg_json_escape(sd.verify_v2) << "\""
                    << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
                    << ",\"max_seq_len\":" << mgmodel.max_seq_len
                    << ",\"max_chunk\":" << mgmodel.max_batch_tokens
