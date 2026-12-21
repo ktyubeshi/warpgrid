@@ -1535,18 +1535,18 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
         p.int4_fast_enabled = in.is_int4;
         p.verify_v2_min_m = in.is_int4 ? 9u : 4u;
         p.df2_fusion_enabled = true;
-        p.df2_fused_linear_enabled = false;
+        p.df2_fused_linear_enabled = true;
         p.packed_unpack_enabled = in.is_int4;
         p.lm_head_bn64_enabled = false;
         p.gqa_balanced_split_enabled = false;
-        p.df2_attn_gqa_kind = 0;
-        p.df2_attn_gqa_enabled = false;
+        p.df2_attn_gqa_kind = 2;
+        p.df2_attn_gqa_enabled = true;
         p.attn_t1_gqa_enabled = false;
         p.prefers_fixed_spec_k = true;
         if (p.profile_effective == MgOptProfile::M3UltraFast) {
             p.verify_v2_min_m = 4u;
             p.gqa_balanced_split_enabled = true;
-            p.df2_attn_gqa_kind = 1;
+            p.df2_attn_gqa_kind = 2;
             p.df2_attn_gqa_enabled = true;
             p.attn_t1_gqa_enabled = true;
         }

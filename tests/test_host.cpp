@@ -27767,7 +27767,9 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!p_fp4.packed_unpack_enabled);
         EXPECT_TRUE(!p_fp4.lm_head_bn64_enabled);
         EXPECT_TRUE(!p_fp4.gqa_balanced_split_enabled);
-        EXPECT_TRUE(!p_fp4.df2_attn_gqa_enabled);
+        EXPECT_EQ(p_fp4.df2_attn_gqa_kind, 2);
+        EXPECT_TRUE(p_fp4.df2_attn_gqa_enabled);
+        EXPECT_TRUE(p_fp4.df2_fused_linear_enabled);
         EXPECT_TRUE(!p_fp4.attn_t1_gqa_enabled);
         EXPECT_TRUE(p_fp4.prefers_fixed_spec_k);
 
@@ -28235,14 +28237,21 @@ int main(int argc, char** argv) {
         in.num_layers = 52u; in.D = 6656u; in.I = 19968u;
         in.Hq = 32u; in.Hkv = 2u; in.HD = 128u;
         auto p0 = ink::muse_glimmer_resolve_exec_profile(in);
-        EXPECT_EQ(p0.df2_attn_gqa_kind, 0);
-        EXPECT_TRUE(!p0.df2_attn_gqa_enabled);
-        EXPECT_TRUE(!p0.df2_fused_linear_enabled);
+        EXPECT_EQ(p0.df2_attn_gqa_kind, 2);
+        EXPECT_TRUE(p0.df2_attn_gqa_enabled);
+        EXPECT_TRUE(p0.df2_fused_linear_enabled);
 
-        in.df2_attn_gqa_mode = 2;
+        in.df2_attn_gqa_mode = 0;
+        in.df2_fused_linear_mode = 0;
+        auto p_off = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_EQ(p_off.df2_attn_gqa_kind, 0);
+        EXPECT_TRUE(!p_off.df2_attn_gqa_enabled);
+        EXPECT_TRUE(!p_off.df2_fused_linear_enabled);
+
+        in.df2_attn_gqa_mode = 1;
         in.df2_fused_linear_mode = 1;
         auto p1 = ink::muse_glimmer_resolve_exec_profile(in);
-        EXPECT_EQ(p1.df2_attn_gqa_kind, 2);
+        EXPECT_EQ(p1.df2_attn_gqa_kind, 1);
         EXPECT_TRUE(p1.df2_attn_gqa_enabled);
         EXPECT_TRUE(p1.df2_fused_linear_enabled);
         EXPECT_EQ(p1.verify_v2_min_m, 9u);
@@ -28250,7 +28259,7 @@ int main(int argc, char** argv) {
         in.profile_req = ink::MgOptProfile::M3UltraFast;
         in.df2_attn_gqa_mode = -1;
         auto pf = ink::muse_glimmer_resolve_exec_profile(in);
-        EXPECT_EQ(pf.df2_attn_gqa_kind, 1);
+        EXPECT_EQ(pf.df2_attn_gqa_kind, 2);
         EXPECT_TRUE(pf.df2_attn_gqa_enabled);
     });
     if (g_matched == 0) {

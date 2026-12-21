@@ -20120,6 +20120,7 @@ int main() {
                     EXPECT_TRUE(sd.int4_fast == (is_i4 ? "on" : "off"));
                     EXPECT_TRUE(sd.verify_v2 == (is_i4 ? "sg16" : "on"));
                     EXPECT_TRUE(sd.df2_fusion == "on");
+                    EXPECT_TRUE(sd.df2_attn_gqa == "f32");
                     EXPECT_TRUE(sd.packed_unpack == (is_i4 ? "on" : "off"));
                     EXPECT_TRUE(m.prefers_fixed_spec_k());
 
@@ -20135,18 +20136,20 @@ int main() {
                     auto es7 = ink::mg_test_internal::read_e7_trace(m);
                     EXPECT_TRUE(es7.df2_chained_round_calls == 1u);
                     if (is_i4) {
+                        // DF2 B=8 uses decoupled v2_sg8 linear/QKV/GateUp/QKRoPE + f32 GQA attn,
+                        // while Target M=8 stays on v1 sg8 (verify_v2_min_m == 9).
                         EXPECT_TRUE(ds7.linear_by_path[12] + ds7.linear_by_path[13] +
-                                    ds7.linear_by_path[14] + ds7.linear_by_path[15] == 0u);
+                                    ds7.linear_by_path[14] + ds7.linear_by_path[15] > 0u);
                         EXPECT_TRUE(es7.qkvg_v2_sg8 == 0u && es7.qkvg_v2_sg16 == 0u &&
                                     es7.gate_up_v2_sg8 == 0u && es7.gate_up_v2_sg16 == 0u &&
-                                    es7.lm_head_v2_sg8 == 0u && es7.lm_head_v2_sg16 == 0u &&
-                                    es7.df2_qkv_v2 == 0u && es7.df2_gate_up_v2 == 0u &&
-                                    es7.df2_qk_rope_fused == 0u);
+                                    es7.lm_head_v2_sg8 == 0u && es7.lm_head_v2_sg16 == 0u);
+                        EXPECT_TRUE(es7.df2_qkv_v2 > 0u && es7.df2_gate_up_v2 > 0u &&
+                                    es7.df2_qk_rope_fused > 0u && es7.df2_attn_gqa_calls > 0u);
                         EXPECT_TRUE(ds7.linear_by_path[7] + ds7.linear_by_path[8] > 0u);
                     } else {
                         EXPECT_TRUE(es7.qkvg_v2_sg8 > 0u && es7.lm_head_v2_sg8 > 0u &&
                                     es7.df2_qkv_v2 > 0u && es7.df2_gate_up_v2 > 0u &&
-                                    es7.df2_qk_rope_fused > 0u);
+                                    es7.df2_qk_rope_fused > 0u && es7.df2_attn_gqa_calls > 0u);
                     }
 
                     // k=15 (M=16) -> both formats use v2_sg16
@@ -20175,6 +20178,7 @@ int main() {
                     EXPECT_TRUE(sd.verify_v2 == "off");
                     EXPECT_TRUE(sd.gate_up_sg8 == "1p");
                     EXPECT_TRUE(sd.df2_fusion == "on");
+                    EXPECT_TRUE(sd.df2_attn_gqa == "f32");
                     EXPECT_TRUE(sd.packed_unpack == (is_i4 ? "on" : "off"));
                 }
 
@@ -20189,6 +20193,7 @@ int main() {
                     EXPECT_TRUE(sd.opt_profile == "legacy");
                     EXPECT_TRUE(sd.fallback_reason == "profile_non_metal4");
                     EXPECT_TRUE(sd.df2_fusion == "off");
+                    EXPECT_TRUE(sd.df2_attn_gqa == "off");
                     EXPECT_TRUE(sd.packed_unpack == "off");
                     std::vector<int32_t> toks = {1, 3, 5, 7};
                     std::vector<float> logits;
