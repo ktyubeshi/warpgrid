@@ -48,6 +48,7 @@ public:
         std::string attn_split_kv;
         std::string gqa_attn;
         std::string gqa_balanced_split;
+        std::string attn_t1_gqa;
         std::string df2_attn_gqa;
         std::string sg8_verify;
         std::string gate_up_sg8;
@@ -72,6 +73,7 @@ public:
         uint64_t gqa_balanced_split_calls = 0;
         uint64_t attn_decode_legacy = 0;
         uint64_t attn_decode_splitkv = 0;
+        uint64_t attn_t1_gqa_calls = 0;
         uint64_t attn_prefill_legacy = 0;
         uint64_t target_lm_head_calls = 0;
         uint64_t kv_only_chunks = 0;

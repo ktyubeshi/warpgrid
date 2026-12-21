@@ -330,6 +330,23 @@ inline uint32_t resolve_mg_df2_attn_gqa_splits(uint32_t anchor_pos, uint32_t B, 
     return (sp < n_tiles) ? sp : n_tiles;
 }
 
+inline MgEnvParseResult parse_mg_attn_t1_gqa_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline bool resolve_mg_attn_t1_gqa_enabled(int mode) {
+    return mode == 1;
+}
+
+inline uint32_t resolve_mg_attn_t1_gqa_splits(uint32_t eff_kv, uint32_t max_records_per_head) {
+    if (eff_kv < 256u || max_records_per_head < 2u) return 0u;
+    uint32_t sp = (eff_kv < 1024u) ? 16u : (eff_kv < 2048u) ? 32u : 64u;
+    uint32_t max_by_kv = (eff_kv + 31u) / 32u;
+    if (sp > max_by_kv) sp = max_by_kv;
+    if (sp > max_records_per_head) sp = max_records_per_head;
+    return (sp >= 2u) ? sp : 0u;
+}
+
 inline MgEnvParseResult parse_mg_prefix_blit_coalesce_env(const char* raw) {
     return muse_glimmer_parse_gqa_attn_env(raw);
 }

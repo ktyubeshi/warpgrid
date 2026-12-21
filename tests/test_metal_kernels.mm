@@ -71,6 +71,7 @@ struct E7TraceSnapshot {
     uint64_t df2_chained_round_calls = 0;
     uint64_t df2_attn_gqa_calls = 0;
     uint64_t df2_attn_legacy_calls = 0;
+    uint64_t attn_t1_gqa_calls = 0;
     double gpu_cb_ms = 0.0;
     uint64_t attn_fallback_counts[16] = {};
     uint64_t gate_up_sg8_variant_calls[6] = {};
@@ -122,6 +123,11 @@ void run_df2_block_attn_probe(MuseGlimmerModel& m, uint32_t anchor_pos, uint32_t
                               const uint16_t* h_q_blk, const uint16_t* h_k_blk, const uint16_t* h_v_blk,
                               const uint16_t* h_k_cache, const uint16_t* h_v_cache,
                               uint16_t* h_out, uint32_t guard_elems, uint16_t canary);
+void run_attn_t1_gqa16_probe(MuseGlimmerModel& m, uint32_t start_pos, uint32_t kv_cap,
+                             uint32_t sliding_window, uint32_t slot_id, uint32_t num_splits,
+                             const uint16_t* h_q, const uint16_t* h_gate,
+                             const uint16_t* h_k_cache, const uint16_t* h_v_cache,
+                             uint16_t* h_out, uint32_t guard_elems, uint16_t canary);
 int run_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
                      const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
                      float gscale, uint16_t* h_y, uint32_t guard_elems,
@@ -18740,6 +18746,172 @@ int main() {
             EXPECT_TRUE(g_off == 0u && l_off == 4u);
             EXPECT_TRUE(g_on == 4u && l_on == 0u);
             EXPECT_TRUE(t_off == t_on);
+        });
+        run_test("muse_glimmer_metal_e10b_t1_gqa16", []() {
+            namespace fs = std::filesystem;
+            struct EnvGuard {
+                const char* key; std::string old_val; bool had_old = false;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* o = std::getenv(k)) { had_old = true; old_val = o; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            EXPECT_TRUE(ink::parse_mg_attn_t1_gqa_env("auto").mode == -1);
+            EXPECT_TRUE(ink::parse_mg_attn_t1_gqa_env("off").mode == 0);
+            EXPECT_TRUE(ink::parse_mg_attn_t1_gqa_env("on").mode == 1);
+            EXPECT_TRUE(!ink::parse_mg_attn_t1_gqa_env("bad").valid);
+            EXPECT_TRUE(ink::resolve_mg_attn_t1_gqa_splits(255u, 64u) == 0u);
+            EXPECT_TRUE(ink::resolve_mg_attn_t1_gqa_splits(256u, 64u) == 8u);
+            EXPECT_TRUE(ink::resolve_mg_attn_t1_gqa_splits(512u, 64u) == 16u);
+            EXPECT_TRUE(ink::resolve_mg_attn_t1_gqa_splits(1024u, 64u) == 32u);
+            EXPECT_TRUE(ink::resolve_mg_attn_t1_gqa_splits(2048u, 64u) == 64u);
+            EXPECT_TRUE(ink::resolve_mg_attn_t1_gqa_splits(4096u, 32u) == 32u);
+
+            auto tmp = fs::temp_directory_path() / ("wg_e10b_" + std::to_string((long)getpid()));
+            struct Guard { fs::path p; ~Guard() { std::error_code ec; fs::remove_all(p, ec); } } guard{tmp};
+            fs::create_directories(tmp);
+            std::mt19937 rng(102030u);
+            std::uniform_int_distribution<int> bdist(0, 255);
+            const int V = 256, D = 128, I = 256, Hq = 32, Hkv = 2, HD = 128;
+            {
+                std::ofstream(tmp / "config.json") <<
+                    R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":2048,"max_position_embeddings":4096,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})";
+                std::vector<uint8_t> pay; std::string hdr = "{"; bool first = true;
+                auto add_t = [&](const std::string& name, const std::string& dt, const std::vector<int>& sh, const void* ptr, size_t nb) {
+                    while (pay.size() & 15u) pay.push_back(0u);
+                    size_t st = pay.size(); pay.insert(pay.end(), (const uint8_t*)ptr, (const uint8_t*)ptr + nb);
+                    if (!first) hdr += ','; first = false;
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                    for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ','; hdr += std::to_string(sh[i]); }
+                    hdr += "],\"data_offsets\":[" + std::to_string(st) + "," + std::to_string(st + nb) + "]}";
+                };
+                auto ab = [&](const std::string& name, int n, float bias) {
+                    std::vector<uint16_t> w((size_t)n);
+                    for (int i = 0; i < n; ++i) w[(size_t)i] = f32_to_bf16(bias + 0.04f * std::sin((float)(i + 1) * 0.17f));
+                    add_t(name, "BF16", {n}, w.data(), w.size() * 2u);
+                };
+                auto af = [&](const std::string& pref, int N, int K) {
+                    std::vector<uint8_t> f((size_t)N * (K / 2)), s((size_t)N * (K / 16));
+                    for (auto& b : f) b = (uint8_t)bdist(rng); for (auto& b : s) b = (uint8_t)(0x28u + (bdist(rng) % 0x18u));
+                    float gs = 0.05f;
+                    add_t(pref + ".weight", "U8", {N, K / 2}, f.data(), f.size());
+                    add_t(pref + ".weight_scale", "F8_E4M3", {N, K / 16}, s.data(), s.size());
+                    add_t(pref + ".weight_scale_2", "F32", {1}, &gs, 4u);
+                };
+                af("model.language_model.embed_tokens", V, D); af("lm_head", V, D); ab("model.language_model.norm.weight", D, 1.0f);
+                for (int l = 0; l < 2; ++l) {
+                    std::string lp = "model.language_model.layers." + std::to_string(l);
+                    ab(lp + ".input_layernorm.weight", D, 1.0f); ab(lp + ".post_attention_layernorm.weight", D, 0.0f);
+                    ab(lp + ".pre_feedforward_layernorm.weight", D, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", D, 0.0f);
+                    af(lp + ".self_attn.q_proj", Hq * HD, D); af(lp + ".self_attn.k_proj", Hkv * HD, D);
+                    af(lp + ".self_attn.v_proj", Hkv * HD, D); af(lp + ".self_attn.gate_proj", Hq * HD, D);
+                    af(lp + ".self_attn.o_proj", D, Hq * HD);
+                    af(lp + ".mlp.gate_proj", I, D); af(lp + ".mlp.up_proj", I, D); af(lp + ".mlp.down_proj", D, I);
+                }
+                hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                std::ofstream sf(tmp / "model.safetensors", std::ios::binary);
+                uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+            }
+
+            // 1. Direct kernel probe across global and local SWA with slot_id=1
+            {
+                EnvGuard eg("WARPGRID_MG_ATTN_T1_GQA", "on");
+                ink::MuseGlimmerModel m;
+                m.enable_prefix_snapshots = false;
+                m.load(tmp.string(), 4096, 512, 2);
+                const uint32_t uHq = 32u, uHkv = 2u, uHD = 128u, cap_g = 4096u, cap_s = 2048u;
+                const uint32_t guard_n = 128u;
+                const uint16_t canary = 0x5AA5u;
+                std::normal_distribution<float> nd(0.0f, 0.35f);
+                std::vector<uint16_t> q(uHq * uHD), gate(uHq * uHD);
+                std::vector<uint16_t> kc_g((size_t)2u * cap_g * uHkv * uHD), vc_g((size_t)2u * cap_g * uHkv * uHD);
+                for (auto& x : q) x = f32_to_bf16(nd(rng));
+                for (auto& x : gate) x = f32_to_bf16(nd(rng));
+                for (auto& x : kc_g) x = f32_to_bf16(nd(rng));
+                for (auto& x : vc_g) x = f32_to_bf16(nd(rng));
+                const double scale = 1.0 / std::sqrt((double)uHD);
+                for (uint32_t sw : {0u, 2048u}) {
+                    uint32_t cap = (sw == 0u) ? cap_g : cap_s;
+                    const size_t slot_stride = (size_t)cap * uHkv * uHD;
+                    for (uint32_t pos : {126u, 127u, 254u, 255u, 1022u, 1023u, 2046u, 2047u, 2048u, 4095u}) {
+                        uint32_t k_start = (sw > 0u && pos >= sw) ? (pos - sw + 1u) : 0u;
+                        uint32_t k_end = pos + 1u;
+                        uint32_t kv_len = k_end - k_start;
+                        std::vector<double> ref(uHq * uHD, 0.0);
+                        for (uint32_t h = 0u; h < uHq; ++h) {
+                            uint32_t kh = h / 16u;
+                            std::vector<double> sc(kv_len);
+                            double ms = -1e300;
+                            for (uint32_t i = 0u; i < kv_len; ++i) {
+                                uint32_t sl = (k_start + i) % cap;
+                                const uint16_t* kp = kc_g.data() + slot_stride + ((size_t)sl * uHkv + kh) * uHD;
+                                const uint16_t* qp = q.data() + (size_t)h * uHD;
+                                double d = 0.0;
+                                for (uint32_t c = 0u; c < uHD; ++c) d += (double)bf16_to_f32(qp[c]) * (double)bf16_to_f32(kp[c]);
+                                d *= scale; sc[i] = d; if (d > ms) ms = d;
+                            }
+                            double lv = 0.0;
+                            std::vector<double> acc(uHD, 0.0);
+                            for (uint32_t i = 0u; i < kv_len; ++i) {
+                                double pr = std::exp(sc[i] - ms); lv += pr;
+                                uint32_t sl = (k_start + i) % cap;
+                                const uint16_t* vp = vc_g.data() + slot_stride + ((size_t)sl * uHkv + kh) * uHD;
+                                for (uint32_t c = 0u; c < uHD; ++c) acc[c] += pr * (double)bf16_to_f32(vp[c]);
+                            }
+                            for (uint32_t c = 0u; c < uHD; ++c) {
+                                double g = (double)bf16_to_f32(gate[(size_t)h * uHD + c]);
+                                double sig = 1.0 / (1.0 + std::exp(-g));
+                                ref[(size_t)h * uHD + c] = (acc[c] / lv) * sig;
+                            }
+                        }
+                        for (uint32_t sp : {2u, 16u, 32u, 64u}) {
+                            std::vector<uint16_t> out(uHq * uHD + guard_n, 0);
+                            ink::mg_test_internal::run_attn_t1_gqa16_probe(
+                                m, pos, cap, sw, 1u, sp, q.data(), gate.data(),
+                                kc_g.data(), vc_g.data(), out.data(), guard_n, canary);
+                            double err2 = 0.0, ref2 = 0.0;
+                            for (size_t i = 0; i < (size_t)uHq * uHD; ++i) {
+                                double gv = (double)bf16_to_f32(out[i]);
+                                EXPECT_TRUE(std::isfinite(gv));
+                                double d = gv - ref[i];
+                                err2 += d * d; ref2 += ref[i] * ref[i];
+                            }
+                            for (size_t i = 0; i < guard_n; ++i) EXPECT_TRUE(out[(size_t)uHq * uHD + i] == canary);
+                            double rel = std::sqrt(err2 / std::max(ref2, 1e-30));
+                            EXPECT_TRUE(rel < 0.005);
+                        }
+                    }
+                }
+            }
+
+            // 2. End-to-end synthetic T=1 model test at start_pos=300
+            std::vector<int32_t> pfx(300);
+            for (int i = 0; i < 300; ++i) pfx[(size_t)i] = (17 + i * 13) % V;
+            int32_t last_tok = 42;
+            auto run_m = [&](const char* mode, std::vector<float>& logits, uint64_t& t1_calls) {
+                EnvGuard eg("WARPGRID_MG_ATTN_T1_GQA", mode);
+                ink::MuseGlimmerModel m;
+                m.enable_prefix_snapshots = false;
+                m.load(tmp.string(), 4096, 512, 1);
+                m.reset_cache(0);
+                m.forward_kv_only(pfx.data(), (int)pfx.size(), 0, 0);
+                ink::mg_test_internal::begin_silent_trace(m);
+                m.forward_logits(&last_tok, 1, 300, logits, 0);
+                t1_calls = ink::mg_test_internal::read_e7_trace(m).attn_t1_gqa_calls;
+            };
+            std::vector<float> l_off, l_on;
+            uint64_t c_off = 0, c_on = 0;
+            run_m("off", l_off, c_off);
+            run_m("on", l_on, c_on);
+            EXPECT_TRUE(c_off == 0u && c_on == 2u);
+            EXPECT_TRUE(l_off.size() == l_on.size() && !l_off.empty());
+            double e2 = 0.0, r2 = 0.0;
+            for (size_t i = 0; i < l_off.size(); ++i) {
+                double d = (double)l_on[i] - (double)l_off[i];
+                e2 += d * d; r2 += (double)l_off[i] * (double)l_off[i];
+            }
+            EXPECT_TRUE(std::sqrt(e2 / std::max(r2, 1e-30)) < 0.015);
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
         return g_failed == 0 ? 0 : 1;

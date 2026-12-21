@@ -3042,6 +3042,7 @@ int main(int argc, char** argv) {
                    << ",\"attn_split_kv\":\"" << wg_json_escape(sd.attn_split_kv) << "\""
                    << ",\"gqa_attn\":\"" << wg_json_escape(sd.gqa_attn) << "\""
                    << ",\"gqa_balanced_split\":\"" << wg_json_escape(sd.gqa_balanced_split) << "\""
+                   << ",\"attn_t1_gqa\":\"" << wg_json_escape(sd.attn_t1_gqa) << "\""
                    << ",\"df2_attn_gqa\":\"" << wg_json_escape(sd.df2_attn_gqa) << "\""
                    << ",\"sg8_verify\":\"" << wg_json_escape(sd.sg8_verify) << "\""
                    << ",\"gate_up_sg8\":\"" << wg_json_escape(sd.gate_up_sg8) << "\""
@@ -3115,6 +3116,7 @@ int main(int argc, char** argv) {
                    << ",\"gqa_balanced_split_calls\":" << d.gqa_balanced_split_calls
                    << ",\"attn_decode_legacy\":" << d.attn_decode_legacy
                    << ",\"attn_decode_splitkv\":" << d.attn_decode_splitkv
+                   << ",\"attn_t1_gqa_calls\":" << d.attn_t1_gqa_calls
                    << ",\"attn_prefill_legacy\":" << d.attn_prefill_legacy
                    << ",\"splits_req_min\":" << d.splits_req_min
                    << ",\"splits_req_max\":" << d.splits_req_max

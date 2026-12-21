@@ -3598,6 +3598,100 @@ kernel void mg_attn_gated_decode_reduce(
     reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4((o_all * inv_l) * sig);
 }
 
+// ===== E10b: T=1 Dedicated GQA-16 KV-Sharing Split-KV Decode Attention =====
+kernel void mg_attn_t1_gqa16_splitkv(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* k_cache     [[buffer(1)]],
+    device const bfloat* v_cache     [[buffer(2)]],
+    device float2* part_ml           [[buffer(3)]],
+    device float* part_o             [[buffer(4)]],
+    constant MgAttnSplitKvParams& p  [[buffer(5)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    uint kv_head = tgid.x;
+    uint sp = tgid.z;
+    if (kv_head >= p.Hkv || sp >= p.num_splits || p.num_splits == 0u ||
+        p.T != 1u || p.HD != 128u || p.Hkv == 0u || p.kv_cap == 0u ||
+        (p.Hq % p.Hkv) != 0u || (p.Hq / p.Hkv) != 16u) return;
+
+    uint pos = p.start_pos;
+    uint k_start = (p.sliding_window > 0u && pos >= p.sliding_window) ? (pos - p.sliding_window + 1u) : 0u;
+    uint k_end = pos + 1u;
+    uint kv_len = k_end - k_start;
+    uint ks = k_start + uint((ulong(sp) * ulong(kv_len)) / ulong(p.num_splits));
+    uint ke = k_start + uint((ulong(sp + 1u) * ulong(kv_len)) / ulong(p.num_splits));
+
+    uint h_base = kv_head * 16u + sg_id * 4u;
+    if (ks >= ke) {
+        if (lane == 0u) {
+            for (uint qi = 0u; qi < 4u; ++qi) {
+                ulong pidx = ulong(h_base + qi) * ulong(p.num_splits) + ulong(sp);
+                part_ml[pidx] = float2(-FLT_MAX, 0.0f);
+            }
+        }
+        return;
+    }
+
+    float scale = rsqrt(128.0f);
+    ulong base_slot = ulong(p.slot_id) * p.slot_stride;
+
+    float4 q_reg[4];
+    float m_w[4];
+    float l_w[4];
+    float4 o_reg[4];
+    for (uint qi = 0u; qi < 4u; ++qi) {
+        q_reg[qi] = float4(reinterpret_cast<device const bfloat4*>(q + ulong(h_base + qi) * 128ul)[lane]);
+        m_w[qi] = -FLT_MAX;
+        l_w[qi] = 0.0f;
+        o_reg[qi] = float4(0.0f);
+    }
+
+    threadgroup bfloat sK[8 * 128];
+    threadgroup bfloat sV[8 * 128];
+    threadgroup bfloat4* sK4 = reinterpret_cast<threadgroup bfloat4*>(sK);
+    threadgroup bfloat4* sV4 = reinterpret_cast<threadgroup bfloat4*>(sV);
+
+    for (uint k0 = ks; k0 < ke; k0 += 8u) {
+        uint n_kv = min(8u, ke - k0);
+        for (uint pass = 0u; pass < 2u; ++pass) {
+            uint idx = tid + pass * 128u;
+            uint r = idx >> 5u;
+            uint c4 = idx & 31u;
+            if (r < n_kv) {
+                uint slot_k = (k0 + r) % p.kv_cap;
+                ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul;
+                sK4[idx] = reinterpret_cast<device const bfloat4*>(k_cache + off)[c4];
+                sV4[idx] = reinterpret_cast<device const bfloat4*>(v_cache + off)[c4];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint j = 0u; j < n_kv; ++j) {
+            float4 kv = float4(sK4[j * 32u + lane]);
+            float4 vv = float4(sV4[j * 32u + lane]);
+            for (uint qi = 0u; qi < 4u; ++qi) {
+                float dot_v = simd_sum(dot(q_reg[qi], kv)) * scale;
+                float m_new = max(m_w[qi], dot_v);
+                float alpha = (l_w[qi] > 0.0f) ? exp(m_w[qi] - m_new) : 0.0f;
+                float pv = exp(dot_v - m_new);
+                l_w[qi] = l_w[qi] * alpha + pv;
+                o_reg[qi] = fma(float4(pv), vv, o_reg[qi] * alpha);
+                m_w[qi] = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint qi = 0u; qi < 4u; ++qi) {
+        ulong pidx = ulong(h_base + qi) * ulong(p.num_splits) + ulong(sp);
+        if (lane == 0u) part_ml[pidx] = (l_w[qi] > 0.0f) ? float2(m_w[qi], l_w[qi]) : float2(-FLT_MAX, 0.0f);
+        reinterpret_cast<device float4*>(part_o + pidx * 128ul)[lane] = o_reg[qi];
+    }
+}
+
 kernel void mg_attn_gated_batch(
     device const bfloat* q           [[buffer(0)]],
     device const bfloat* gate        [[buffer(1)]],
