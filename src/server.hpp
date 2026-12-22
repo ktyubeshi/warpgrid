@@ -357,7 +357,10 @@ class OpenAIServer : public HttpServerBase {
                     if (w8_res_s.effective == MgW8RouteMode::Cost || w8_res_s.effective == MgW8RouteMode::Adaptive)
                         calibrated = mg_w8_calibrated(model_.startup_diagnostics(), model_.draft_k);
                 }
-                (void)w8_route_s.init(w8_res_s.effective, w8_res_s.max_w, MgDynamicEngramConfig{}, scfg, calibrated);
+                if (!w8_route_s.init(w8_res_s.effective, w8_res_s.max_w, MgDynamicEngramConfig{}, scfg, calibrated)) {
+                    fprintf(stderr, "[warpgrid] CPU history route disabled (%s)\n",
+                            w8_res_s.effective == MgW8RouteMode::Adaptive ? "adaptive_uncalibrated" : "w8_init_failed");
+                }
             }
         }
         (void)eff_mg_spec_policy;

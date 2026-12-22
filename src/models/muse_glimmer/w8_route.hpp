@@ -287,6 +287,10 @@ public:
         adaptive_ = {};
         initialized_ = false;
         if (mode_ == MgW8RouteMode::Off) return true;
+        if (mode_ == MgW8RouteMode::Adaptive && !calibrated_) {
+            mode_ = MgW8RouteMode::Off;
+            return false;
+        }
         MgSuffixConfig sc = suffix_cfg;
         sc.max_width = max_w_;
         suffix_.configure(sc);
@@ -316,7 +320,7 @@ public:
         adaptive_ = {};
         if (!active()) return;
         suffix_.reset(prompt_ids);
-        if (engram_.initialized() && mode_ != MgW8RouteMode::Suffix && mode_ != MgW8RouteMode::Cost && mode_ != MgW8RouteMode::Adaptive) {
+        if (uses_engram()) {
             engram_.build_from_prompt(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
         }
     }
@@ -389,7 +393,7 @@ public:
             if (c.verify_w >= 4) push_or_merge(c);
         }
 
-        if (engram_.initialized() && (mode_ == MgW8RouteMode::Shadow || mode_ == MgW8RouteMode::Hybrid || mode_ == MgW8RouteMode::Engram)) {
+        if (uses_engram()) {
             std::array<MgLookupProposal, kMgEngramMaxConts> eps{};
             const int eng_k = std::min(eff_max_d, kMgLookupMaxCandidate);
             const int ne = engram_.lookup_top3(anchor_tok, eng_k, eps.data(), kMgEngramMaxConts, /*skip_cooldown=*/true);
@@ -513,7 +517,7 @@ public:
             suffix_.tick_dflash_round();
         }
 
-        if (engram_.initialized() && mode_ != MgW8RouteMode::Suffix && mode_ != MgW8RouteMode::Cost && mode_ != MgW8RouteMode::Adaptive) {
+        if (uses_engram()) {
             if (dec.use_cpu_verify && dec.cand.primary_source == MgW8PrimarySource::Engram) {
                 engram_.record_outcome(dec.cand.engram_prop, accepted_m, pos_after_commit);
             }
@@ -530,6 +534,11 @@ private:
     MgW8RouteMode mode_ = MgW8RouteMode::Off;
     int max_w_ = 8;
     bool initialized_ = false;
+    bool uses_engram() const noexcept {
+        return engram_.initialized() && (mode_ == MgW8RouteMode::Shadow ||
+            mode_ == MgW8RouteMode::Hybrid || mode_ == MgW8RouteMode::Engram);
+    }
+
     bool calibrated_ = false;
     MgAdaptiveWidth adaptive_;
     MgSuffixDrafter suffix_;

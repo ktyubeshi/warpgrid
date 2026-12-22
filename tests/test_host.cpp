@@ -29060,6 +29060,10 @@ int main(int argc, char** argv) {
         std::iota(prompt.begin(), prompt.end(), 1);
         for (int i = 1; i < 16; ++i) prompt.push_back(i);
         MgW8RouteController rc;
+        EXPECT_TRUE(!rc.init(MgW8RouteMode::Adaptive, 64, {}, {}, false));
+        EXPECT_TRUE(!rc.active());
+        rc.reset_prompt(prompt);
+        EXPECT_EQ(rc.history_size(), 0);
         EXPECT_TRUE(rc.init(MgW8RouteMode::Adaptive, 64, {}, {}, true));
         auto stop = [](int32_t){ return false; };
         for (int run = 0; run < 2; ++run) {

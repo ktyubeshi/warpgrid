@@ -74,6 +74,14 @@ class TestMgWave5Bench(unittest.TestCase):
         self.assertTrue(check(flags, dict(flags, w8_route_eff="off"), diag, diag))
 
 
+    def test_wave9_adaptive_dispatch(self):
+        flags = {"w8_route_req": "adaptive", "w8_route_eff": "adaptive"}
+        diag = {"w8_suffix_rounds": 1, "w8_engram_rounds": 0, "w8_df2_rounds": 2}
+        check = wb._auto_flag_counter_checks
+        self.assertEqual(check(flags, flags, diag, diag), [])
+        self.assertTrue(check(flags, flags, dict(diag, w8_engram_rounds=1), diag))
+        self.assertTrue(check(flags, dict(flags, w8_route_eff="cost"), diag, diag))
+
     def test_positive_speedup_vs_time_reduction_and_balanced_schedule(self):
         invs, rows = _make_pair(a_dec=100.0, b_dec=80.0, b_prepack_req="sg8_32x64", b_prepack_eff="sg8_32x64", b_counter=52)
         summary, verdicts = wb.evaluate_ab_run(

@@ -3540,7 +3540,8 @@ int main(int argc, char** argv) {
                                             w8_res.effective == ink::MgW8RouteMode::Adaptive) &&
                                            ink::mg_w8_calibrated(mgmodel.startup_diagnostics(), eff_cfg_k))) {
                             w8_eff_str = "off";
-                            w8_reason_str = "w8_init_failed";
+                            w8_reason_str = w8_res.effective == ink::MgW8RouteMode::Adaptive
+                                ? "adaptive_uncalibrated" : "w8_init_failed";
                         }
                     }
                     emit_startup_jsonl(jf, eff_run_id,
