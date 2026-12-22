@@ -441,12 +441,15 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_dequant_qkvg = nil;
     id<MTLComputePipelineState> p_bf16_gemm128 = nil;
     id<MTLComputePipelineState> p_bf16_gemm128_sg8 = nil;
+    id<MTLComputePipelineState> p_bf16_gemm128_sg4 = nil;
     id<MTLComputePipelineState> p_bf16_gemm64_sg8 = nil;
     id<MTLComputePipelineState> p_bf16_gemm32_sg4 = nil;
     id<MTLComputePipelineState> p_bf16_qkvg128_sg8 = nil;
+    id<MTLComputePipelineState> p_bf16_qkvg128_sg4 = nil;
     id<MTLComputePipelineState> p_bf16_qkvg64_sg8 = nil;
     id<MTLComputePipelineState> p_bf16_qkvg32_sg4 = nil;
     id<MTLComputePipelineState> p_bf16_swiglu_ep128_sg8 = nil;
+    id<MTLComputePipelineState> p_bf16_swiglu_ep128_sg4 = nil;
     id<MTLComputePipelineState> p_bf16_swiglu_ep64_sg8 = nil;
     id<MTLComputePipelineState> p_bf16_swiglu_ep32_sg4 = nil;
     id<MTLComputePipelineState> p_gemm = nil;
@@ -767,6 +770,8 @@ struct MuseGlimmerModel::Impl {
     int sg8_mode = -1;
     MgGateUpSg8Mode gate_up_sg8_mode = MgGateUpSg8Mode::Auto;
     int prefill_gemm_mode = -1;
+    bool w9_sg4 = false;
+    uint64_t w9_sg4_calls = 0;
     bool w9_direct = false;
     uint64_t w9_direct_calls = 0;
     int prefix_snaps_mode = -1;
@@ -1048,6 +1053,7 @@ struct MuseGlimmerModel::Impl {
         light_df2_chained_calls = 0;
         light_target_verify_calls = 0;
         w9_direct_calls = 0;
+        w9_sg4_calls = 0;
         light_qkvg_fused_reduce_calls = 0;
         light_qkvg_fused_reduce_decode_calls = 0;
         light_splitk_norm_fused_calls = 0;
@@ -2310,13 +2316,15 @@ struct MuseGlimmerModel::Impl {
         if (M >= 128u) {
             const uint32_t n128 = M / 128u;
             MgBf16GemmParams gp{M, N, K, 0u};
-            [enc setComputePipelineState:p_bf16_gemm128_sg8];
+            const bool sg4 = w9_sg4 && p_bf16_gemm128_sg4 != nil;
+            if (sg4) ++w9_sg4_calls;
+            [enc setComputePipelineState:(sg4 ? p_bf16_gemm128_sg4 : p_bf16_gemm128_sg8)];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W_bf16 offset:0 atIndex:1];
             [enc setBuffer:C offset:0 atIndex:2];
             [enc setBytes:&gp length:sizeof(gp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(tgx, n128, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(sg4 ? 128 : 256, 1, 1)];
             m_done = n128 * 128u;
         }
         if (m_done < M) {
@@ -2348,7 +2356,9 @@ struct MuseGlimmerModel::Impl {
                 M, D, Qdim, KVdim, KVdim, Qdim, 0u, 0u,
                 lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
             };
-            [enc setComputePipelineState:p_bf16_qkvg128_sg8];
+            const bool sg4 = w9_sg4 && p_bf16_qkvg128_sg4 != nil;
+            if (sg4) ++w9_sg4_calls;
+            [enc setComputePipelineState:(sg4 ? p_bf16_qkvg128_sg4 : p_bf16_qkvg128_sg8)];
             [enc setBuffer:d_norm offset:0 atIndex:0];
             [enc setBuffer:w_qkvg_buf offset:0 atIndex:1];
             [enc setBuffer:d_q offset:0 atIndex:2];
@@ -2357,7 +2367,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:d_gate offset:0 atIndex:5];
             [enc setBytes:&qp length:sizeof(qp) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake(tgx, n128, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(sg4 ? 128 : 256, 1, 1)];
             m_done = n128 * 128u;
         }
         if (m_done < M) {
@@ -2392,14 +2402,16 @@ struct MuseGlimmerModel::Impl {
         if (M >= 128u) {
             const uint32_t n128 = M / 128u;
             MgBf16GemmParams gp{M, I, D, 0u};
-            [enc setComputePipelineState:p_bf16_swiglu_ep128_sg8];
+            const bool sg4 = w9_sg4 && p_bf16_swiglu_ep128_sg4 != nil;
+            if (sg4) ++w9_sg4_calls;
+            [enc setComputePipelineState:(sg4 ? p_bf16_swiglu_ep128_sg4 : p_bf16_swiglu_ep128_sg8)];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W_up offset:0 atIndex:1];
             [enc setBuffer:gate offset:0 atIndex:2];
             [enc setBuffer:Y offset:0 atIndex:3];
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(tgx, n128, 1)
-                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                threadsPerThreadgroup:MTLSizeMake(sg4 ? 128 : 256, 1, 1)];
             m_done = n128 * 128u;
         }
         if (m_done < M) {
@@ -3707,12 +3719,15 @@ struct MuseGlimmerModel::Impl {
         p_dequant_qkvg = nil;
         p_bf16_gemm128 = nil;
         p_bf16_gemm128_sg8 = nil;
+        p_bf16_gemm128_sg4 = nil;
         p_bf16_gemm64_sg8 = nil;
         p_bf16_gemm32_sg4 = nil;
         p_bf16_qkvg128_sg8 = nil;
+        p_bf16_qkvg128_sg4 = nil;
         p_bf16_qkvg64_sg8 = nil;
         p_bf16_qkvg32_sg4 = nil;
         p_bf16_swiglu_ep128_sg8 = nil;
+        p_bf16_swiglu_ep128_sg4 = nil;
         p_bf16_swiglu_ep64_sg8 = nil;
         p_bf16_swiglu_ep32_sg4 = nil;
         p_gemm16 = nil;
@@ -3907,6 +3922,8 @@ struct MuseGlimmerModel::Impl {
         d.light_prepack_weight_bytes = light_prepack_weight_bytes;
         d.light_df2_chained_calls = light_df2_chained_calls;
         d.light_target_verify_calls = light_target_verify_calls;
+        d.w9_sg4 = w9_sg4;
+        d.w9_sg4_calls = w9_sg4_calls;
         d.w9_direct = w9_direct;
         d.w9_direct_calls = w9_direct_calls;
         d.light_qkvg_fused_reduce_calls = light_qkvg_fused_reduce_calls;
@@ -5093,6 +5110,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
     }
     const char* w9_prefill = std::getenv("WARPGRID_MG_W9_PREFILL");
+    impl_->w9_sg4 = w9_prefill && std::strcmp(w9_prefill, "sg4") == 0;
     impl_->w9_direct = w9_prefill && std::strcmp(w9_prefill, "direct") == 0;
     impl_->prefill_gemm_mode = -1;
     if (const char* pgev = std::getenv("WARPGRID_MG_PREFILL_GEMM"); pgev && pgev[0] != '\0') {
@@ -5630,12 +5648,15 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_gemm64 = impl_->make_pso_optional("mg_nvfp4_gemm_mpp64");
         impl_->p_dequant_qkvg = impl_->make_pso_optional("mg_dequant_qkvg_nvfp4_bf16");
         impl_->p_bf16_gemm128_sg8 = impl_->make_pso_optional("mg_bf16_gemm_mpp128x64_sg8");
+        if (impl_->w9_sg4) impl_->p_bf16_gemm128_sg4 = impl_->make_pso_optional("mg_bf16_gemm_mpp128x64_sg4");
         impl_->p_bf16_gemm64_sg8 = impl_->make_pso_optional("mg_bf16_gemm_mpp64x64_sg8");
         impl_->p_bf16_gemm32_sg4 = impl_->make_pso_optional("mg_bf16_gemm_mpp32x64_sg4");
         impl_->p_bf16_qkvg128_sg8 = impl_->make_pso_optional("mg_bf16_qkvg_mpp128x64_sg8");
+        if (impl_->w9_sg4) impl_->p_bf16_qkvg128_sg4 = impl_->make_pso_optional("mg_bf16_qkvg_mpp128x64_sg4");
         impl_->p_bf16_qkvg64_sg8 = impl_->make_pso_optional("mg_bf16_qkvg_mpp64x64_sg8");
         impl_->p_bf16_qkvg32_sg4 = impl_->make_pso_optional("mg_bf16_qkvg_mpp32x64_sg4");
         impl_->p_bf16_swiglu_ep128_sg8 = impl_->make_pso_optional("mg_bf16_gemm_swiglu_epilogue_mpp128x64_sg8");
+        if (impl_->w9_sg4) impl_->p_bf16_swiglu_ep128_sg4 = impl_->make_pso_optional("mg_bf16_gemm_swiglu_epilogue_mpp128x64_sg4");
         impl_->p_bf16_swiglu_ep64_sg8 = impl_->make_pso_optional("mg_bf16_gemm_swiglu_epilogue_mpp64x64_sg8");
         impl_->p_bf16_swiglu_ep32_sg4 = impl_->make_pso_optional("mg_bf16_gemm_swiglu_epilogue_mpp32x64_sg4");
     }

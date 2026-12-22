@@ -23107,6 +23107,41 @@ int main(int argc, char** argv) {
                 EXPECT_TRUE(got_ids == ref_ids);
             }
             EXPECT_TRUE(m.target_verify_capacity == 64);
+#if WARPGRID_TEST_EXPECT_METAL4
+            // Wave 9 prefill: exercise the 384/385 transition, an incomplete
+            // tile and a full tile with the same two-layer INT4 fixture.
+            {
+                EnvGuard base_mode("WARPGRID_MG_W9_PREFILL", nullptr);
+                ink::MuseGlimmerModel base;
+                base.enable_prefix_snapshots = false;
+                base.load(mdir.string(), 1024, 512, 1);
+                std::vector<int32_t> seq(512);
+                for (int i = 0; i < 512; ++i) seq[i] = 2 + (i * 17) % 60;
+                for (const char* mode : {"direct", "sg4"}) {
+                    EnvGuard flag("WARPGRID_MG_W9_PREFILL", mode);
+                    ink::MuseGlimmerModel candidate;
+                    candidate.enable_prefix_snapshots = false;
+                    candidate.load(mdir.string(), 1024, 512, 1);
+                    for (int n : {384, 385, 511, 512}) {
+                        std::vector<float> ref, got;
+                        base.reset_cache(0);
+                        candidate.reset_cache(0);
+                        base.forward_logits(seq.data(), n, 0, ref);
+                        candidate.begin_bench_trial(false);
+                        candidate.forward_logits(seq.data(), n, 0, got);
+                        auto d = candidate.end_bench_trial();
+                        EXPECT_TRUE((d.w9_direct_calls > 0) == (n > 384 && std::string_view(mode) == "direct"));
+                        EXPECT_TRUE((d.w9_sg4_calls > 0) == (n > 384 && std::string_view(mode) == "sg4"));
+                        EXPECT_TRUE(ref.size() == sV && got.size() == sV);
+                        EXPECT_TRUE(std::max_element(ref.begin(), ref.end()) - ref.begin() ==
+                                    std::max_element(got.begin(), got.end()) - got.begin());
+                        for (size_t j = 0; j < got.size(); ++j) {
+                            EXPECT_TRUE(std::isfinite(got[j]) && std::isfinite(ref.at(j)));
+                        }
+                    }
+                }
+            }
+#endif
             // Cross the 256-token sliding window and wrap the padded ring.
             for (int w : {4, 8, 16, 32, 64}) {
                 for (int n : {255, 256, 257, 780}) {
