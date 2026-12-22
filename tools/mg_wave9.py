@@ -6,7 +6,33 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from mg_w8_layout import check_gpu_exclusive, copy_prompt
+if __package__:
+    from .mg_w8_layout import check_gpu_exclusive, copy_prompt
+else:
+    from mg_w8_layout import check_gpu_exclusive, copy_prompt
+
+
+PREFILL = ("direct", "sg4", "flat")
+
+
+def check_rounds(rounds, diag):
+    widths = collections.Counter()
+    chained = 0
+    for row in rounds:
+        if row["source"] == "w8_suffix":
+            if row["verify_m"] not in (4, 8, 16, 32, 64):
+                raise ValueError("invalid suffix width")
+            widths[row["verify_m"]] += 1
+        elif row["source"] == "df2_chained":
+            chained += 1
+        else:
+            raise ValueError(f"unexpected source: {row['source']}")
+    suffix = sum(widths.values())
+    for name, expected in (("w8_suffix_rounds", suffix), ("light_target_verify_calls", suffix),
+                           ("w8_df2_rounds", chained), ("light_df2_chained_calls", chained)):
+        if type(diag.get(name)) is not int or diag[name] != expected:
+            raise ValueError(f"{name} disagrees with observed rounds")
+    return widths
 
 
 def prompt(case):
@@ -37,7 +63,7 @@ def run(args, case, variant, pair):
            "--bench-run-id", name, "--bench-case-id", case, "--bench-variant", variant,
            "--bench-pair-id", str(pair), "--bench-jsonl", str(path), "--bench-repeats",
            str(args.repeat), "--bench-warmup", str(args.warmup)]
-    if variant in ("direct", "sg4", "flat"):
+    if variant in PREFILL:
         env["WARPGRID_MG_W9_PREFILL"] = variant
     elif variant != "plain":
         env["WARPGRID_MG_W8_ROUTE"] = variant
@@ -57,9 +83,9 @@ def run(args, case, variant, pair):
     trials = [r for r in rows if r["type"] == "trial"]
     if len(trials) != args.repeat:
         raise ValueError("incomplete trials")
-    if variant in ("direct", "sg4", "flat") and flags.get("w9_prefill") != variant:
+    if variant in PREFILL and flags.get("w9_prefill") != variant:
         raise ValueError(f"{variant} prefill unavailable")
-    if not case.isdigit() and variant not in ("direct", "sg4", "flat", "plain") and flags.get("w8_route_eff") != variant:
+    if not case.isdigit() and variant not in (*PREFILL, "plain") and flags.get("w8_route_eff") != variant:
         raise ValueError("route unavailable")
     for t in trials:
         diag, = [r for r in rows if r["type"] == "diag" and r["trial_idx"] == t["trial_idx"]]
@@ -73,10 +99,11 @@ def run(args, case, variant, pair):
         if (variant == "flat") != (flat > 0):
             raise ValueError(f"{name} unexpected flat dispatch count {flat}")
         rounds = [r for r in rows if r["type"] == "spec_round" and r["trial_idx"] == t["trial_idx"]]
-        hist = collections.Counter(r["verify_m"] for r in rounds if r["source"] == "w8_suffix")
+        hist = {}
         if variant in ("adaptive", "cost", "suffix") and not case.isdigit():
-            if sum(hist.values()) != diag.get("w8_suffix_rounds") or len(rounds) != sum(hist.values()) + diag.get("w8_df2_rounds", 0):
-                raise ValueError("round counters disagree")
+            hist = check_rounds(rounds, diag)
+            if len(rounds) != t["spec_rounds"] or (t["emitted"] and not rounds):
+                raise ValueError("missing speculative rounds")
         yield dict(flat=flat, sg4=sg4, direct=direct, case=case, variant=variant, pair=pair, trial=t["trial_idx"], sha=t["output_sha256"],
                    prompt=t["prompt_sha256"], length=t["prompt_tokens"], emitted=t.get("emitted"),
                    stop=t.get("stop_reason"), ms=t.get("request_total_ms", t["wall_ms"]),
@@ -97,6 +124,13 @@ def main():
         parser.error("invalid run count, chunk or token limit")
     if any(not c.isdigit() for c in args.cases) and set(args.variants) != {"plain"} and not args.assistant:
         parser.error("generation with DF2 requires --assistant")
+    if any(not c.isdigit() and c not in {"copy", "edit", "json", "story", "ja", "2k", "8k", "32k"}
+           for c in args.cases):
+        parser.error("unknown input case")
+    if any(c.isdigit() for c in args.cases) and set(args.variants) - {"off", *PREFILL}:
+        parser.error("synthetic prefill requires off or a prefill variant")
+    if len(set(args.cases)) != len(args.cases) or len(set(args.variants)) != len(args.variants):
+        parser.error("duplicate case or variant")
     check_gpu_exclusive()
     args.out.mkdir(parents=True, exist_ok=False)
     (args.out / "manifest.json").write_text(json.dumps(dict(vars(args),
