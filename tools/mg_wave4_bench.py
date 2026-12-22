@@ -260,15 +260,23 @@ def _auto_flag_counter_checks(
     _check_toggle("fast_argmax", ("off",), ("on",),
                   "light_fast_argmax_decode_calls", "light_fast_argmax_calls")
 
-    # E44: Ensure W8 routing counters match w8_route_eff when toggled.
-    w8a, w8b = fa.get("w8_route_eff"), fb.get("w8_route_eff")
-    if w8a is not None and w8b is not None and str(w8a) != str(w8b):
-        for side, wm, dg in (("A", str(w8a), dga), ("B", str(w8b), dgb)):
-            sr = dg.get("w8_suffix_rounds", 0) or 0
-            er = dg.get("w8_engram_rounds", 0) or 0
-            if wm in ("off", "shadow"):
-                if sr != 0 or er != 0:
-                    out.append(f"{side}:w8_bypass_nonzero_in_{wm}:suf={sr},eng={er}")
+    # A silent fallback can otherwise make both sides look identical.
+    for side, flags, diag in (("A", fa, dga), ("B", fb, dgb)):
+        if "w8_route_req" not in flags and "w8_route_eff" not in flags:
+            continue  # legacy binary
+        mode = flags.get("w8_route_eff")
+        if mode != flags.get("w8_route_req") or mode not in {"off", "shadow", "suffix", "hybrid", "engram", "cost"}:
+            out.append(f"{side}:w8_route_mismatch")
+        counts = [diag.get(f"w8_{key}_rounds") for key in ("suffix", "engram", "df2")]
+        if any(type(v) is not int or v < 0 for v in counts):
+            out.append(f"{side}:w8_invalid_counters")
+            continue
+        sr, er, dr = counts
+        if ((mode in ("off", "shadow") and (sr or er)) or (mode == "off" and dr)
+                or (mode in ("suffix", "cost") and er) or (mode == "engram" and sr)):
+            out.append(f"{side}:w8_unexpected_dispatch:{mode}")
+        if mode != "off" and not sum(counts):
+            out.append(f"{side}:w8_no_rounds")
 
     # E42g: Symmetrically validate nvfp4_fast_alu counter invariants on BOTH sides (A and B)
     # regardless of comparison direction (off/v1/v2/v3).
