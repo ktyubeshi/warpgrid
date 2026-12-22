@@ -3,6 +3,7 @@
 // scalar reference on x86 CI too (real ARM64 + dotprod hosts test the genuine <arm_neon.h> build instead).
 #if !defined(__aarch64__)
 #include <cstdint>
+#include <numeric>
 #include <cstring>
 #define WG_GGUF_NEON_EMULATE 1
 struct int8x16_t { int8_t v[16]; };
@@ -29020,6 +29021,59 @@ int main(int argc, char** argv) {
             ink::MgSuffixDrafter db(hcfg);
             db.reset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
             EXPECT_TRUE(db.evictions() > 0u);
+        }
+    });
+    run_test("muse_glimmer_wave9_adaptive", []() {
+        using namespace ink;
+        EXPECT_EQ(parse_mg_w8_route_env("adaptive").mode, MgW8RouteMode::Adaptive);
+        MgW8Candidate c;
+        c.origin = MgMatchOrigin::Prompt;
+        c.primary_source = MgW8PrimarySource::Suffix;
+        c.match_len = 16;
+        c.verify_w = 64;
+        MgAdaptiveWidth a;
+        EXPECT_EQ(a.choose(c, false), 0);
+        EXPECT_EQ(a.choose(c, true), 16);
+        a.observe(0, 7, 8, 44);
+        a.observe(16, 15, 16, 60);
+        EXPECT_EQ(a.choose(c, true), 16);
+        c.from_cursor = true;
+        EXPECT_EQ(a.choose(c, true), 32);
+        a.observe(32, 31, 32, 115);
+        EXPECT_EQ(a.choose(c, true), 64);
+        a.observe(64, 63, 64, 480);
+        EXPECT_EQ(a.choose(c, true), 32);
+        a.observe(32, 2, 3, 110);
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_EQ(a.choose(c, true), 0);
+            a.observe(0, 5, 6, 46);
+        }
+        EXPECT_EQ(a.choose(c, true), 16);
+        c.verify_w = 4;
+        EXPECT_EQ(a.choose(c, true), 0);
+        c.verify_w = 64;
+        c.origin = MgMatchOrigin::Generated;
+        EXPECT_EQ(a.choose(c, true), 0);
+
+        // A match near the beginning must survive the old 2048-token limit.
+        std::vector<int32_t> prompt(33000);
+        std::iota(prompt.begin(), prompt.end(), 1);
+        for (int i = 1; i < 16; ++i) prompt.push_back(i);
+        MgW8RouteController rc;
+        EXPECT_TRUE(rc.init(MgW8RouteMode::Adaptive, 64, {}, {}, true));
+        auto stop = [](int32_t){ return false; };
+        for (int run = 0; run < 2; ++run) {
+            rc.reset_prompt(prompt);
+            int anchor = 16;
+            for (int w : {16, 32, 64}) {
+                auto d = rc.select_round(anchor, 128, 128, 64, stop);
+                EXPECT_EQ(d.verify_w, w);
+                EXPECT_EQ(d.cand.tokens[0], anchor + 1);
+                rc.commit_round(anchor, d.cand.tokens.data(), w-1, w, true, anchor+w,
+                                rc.history_size()+w, d, 60);
+                anchor += w;
+            }
+            EXPECT_EQ(rc.select_round(anchor, 10, 128, 64, stop).verify_w, 8);
         }
     });
     run_test("muse_glimmer_wave8_e44_route_unit", []() {

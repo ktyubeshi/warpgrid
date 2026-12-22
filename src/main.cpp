@@ -3532,7 +3532,8 @@ int main(int argc, char** argv) {
                         scfg.upstream_compat = true;
                         scfg.max_width = w8_res.max_w;
                         if (!w8_route.init(w8_res.effective, w8_res.max_w, engram_cfg, scfg,
-                                           w8_res.effective == ink::MgW8RouteMode::Cost &&
+                                           (w8_res.effective == ink::MgW8RouteMode::Cost ||
+                                            w8_res.effective == ink::MgW8RouteMode::Adaptive) &&
                                            ink::mg_w8_calibrated(mgmodel.startup_diagnostics(), eff_cfg_k))) {
                             w8_eff_str = "off";
                             w8_reason_str = "w8_init_failed";
@@ -4084,7 +4085,8 @@ int main(int argc, char** argv) {
                                 if (w8_route.active()) {
                                     const bool has_na = (!broke_eos && gen_steps + 1 < bench_tokens);
                                     w8_route.commit_round(round_anchor, drafts.data(), acc, emitted_kv,
-                                                          has_na, next_tok, (int64_t)(pos + emitted_kv), w8_dec);
+                                                          has_na, next_tok, (int64_t)(pos + emitted_kv), w8_dec,
+                                                          std::chrono::duration<double, std::milli>(tr_c1 - tr0).count());
                                 }
                                 auto tr1 = std::chrono::steady_clock::now();
                                 const double round_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();

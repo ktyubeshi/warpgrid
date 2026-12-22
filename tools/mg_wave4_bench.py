@@ -265,7 +265,7 @@ def _auto_flag_counter_checks(
         if "w8_route_req" not in flags and "w8_route_eff" not in flags:
             continue  # legacy binary
         mode = flags.get("w8_route_eff")
-        if mode != flags.get("w8_route_req") or mode not in {"off", "shadow", "suffix", "hybrid", "engram", "cost"}:
+        if mode != flags.get("w8_route_req") or mode not in {"off", "shadow", "suffix", "hybrid", "engram", "cost", "adaptive"}:
             out.append(f"{side}:w8_route_mismatch")
         counts = [diag.get(f"w8_{key}_rounds") for key in ("suffix", "engram", "df2")]
         if any(type(v) is not int or v < 0 for v in counts):
@@ -273,7 +273,7 @@ def _auto_flag_counter_checks(
             continue
         sr, er, dr = counts
         if ((mode in ("off", "shadow") and (sr or er)) or (mode == "off" and dr)
-                or (mode in ("suffix", "cost") and er) or (mode == "engram" and sr)):
+                or (mode in ("suffix", "cost", "adaptive") and er) or (mode == "engram" and sr)):
             out.append(f"{side}:w8_unexpected_dispatch:{mode}")
         if mode != "off" and not sum(counts):
             out.append(f"{side}:w8_no_rounds")

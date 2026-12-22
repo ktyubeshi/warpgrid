@@ -27,6 +27,7 @@ enum class MgW8RouteMode : uint8_t {
     Hybrid = 3,
     Engram = 4,
     Cost = 5,
+    Adaptive = 6,
 };
 
 inline const char* mg_w8_route_mode_name(MgW8RouteMode m) {
@@ -34,6 +35,7 @@ inline const char* mg_w8_route_mode_name(MgW8RouteMode m) {
         case MgW8RouteMode::Off: return "off";
         case MgW8RouteMode::Shadow: return "shadow";
         case MgW8RouteMode::Suffix: return "suffix";
+        case MgW8RouteMode::Adaptive: return "adaptive";
         case MgW8RouteMode::Cost: return "cost";
         case MgW8RouteMode::Engram: return "engram";
         case MgW8RouteMode::Hybrid: return "hybrid";
@@ -78,6 +80,7 @@ inline MgW8EnvParse parse_mg_w8_route_env(const char* raw) {
     if (s == "0" || s == "off") r.mode = MgW8RouteMode::Off;
     else if (s == "shadow") r.mode = MgW8RouteMode::Shadow;
     else if (s == "suffix") r.mode = MgW8RouteMode::Suffix;
+    else if (s == "adaptive") r.mode = MgW8RouteMode::Adaptive;
     else if (s == "cost") r.mode = MgW8RouteMode::Cost;
     else if (s == "engram") r.mode = MgW8RouteMode::Engram;
     else if (s == "hybrid") r.mode = MgW8RouteMode::Hybrid;
@@ -234,6 +237,42 @@ inline int mg_w8_cost_width(const MgW8Candidate& c, int64_t pos, bool calibrated
     return width;
 }
 
+// Request-local feedback. Only a confirmed cursor may inherit a wide
+// window. Rejected spans and new matches restart conservatively.
+struct MgAdaptiveWidth {
+    int next = 16;
+    int cooldown = 0;
+    double df2_ms_per_token = 0;
+
+    int choose(const MgW8Candidate& c, bool calibrated) const {
+        if (!calibrated || cooldown || c.primary_source != MgW8PrimarySource::Suffix ||
+            c.origin != MgMatchOrigin::Prompt || (!c.from_cursor && c.match_len < 16)) return 0;
+        const int cap = c.from_cursor ? next : 16;
+        return c.verify_w >= 8 ? std::min(c.verify_w, cap) : 0;
+    }
+
+    void observe(int width, int accepted, int kept, double ms) {
+        if (!width) {
+            if (cooldown) --cooldown;
+            next = 16;
+            // Ignore truncated final rounds and unmeasured samples.
+            if (ms > 0 && kept == accepted + 1) {
+                double cost = ms / kept;
+                df2_ms_per_token = df2_ms_per_token > 0 ? 0.8 * df2_ms_per_token + 0.2 * cost : cost;
+            }
+            return;
+        }
+        if (kept < width || accepted != width - 1) {
+            next = 8;
+            cooldown = kept <= width / 4 ? 2 : 0;
+        } else if (ms > 0 && df2_ms_per_token > 0 && ms / width > df2_ms_per_token * 1.05) {
+            next = std::max(8, width / 2);
+        } else {
+            next = std::min(kMgW8MaxVerifyWidth, width * 2);
+        }
+    }
+};
+
 class MgW8RouteController {
 public:
     MgW8RouteController() = default;
@@ -245,6 +284,7 @@ public:
         mode_ = mode;
         max_w_ = std::clamp(max_w, 4, kMgW8MaxVerifyWidth);
         stats_ = MgW8RouteStats{};
+        adaptive_ = {};
         initialized_ = false;
         if (mode_ == MgW8RouteMode::Off) return true;
         MgSuffixConfig sc = suffix_cfg;
@@ -273,15 +313,17 @@ public:
 
     void reset_prompt(const std::vector<int32_t>& prompt_ids) {
         stats_ = MgW8RouteStats{};
+        adaptive_ = {};
         if (!active()) return;
         suffix_.reset(prompt_ids);
-        if (engram_.initialized() && mode_ != MgW8RouteMode::Suffix && mode_ != MgW8RouteMode::Cost) {
+        if (engram_.initialized() && mode_ != MgW8RouteMode::Suffix && mode_ != MgW8RouteMode::Cost && mode_ != MgW8RouteMode::Adaptive) {
             engram_.build_from_prompt(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
         }
     }
 
     void reset() {
         stats_ = MgW8RouteStats{};
+        adaptive_ = {};
         if (!active()) return;
         suffix_.reset({});
         if (engram_.initialized()) engram_.reset();
@@ -400,6 +442,9 @@ public:
         if (mode_ == MgW8RouteMode::Cost) {
             best.verify_w = mg_w8_cost_width(best, history_size(), calibrated_);
         }
+        if (mode_ == MgW8RouteMode::Adaptive) {
+            best.verify_w = adaptive_.choose(best, calibrated_);
+        }
         if (best.verify_w < 4) return dec;
         dec.use_cpu_verify = true;
         dec.verify_w = best.verify_w;
@@ -417,11 +462,13 @@ public:
         bool has_next_anchor,
         int32_t next_anchor,
         int64_t pos_after_commit,
-        const MgW8RoundDecision& dec) {
+        const MgW8RoundDecision& dec, double elapsed_ms = 0) {
         if (!active()) return;
         auto t0 = std::chrono::steady_clock::now();
         stats_.lookup_ns_sum += static_cast<uint64_t>(std::max<int64_t>(0, dec.lookup_ns));
         ++stats_.total_rounds;
+        if (mode_ == MgW8RouteMode::Adaptive && has_next_anchor)
+            adaptive_.observe(dec.use_cpu_verify ? dec.verify_w : 0, accepted_m, emitted_kv, elapsed_ms);
         if (dec.shadow_suffix_hit) ++stats_.shadow_suffix_hits;
         if (dec.shadow_engram_hit) ++stats_.shadow_engram_hits;
 
@@ -466,7 +513,7 @@ public:
             suffix_.tick_dflash_round();
         }
 
-        if (engram_.initialized() && mode_ != MgW8RouteMode::Suffix && mode_ != MgW8RouteMode::Cost) {
+        if (engram_.initialized() && mode_ != MgW8RouteMode::Suffix && mode_ != MgW8RouteMode::Cost && mode_ != MgW8RouteMode::Adaptive) {
             if (dec.use_cpu_verify && dec.cand.primary_source == MgW8PrimarySource::Engram) {
                 engram_.record_outcome(dec.cand.engram_prop, accepted_m, pos_after_commit);
             }
@@ -484,6 +531,7 @@ private:
     int max_w_ = 8;
     bool initialized_ = false;
     bool calibrated_ = false;
+    MgAdaptiveWidth adaptive_;
     MgSuffixDrafter suffix_;
     MgDynamicEngramIndex engram_;
     MgW8RouteStats stats_;

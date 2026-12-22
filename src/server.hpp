@@ -354,7 +354,7 @@ class OpenAIServer : public HttpServerBase {
                 scfg.max_width = w8_res_s.max_w;
                 bool calibrated = false;
                 if constexpr (requires { model_.target_verify_capacity; model_.startup_diagnostics(); }) {
-                    if (w8_res_s.effective == MgW8RouteMode::Cost)
+                    if (w8_res_s.effective == MgW8RouteMode::Cost || w8_res_s.effective == MgW8RouteMode::Adaptive)
                         calibrated = mg_w8_calibrated(model_.startup_diagnostics(), model_.draft_k);
                 }
                 (void)w8_route_s.init(w8_res_s.effective, w8_res_s.max_w, MgDynamicEngramConfig{}, scfg, calibrated);
@@ -1266,7 +1266,8 @@ class OpenAIServer : public HttpServerBase {
 #if defined(WARPGRID_METAL)
                 if (w8_route_s.active() && r->slot_id == 0 && r->temperature <= 0.0f) {
                     const bool has_na = (!done && r->generated < r->max_tokens);
-                    w8_route_s.commit_round(verify_in[0], drafts, acc, emitted, has_na, next_tok, r->pos, w8_dec_s);
+                    w8_route_s.commit_round(verify_in[0], drafts, acc, emitted, has_na, next_tok, r->pos, w8_dec_s,
+                                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_vcap0).count());
                 }
 #endif
                 publish_slot(r);
