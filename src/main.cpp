@@ -3167,6 +3167,7 @@ int main(int argc, char** argv) {
                    << ",\"df2_attn_gqa\":\"" << wg_json_escape(sd.df2_attn_gqa) << "\""
                    << ",\"sg8_verify\":\"" << wg_json_escape(sd.sg8_verify) << "\""
                    << ",\"gate_up_sg8\":\"" << wg_json_escape(sd.gate_up_sg8) << "\""
+                   << ",\"w10_tile\":\"" << sd.w10_tile << "\""
                    << ",\"w9_prefill\":\"" << (sd.w9_direct ? "direct" : sd.w9_sg4 ? "sg4" : sd.w9_flat ? "flat" : "off") << "\""
                    << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
                    << ",\"prefix_snaps\":\"" << wg_json_escape(sd.prefix_snaps) << "\""
@@ -3288,6 +3289,7 @@ int main(int argc, char** argv) {
                    << ",\"light_prepack_weight_bytes\":" << d.light_prepack_weight_bytes
                    << ",\"light_df2_chained_calls\":" << d.light_df2_chained_calls
                    << ",\"w9_flat_calls\":" << d.w9_flat_calls
+                   << ",\"w10_calls\":" << d.w10_calls
                    << ",\"w9_sg4_calls\":" << d.w9_sg4_calls
                    << ",\"w9_direct_calls\":" << d.w9_direct_calls
                    << ",\"light_target_verify_calls\":" << d.light_target_verify_calls

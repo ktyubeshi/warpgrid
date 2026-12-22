@@ -773,6 +773,10 @@ struct MuseGlimmerModel::Impl {
     int prefill_gemm_mode = -1;
     bool w9_flat = false;
     uint64_t w9_flat_calls = 0;
+    std::string w10_tile = "off";
+    uint64_t w10_calls = 0;
+    id<MTLComputePipelineState> w10_gemm = nil;
+    id<MTLComputePipelineState> w10_up = nil;
     bool w9_sg4 = false;
     uint64_t w9_sg4_calls = 0;
     bool w9_direct = false;
@@ -1056,6 +1060,7 @@ struct MuseGlimmerModel::Impl {
         light_df2_chained_calls = 0;
         light_target_verify_calls = 0;
         w9_direct_calls = 0;
+        w10_calls = 0;
         w9_sg4_calls = 0;
         w9_flat_calls = 0;
         light_qkvg_fused_reduce_calls = 0;
@@ -2313,6 +2318,24 @@ struct MuseGlimmerModel::Impl {
         return p_qk_gqa != nil && p_attn_gqa_devq64 != nil;
     }
 
+    // Keep partial 128-row blocks on the original tail kernels. Grouped
+    // grids visit adjacent row tiles sharing a weight tile along grid.x.
+    bool w10_grid(uint32_t rows, uint32_t cols, MTLSize& grid, NSUInteger& threads) {
+        if (!w10_gemm || !w10_up || (cols % 64u)) return false;
+        if (w10_tile == "small") {
+            grid = MTLSizeMake(cols / 64u, rows * 2u, 1);
+            threads = 128;
+        } else if (w10_tile == "wide") {
+            if (cols % 128u) return false;
+            grid = MTLSizeMake(cols / 128u, rows, 1);
+        } else {
+            const uint32_t group = (rows % 4u == 0) ? 4u : (rows % 2u == 0) ? 2u : rows;
+            grid = MTLSizeMake(group, cols / 64u, rows / group);
+        }
+        ++w10_calls;
+        return true;
+    }
+
     void encode_bf16_gemm_adaptive(id<MTLComputeCommandEncoder> enc,
                                    id<MTLBuffer> A, id<MTLBuffer> W_bf16, id<MTLBuffer> C,
                                    uint32_t M, uint32_t N, uint32_t K) {
@@ -2323,13 +2346,16 @@ struct MuseGlimmerModel::Impl {
             MgBf16GemmParams gp{M, N, K, 0u};
             const bool sg4 = w9_sg4 && p_bf16_gemm128_sg4 != nil;
             if (sg4) ++w9_sg4_calls;
-            [enc setComputePipelineState:(sg4 ? p_bf16_gemm128_sg4 : p_bf16_gemm128_sg8)];
+            MTLSize grid = MTLSizeMake(tgx, n128, 1);
+            NSUInteger threads = sg4 ? 128 : 256;
+            const bool custom = w10_grid(n128, N, grid, threads);
+            [enc setComputePipelineState:(custom ? w10_gemm : sg4 ? p_bf16_gemm128_sg4 : p_bf16_gemm128_sg8)];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W_bf16 offset:0 atIndex:1];
             [enc setBuffer:C offset:0 atIndex:2];
             [enc setBytes:&gp length:sizeof(gp) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(tgx, n128, 1)
-                threadsPerThreadgroup:MTLSizeMake(sg4 ? 128 : 256, 1, 1)];
+            [enc dispatchThreadgroups:grid
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             m_done = n128 * 128u;
         }
         if (m_done < M) {
@@ -2409,14 +2435,17 @@ struct MuseGlimmerModel::Impl {
             MgBf16GemmParams gp{M, I, D, 0u};
             const bool sg4 = w9_sg4 && p_bf16_swiglu_ep128_sg4 != nil;
             if (sg4) ++w9_sg4_calls;
-            [enc setComputePipelineState:(sg4 ? p_bf16_swiglu_ep128_sg4 : p_bf16_swiglu_ep128_sg8)];
+            MTLSize grid = MTLSizeMake(tgx, n128, 1);
+            NSUInteger threads = sg4 ? 128 : 256;
+            const bool custom = w10_grid(n128, I, grid, threads);
+            [enc setComputePipelineState:(custom ? w10_up : sg4 ? p_bf16_swiglu_ep128_sg4 : p_bf16_swiglu_ep128_sg8)];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W_up offset:0 atIndex:1];
             [enc setBuffer:gate offset:0 atIndex:2];
             [enc setBuffer:Y offset:0 atIndex:3];
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(tgx, n128, 1)
-                threadsPerThreadgroup:MTLSizeMake(sg4 ? 128 : 256, 1, 1)];
+            [enc dispatchThreadgroups:grid
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
             m_done = n128 * 128u;
         }
         if (m_done < M) {
@@ -3732,6 +3761,8 @@ struct MuseGlimmerModel::Impl {
         p_dequant_qkvg = nil;
         p_bf16_gemm128 = nil;
         p_bf16_gemm128_sg8 = nil;
+        w10_gemm = w10_up = nil;
+        w10_tile = "off";
         p_bf16_gemm128_sg4 = nil;
         p_bf16_gemm64_sg8 = nil;
         p_bf16_gemm32_sg4 = nil;
@@ -3937,6 +3968,8 @@ struct MuseGlimmerModel::Impl {
         d.light_target_verify_calls = light_target_verify_calls;
         d.w9_flat = w9_flat;
         d.w9_flat_calls = w9_flat_calls;
+        d.w10_tile = w10_tile;
+        d.w10_calls = w10_calls;
         d.w9_sg4 = w9_sg4;
         d.w9_sg4_calls = w9_sg4_calls;
         d.w9_direct = w9_direct;
@@ -5663,6 +5696,18 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_gate_up64 = impl_->make_pso_optional("mg_nvfp4_gate_up_swiglu_mpp64");
         impl_->p_gemm64 = impl_->make_pso_optional("mg_nvfp4_gemm_mpp64");
         impl_->p_dequant_qkvg = impl_->make_pso_optional("mg_dequant_qkvg_nvfp4_bf16");
+        const char* tile = std::getenv("WARPGRID_MG_W10_TILE");
+        if (tile && !impl_->w9_direct && !impl_->w9_sg4 && !impl_->w9_flat) {
+            const std::string mode(tile);
+            const char* suffix = mode == "small" ? "64x64_sg4" :
+                                 mode == "wide" ? "128x128_sg8" :
+                                 mode == "group" ? "128x64_grouped" : nullptr;
+            if (suffix) {
+                impl_->w10_tile = mode;
+                impl_->w10_gemm = impl_->make_pso_optional((std::string("mg_bf16_gemm_mpp") + suffix).c_str());
+                impl_->w10_up = impl_->make_pso_optional((std::string("mg_bf16_gemm_swiglu_epilogue_mpp") + suffix).c_str());
+            }
+        }
         impl_->p_bf16_gemm128_sg8 = impl_->make_pso_optional("mg_bf16_gemm_mpp128x64_sg8");
         if (impl_->w9_sg4) impl_->p_bf16_gemm128_sg4 = impl_->make_pso_optional("mg_bf16_gemm_mpp128x64_sg4");
         impl_->p_bf16_gemm64_sg8 = impl_->make_pso_optional("mg_bf16_gemm_mpp64x64_sg8");

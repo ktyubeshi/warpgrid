@@ -1,6 +1,6 @@
 import unittest
 
-from tools.mg_wave9 import check_rounds, prompt
+from tools.mg_wave9 import check_rounds, check_tile, prompt
 
 
 class TestWave9(unittest.TestCase):
@@ -21,3 +21,16 @@ class TestWave9(unittest.TestCase):
     def test_copy_suffix_is_fixed_across_lengths(self):
         for case in ("2k", "8k", "32k"):
             self.assertTrue(prompt(case).endswith(prompt("copy")))
+
+    def test_tile_dispatch(self):
+        self.assertEqual(check_tile("off", {}, {}), 0)
+        for variant in ("group", "small", "wide"):
+            flags = {"w10_tile": variant}
+            self.assertEqual(check_tile(variant, flags, {"w10_calls": 208}), 208)
+            for count in (0, True, -1, None):
+                with self.assertRaises(ValueError):
+                    check_tile(variant, flags, {"w10_calls": count})
+            with self.assertRaises(ValueError):
+                check_tile(variant, {}, {"w10_calls": 208})
+            with self.assertRaises(ValueError):
+                check_tile("off", {}, {"w10_calls": 208})

@@ -23112,13 +23112,16 @@ int main(int argc, char** argv) {
             // tile and a full tile with the same two-layer INT4 fixture.
             {
                 EnvGuard base_mode("WARPGRID_MG_W9_PREFILL", nullptr);
+                EnvGuard base_tile("WARPGRID_MG_W10_TILE", nullptr);
                 ink::MuseGlimmerModel base;
                 base.enable_prefix_snapshots = false;
                 base.load(mdir.string(), 1024, 512, 1);
                 std::vector<int32_t> seq(512);
                 for (int i = 0; i < 512; ++i) seq[i] = 2 + (i * 17) % 60;
-                for (const char* mode : {"direct", "sg4", "flat"}) {
-                    EnvGuard flag("WARPGRID_MG_W9_PREFILL", mode);
+                for (const char* mode : {"direct", "sg4", "flat", "group", "small", "wide"}) {
+                    const std::string_view name(mode);
+                    const bool tile = name == "group" || name == "wide" || name == "small";
+                    EnvGuard flag(tile ? "WARPGRID_MG_W10_TILE" : "WARPGRID_MG_W9_PREFILL", mode);
                     ink::MuseGlimmerModel candidate;
                     candidate.enable_prefix_snapshots = false;
                     candidate.load(mdir.string(), 1024, 512, 1);
@@ -23133,7 +23136,9 @@ int main(int argc, char** argv) {
                         EXPECT_TRUE((d.w9_direct_calls > 0) == (n > 384 && std::string_view(mode) == "direct"));
                         EXPECT_TRUE((d.w9_sg4_calls > 0) == (n > 384 && std::string_view(mode) == "sg4"));
                         EXPECT_TRUE((d.w9_flat_calls > 0) == (n > 384 && std::string_view(mode) == "flat"));
-                        if (std::string_view(mode) == "flat") EXPECT_TRUE(ref == got);
+                        EXPECT_TRUE(d.w10_tile == (tile ? mode : "off"));
+                        EXPECT_TRUE((d.w10_calls > 0) == (tile && n > 384));
+                        if (name == "flat" || tile) EXPECT_TRUE(ref == got);
                         EXPECT_TRUE(ref.size() == sV && got.size() == sV);
                         EXPECT_TRUE(std::max_element(ref.begin(), ref.end()) - ref.begin() ==
                                     std::max_element(got.begin(), got.end()) - got.begin());

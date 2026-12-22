@@ -1,4 +1,4 @@
-"""Serial, deterministic Wave 9 screens. Use a fresh output directory for each run."""
+"""Serial, deterministic Wave 9 and 10 screens. Use a fresh output directory for each run."""
 import argparse
 import collections
 import hashlib
@@ -12,7 +12,17 @@ else:
     from mg_w8_layout import check_gpu_exclusive, copy_prompt
 
 
-PREFILL = ("direct", "sg4", "flat")
+TILES = ("group", "small", "wide")
+PREFILL = ("direct", "sg4", "flat", *TILES)
+
+
+def check_tile(variant, flags, diag):
+    expected = variant if variant in TILES else "off"
+    calls = diag.get("w10_calls", 0)
+    if (flags.get("w10_tile", "off") != expected or type(calls) is not int
+            or calls < 0 or (calls > 0) != (expected != "off")):
+        raise ValueError(f"{variant} unexpected Wave 10 tile or dispatch count {calls}")
+    return calls
 
 
 def check_rounds(rounds, diag):
@@ -63,7 +73,9 @@ def run(args, case, variant, pair):
            "--bench-run-id", name, "--bench-case-id", case, "--bench-variant", variant,
            "--bench-pair-id", str(pair), "--bench-jsonl", str(path), "--bench-repeats",
            str(args.repeat), "--bench-warmup", str(args.warmup)]
-    if variant in PREFILL:
+    if variant in TILES:
+        env["WARPGRID_MG_W10_TILE"] = variant
+    elif variant in PREFILL:
         env["WARPGRID_MG_W9_PREFILL"] = variant
     elif variant != "plain":
         env["WARPGRID_MG_W8_ROUTE"] = variant
@@ -83,12 +95,13 @@ def run(args, case, variant, pair):
     trials = [r for r in rows if r["type"] == "trial"]
     if len(trials) != args.repeat:
         raise ValueError("incomplete trials")
-    if variant in PREFILL and flags.get("w9_prefill") != variant:
+    if variant in PREFILL and variant not in TILES and flags.get("w9_prefill") != variant:
         raise ValueError(f"{variant} prefill unavailable")
     if not case.isdigit() and variant not in (*PREFILL, "plain") and flags.get("w8_route_eff") != variant:
         raise ValueError("route unavailable")
     for t in trials:
         diag, = [r for r in rows if r["type"] == "diag" and r["trial_idx"] == t["trial_idx"]]
+        tile_calls = check_tile(variant, flags, diag)
         direct = diag.get("w9_direct_calls", 0)
         if (variant == "direct") != (direct > 0):
             raise ValueError(f"{name} unexpected direct dispatch count {direct}")
@@ -104,7 +117,7 @@ def run(args, case, variant, pair):
             hist = check_rounds(rounds, diag)
             if len(rounds) != t["spec_rounds"] or (t["emitted"] and not rounds):
                 raise ValueError("missing speculative rounds")
-        yield dict(flat=flat, sg4=sg4, direct=direct, case=case, variant=variant, pair=pair, trial=t["trial_idx"], sha=t["output_sha256"],
+        yield dict(tile_calls=tile_calls, flat=flat, sg4=sg4, direct=direct, case=case, variant=variant, pair=pair, trial=t["trial_idx"], sha=t["output_sha256"],
                    prompt=t["prompt_sha256"], length=t["prompt_tokens"], emitted=t.get("emitted"),
                    stop=t.get("stop_reason"), ms=t.get("request_total_ms", t["wall_ms"]),
                    ttft=t.get("ttft_ms"), decode=t.get("decode_ms"), widths=hist, rounds=len(rounds))
@@ -116,7 +129,7 @@ def main():
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--assistant", type=Path)
     parser.add_argument("--cases", nargs="+", required=True)
-    parser.add_argument("--variants", nargs="+", required=True, choices=("plain", "off", "cost", "suffix", "adaptive", "direct", "sg4", "flat"))
+    parser.add_argument("--variants", nargs="+", required=True, choices=("plain", "off", "cost", "suffix", "adaptive", *PREFILL))
     for key, default in (("chunk", 2048), ("tokens", 256), ("repeat", 1), ("pairs", 1), ("warmup", 0)):
         parser.add_argument("--" + key, type=int, default=default)
     args = parser.parse_args()

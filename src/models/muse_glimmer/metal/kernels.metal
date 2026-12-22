@@ -4640,7 +4640,7 @@ kernel void mg_dequant_qkvg_nvfp4_bf16(
     dst[3] = bfloat4(f3);
 }
 
-template<int BM, int SG>
+template<int BM, int SG, int BN = 64>
 inline void mg_impl_bf16_gemm_mpp(
     device const bfloat* x,
     device const bfloat* w,
@@ -4648,7 +4648,7 @@ inline void mg_impl_bf16_gemm_mpp(
     constant MgBf16GemmParams& p,
     uint2 tgid)
 {
-    uint n0 = tgid.x * 64u;
+    uint n0 = tgid.x * uint(BN);
     uint m0 = p.m_offset + tgid.y * uint(BM);
     if (n0 >= p.N || m0 >= p.M) return;
     auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
@@ -4657,7 +4657,7 @@ inline void mg_impl_bf16_gemm_mpp(
         const_cast<device bfloat*>(w), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.N)));
     auto tC = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
         y, dextents<int32_t, 2>(int32_t(p.N), int32_t(p.M)));
-    constexpr auto desc = matmul2d_descriptor(BM, 64, static_cast<int>(dynamic_extent), false, true, false);
+    constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false);
     matmul2d<desc, execution_simdgroups<SG>> op;
     auto mA = tA.slice(0, int32_t(m0));
     auto mB = tB.slice(0, int32_t(n0));
@@ -4673,6 +4673,37 @@ kernel void mg_bf16_gemm_mpp128x64_sg8(
     uint2 tgid                   [[threadgroup_position_in_grid]])
 {
     mg_impl_bf16_gemm_mpp<128, 8>(x, w, y, p, tgid);
+}
+
+kernel void mg_bf16_gemm_mpp64x64_sg4(
+    device const bfloat* x       [[buffer(0)]],
+    device const bfloat* w       [[buffer(1)]],
+    device bfloat* y             [[buffer(2)]],
+    constant MgBf16GemmParams& p [[buffer(3)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]])
+{
+    mg_impl_bf16_gemm_mpp<64, 4>(x, w, y, p, tgid);
+}
+
+kernel void mg_bf16_gemm_mpp128x128_sg8(
+    device const bfloat* x       [[buffer(0)]],
+    device const bfloat* w       [[buffer(1)]],
+    device bfloat* y             [[buffer(2)]],
+    constant MgBf16GemmParams& p [[buffer(3)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]])
+{
+    mg_impl_bf16_gemm_mpp<128, 8, 128>(x, w, y, p, tgid);
+}
+
+kernel void mg_bf16_gemm_mpp128x64_grouped(
+    device const bfloat* x       [[buffer(0)]],
+    device const bfloat* w       [[buffer(1)]],
+    device bfloat* y             [[buffer(2)]],
+    constant MgBf16GemmParams& p [[buffer(3)]],
+    uint3 tgid                   [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]])
+{
+    mg_impl_bf16_gemm_mpp<128, 8>(x, w, y, p, uint2(tgid.y, tgid.z * grid.x + tgid.x));
 }
 
 kernel void mg_bf16_gemm_mpp128x64_sg4(
@@ -4804,7 +4835,7 @@ kernel void mg_bf16_qkvg_mpp32x64_sg4(
     mg_impl_bf16_qkvg_mpp<32, 4>(x, w, yq, yk, yv, yg, p, tgid);
 }
 
-template<int BM, int SG>
+template<int BM, int SG, int BN = 64>
 inline void mg_impl_bf16_swiglu_epilogue_mpp(
     device const bfloat* x,
     device const bfloat* w_up,
@@ -4813,14 +4844,14 @@ inline void mg_impl_bf16_swiglu_epilogue_mpp(
     constant MgBf16GemmParams& p,
     uint2 tgid)
 {
-    uint n0 = tgid.x * 64u;
+    uint n0 = tgid.x * uint(BN);
     uint m0 = p.m_offset + tgid.y * uint(BM);
     if (n0 >= p.N || m0 >= p.M) return;
     auto tA = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
         const_cast<device bfloat*>(x), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.M)));
     auto tB = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
         const_cast<device bfloat*>(w_up), dextents<int32_t, 2>(int32_t(p.K), int32_t(p.N)));
-    constexpr auto desc = matmul2d_descriptor(BM, 64, static_cast<int>(dynamic_extent), false, true, false);
+    constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false);
     matmul2d<desc, execution_simdgroups<SG>> op;
     auto mA = tA.slice(0, int32_t(m0));
     auto mB = tB.slice(0, int32_t(n0));
@@ -4849,6 +4880,40 @@ kernel void mg_bf16_gemm_swiglu_epilogue_mpp128x64_sg8(
     uint2 tgid                   [[threadgroup_position_in_grid]])
 {
     mg_impl_bf16_swiglu_epilogue_mpp<128, 8>(x, w_up, gate, y, p, tgid);
+}
+
+kernel void mg_bf16_gemm_swiglu_epilogue_mpp64x64_sg4(
+    device const bfloat* x       [[buffer(0)]],
+    device const bfloat* w_up    [[buffer(1)]],
+    device const bfloat* gate    [[buffer(2)]],
+    device bfloat* y             [[buffer(3)]],
+    constant MgBf16GemmParams& p [[buffer(4)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]])
+{
+    mg_impl_bf16_swiglu_epilogue_mpp<64, 4>(x, w_up, gate, y, p, tgid);
+}
+
+kernel void mg_bf16_gemm_swiglu_epilogue_mpp128x128_sg8(
+    device const bfloat* x       [[buffer(0)]],
+    device const bfloat* w_up    [[buffer(1)]],
+    device const bfloat* gate    [[buffer(2)]],
+    device bfloat* y             [[buffer(3)]],
+    constant MgBf16GemmParams& p [[buffer(4)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]])
+{
+    mg_impl_bf16_swiglu_epilogue_mpp<128, 8, 128>(x, w_up, gate, y, p, tgid);
+}
+
+kernel void mg_bf16_gemm_swiglu_epilogue_mpp128x64_grouped(
+    device const bfloat* x       [[buffer(0)]],
+    device const bfloat* w_up    [[buffer(1)]],
+    device const bfloat* gate    [[buffer(2)]],
+    device bfloat* y             [[buffer(3)]],
+    constant MgBf16GemmParams& p [[buffer(4)]],
+    uint3 tgid                   [[threadgroup_position_in_grid]],
+    uint3 grid [[threadgroups_per_grid]])
+{
+    mg_impl_bf16_swiglu_epilogue_mpp<128, 8>(x, w_up, gate, y, p, uint2(tgid.y, tgid.z * grid.x + tgid.x));
 }
 
 kernel void mg_bf16_gemm_swiglu_epilogue_mpp128x64_sg4(

@@ -57,6 +57,8 @@ public:
         std::string prefill_gemm;
         bool w9_flat = false;
         uint64_t w9_flat_calls = 0;
+        std::string w10_tile = "off";
+        uint64_t w10_calls = 0;
         bool w9_sg4 = false;
         uint64_t w9_sg4_calls = 0;
         bool w9_direct = false;
