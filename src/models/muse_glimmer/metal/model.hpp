@@ -222,6 +222,7 @@ public:
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     void reset_profile();
     void print_profile();
+    void run_prepack_microbench(const std::string& out_json_path);
     void print_loop_stats() const {}
     void run_tp_worker_loop() {}
     void shutdown_tp_workers() {}

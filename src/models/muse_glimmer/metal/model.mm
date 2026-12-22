@@ -2,12 +2,14 @@
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/muse_glimmer/weight_pack.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "metal/kernels_metallib_embed.hpp"
 #else
 #include "metal/kernels_source_embed.hpp"
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -19,6 +21,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace ink {
 
@@ -30,6 +33,8 @@ id<MTLLibrary> g_test_m31_cached_lib = nil;
 id<MTLDevice> g_test_m31_cached_dev = nil;
 std::mutex g_test_res_bf16_mu;
 uint64_t g_test_res_bf16_budget_bytes = 0u;
+std::mutex g_test_prepack_mu;
+uint64_t g_test_prepack_budget_bytes = 0u;
 
 inline float mg_bf16_bits_to_f32(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
@@ -327,6 +332,8 @@ struct MetalNvfp4Weight {
     uint32_t K = 0;
     float gscale = 1.0f;
     bool is_int4 = false;
+    id<MTLBuffer> fp4_packed = nil;
+    MgPrepackMode prepack_layout = MgPrepackMode::Off;
 };
 
 struct MetalLayerWeights {
@@ -349,6 +356,8 @@ struct MetalLayerWeights {
     MetalNvfp4Weight mlp_gate_proj;
     MetalNvfp4Weight mlp_up_proj;
     MetalNvfp4Weight mlp_down_proj;
+    id<MTLBuffer> gate_up_pair_packed = nil;
+    MgPrepackMode gate_up_pair_layout = MgPrepackMode::Off;
     id<MTLBuffer> mlp_gate_bf16 = nil;
     id<MTLBuffer> mlp_up_bf16 = nil;
     id<MTLBuffer> mlp_down_bf16 = nil;
@@ -385,6 +394,8 @@ struct MetalDf2Layer {
     MetalNvfp4Weight gate_proj;
     MetalNvfp4Weight up_proj;
     MetalNvfp4Weight down_proj;
+    id<MTLBuffer> gate_up_pair_packed = nil;
+    MgPrepackMode gate_up_pair_layout = MgPrepackMode::Off;
 };
 
 }
@@ -493,6 +504,16 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> p_lm_v2_sg8 = nil;
         id<MTLComputePipelineState> p_lm_v2_sg16 = nil;
     } int4_psos;
+    struct PrepackPsoBank {
+        id<MTLComputePipelineState> p_linear_sg8 = nil;
+        id<MTLComputePipelineState> p_linear_v2_sg8 = nil;
+        id<MTLComputePipelineState> p_qkvg_sg8 = nil;
+        id<MTLComputePipelineState> p_qkvg_v2_sg8 = nil;
+        id<MTLComputePipelineState> p_gate_up_sg8_2p = nil;
+        id<MTLComputePipelineState> p_gate_up_v2_sg8 = nil;
+    };
+    PrepackPsoBank prepack_psos;
+    PrepackPsoBank int4_prepack_psos;
     bool int4_psos_ready = false;
     bool has_int4_weights = false;
     bool has_nvfp4_weights = false;
@@ -721,6 +742,13 @@ struct MuseGlimmerModel::Impl {
     uint64_t resident_bf16_bytes = 0u;
     uint32_t load_dequant_calls = 0u;
     std::string resident_bf16_reason = "off";
+    MgPrepackMode prepack_req = MgPrepackMode::Off;
+    MgPrepackMode prepack_eff = MgPrepackMode::Off;
+    MgPrepackScope prepack_scope = MgPrepackScope::AllGateUp;
+    size_t prepack_max_mib = 16384u;
+    std::string prepack_fallback_reason = "none";
+    uint64_t prepack_bytes = 0u;
+    double prepack_ms = 0.0;
     int prefix_blit_coalesce_mode = -1;
     bool prefix_blit_coalesce_enabled = false;
     int kv_only_prefill_mode = -1;
@@ -1235,6 +1263,303 @@ struct MuseGlimmerModel::Impl {
         return pso;
     }
 
+    id<MTLComputePipelineState> make_pso_prepack(const char* name, bool is_int4, uint32_t layout_u32,
+                                                 bool optional_ok = true) {
+        if (!lib) return nil;
+        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
+        bool b1 = is_int4;
+        bool b2 = is_int4 && int4_fast_enabled;
+        bool b3 = is_int4 && int4_fast_enabled && packed_unpack_enabled;
+        [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
+        [cv setConstantValue:&b2 type:MTLDataTypeBool atIndex:2];
+        [cv setConstantValue:&b3 type:MTLDataTypeBool atIndex:3];
+        [cv setConstantValue:&layout_u32 type:MTLDataTypeUInt atIndex:4];
+        NSError* err = nil;
+        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
+                                       constantValues:cv
+                                                error:&err];
+        if (!fn) {
+            if (optional_ok) return nil;
+            throw std::runtime_error(std::string("Missing prepack Metal kernel: ") + name);
+        }
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+        if (!pso) {
+            if (optional_ok) return nil;
+            throw std::runtime_error(std::string("Prepack Metal PSO failed for ") + name + ": " +
+                                     (err ? err.localizedDescription.UTF8String : "unknown"));
+        }
+        return pso;
+    }
+
+    PrepackPsoBank build_prepack_pso_bank(bool is_int4, MgPrepackMode mode) {
+        PrepackPsoBank b;
+        const uint32_t lu = (uint32_t)mode;
+        if (lu == 0u || lu > 3u) return b;
+        b.p_gate_up_sg8_2p = make_pso_prepack("mg_nvfp4_gate_up_swiglu_sg8_2p", is_int4, lu, true);
+        b.p_gate_up_v2_sg8 = make_pso_prepack("mg_nvfp4_gate_up_v2_sg8", is_int4, lu, true);
+        if (mode != MgPrepackMode::GateUpPair) {
+            b.p_linear_sg8 = make_pso_prepack("mg_nvfp4_linear_sg8", is_int4, lu, true);
+            b.p_linear_v2_sg8 = make_pso_prepack("mg_nvfp4_linear_v2_sg8", is_int4, lu, true);
+            b.p_qkvg_sg8 = make_pso_prepack("mg_nvfp4_qkvg_sg8", is_int4, lu, true);
+            b.p_qkvg_v2_sg8 = make_pso_prepack("mg_nvfp4_qkvg_v2_sg8", is_int4, lu, true);
+        }
+        return b;
+    }
+
+    void clear_all_prepack_buffers() {
+        auto clr_w = [](MetalNvfp4Weight& w) {
+            w.fp4_packed = nil;
+            w.prepack_layout = MgPrepackMode::Off;
+        };
+        for (auto& lw : layers) {
+            clr_w(lw.q_proj); clr_w(lw.k_proj); clr_w(lw.v_proj); clr_w(lw.gate_proj); clr_w(lw.o_proj);
+            clr_w(lw.mlp_gate_proj); clr_w(lw.mlp_up_proj); clr_w(lw.mlp_down_proj);
+            lw.gate_up_pair_packed = nil;
+            lw.gate_up_pair_layout = MgPrepackMode::Off;
+        }
+        for (auto& dlw : df2_layers) {
+            clr_w(dlw.q_proj); clr_w(dlw.k_proj); clr_w(dlw.v_proj); clr_w(dlw.o_proj);
+            clr_w(dlw.gate_proj); clr_w(dlw.up_proj); clr_w(dlw.down_proj);
+            dlw.gate_up_pair_packed = nil;
+            dlw.gate_up_pair_layout = MgPrepackMode::Off;
+        }
+        prepack_psos = {};
+        int4_prepack_psos = {};
+        prepack_bytes = 0u;
+    }
+
+    void resolve_gate_up_prepack_bind(const MetalNvfp4Weight& wg, const MetalNvfp4Weight& wu,
+                                      id<MTLBuffer> pair_packed, MgPrepackMode pair_layout,
+                                      bool use_v2,
+                                      id<MTLComputePipelineState> __strong& out_pso,
+                                      id<MTLBuffer> __strong& out_wg_fp4,
+                                      id<MTLBuffer> __strong& out_wu_fp4,
+                                      bool& out_is_packed,
+                                      uint64_t& out_packed_bytes) const {
+        out_is_packed = false;
+        out_packed_bytes = 0u;
+        out_wg_fp4 = wg.fp4;
+        out_wu_fp4 = wu.fp4;
+        if (prepack_eff == MgPrepackMode::Off || wg.is_int4 != wu.is_int4) return;
+        const bool i4 = wg.is_int4;
+        const PrepackPsoBank& bank = i4 ? int4_prepack_psos : prepack_psos;
+        id<MTLComputePipelineState> pk_pso = use_v2 ? bank.p_gate_up_v2_sg8 : bank.p_gate_up_sg8_2p;
+        if (pk_pso == nil) return;
+        if (prepack_eff == MgPrepackMode::GateUpPair) {
+            if (pair_layout == MgPrepackMode::GateUpPair && pair_packed != nil) {
+                out_pso = pk_pso;
+                out_wg_fp4 = pair_packed;
+                out_wu_fp4 = pair_packed;
+                out_is_packed = true;
+                out_packed_bytes = (uint64_t)pair_packed.length;
+            }
+        } else if ((prepack_eff == MgPrepackMode::Sg8_32x64 || prepack_eff == MgPrepackMode::Sg8_32x64_Sc) &&
+                   wg.prepack_layout == prepack_eff && wu.prepack_layout == prepack_eff &&
+                   wg.fp4_packed != nil && wu.fp4_packed != nil) {
+            out_pso = pk_pso;
+            out_wg_fp4 = wg.fp4_packed;
+            out_wu_fp4 = wu.fp4_packed;
+            out_is_packed = true;
+            out_packed_bytes = (uint64_t)wg.fp4_packed.length + (uint64_t)wu.fp4_packed.length;
+        }
+    }
+
+    void apply_prepack_at_load() {
+        prepack_eff = MgPrepackMode::Off;
+        prepack_bytes = 0u;
+        prepack_ms = 0.0;
+        if (prepack_req == MgPrepackMode::Off) {
+            prepack_fallback_reason = "disabled";
+            return;
+        }
+        const MgPrepackMode want = resolve_mg_prepack_mode(prepack_req);
+        if (want == MgPrepackMode::Off) {
+            prepack_fallback_reason = "auto_off_unpromoted";
+            return;
+        }
+        if (want == MgPrepackMode::Sg8_32x64_Sc && !has_int4_weights) {
+            prepack_fallback_reason = "sc_coloc_int4_only";
+            return;
+        }
+
+        struct PackJob {
+            bool is_pair = false;
+            MetalNvfp4Weight* w0 = nullptr;
+            MetalNvfp4Weight* w1 = nullptr;
+            id<MTLBuffer> __strong* pair_dst = nullptr;
+            MgPrepackMode* pair_layout = nullptr;
+            size_t need_bytes = 0u;
+        };
+        std::vector<PackJob> jobs;
+        const bool all_sg8 = (prepack_scope == MgPrepackScope::AllSg8);
+        const bool layer0_only = (prepack_scope == MgPrepackScope::Layer0GateUp);
+        const bool is_pair = (want == MgPrepackMode::GateUpPair);
+
+        auto add_single = [&](MetalNvfp4Weight& w) {
+            if (is_pair || !w.fp4 || !w.sc) return;
+            size_t nb = 0u;
+            if (!mg_prepack_compute_bytes(want, w.N, w.K, w.is_int4, nb)) return;
+            jobs.push_back(PackJob{false, &w, nullptr, nullptr, nullptr, nb});
+        };
+        auto add_pair = [&](MetalNvfp4Weight& wg, MetalNvfp4Weight& wu,
+                            id<MTLBuffer> __strong& pbuf, MgPrepackMode& play) {
+            if (!wg.fp4 || !wu.fp4 || !wg.sc || !wu.sc ||
+                wg.N != wu.N || wg.K != wu.K || wg.is_int4 != wu.is_int4) return;
+            if (is_pair) {
+                size_t nb = 0u;
+                if (!mg_prepack_compute_bytes(want, wg.N, wg.K, wg.is_int4, nb)) return;
+                jobs.push_back(PackJob{true, &wg, &wu, &pbuf, &play, nb});
+            } else {
+                add_single(wg);
+                add_single(wu);
+            }
+        };
+
+        for (size_t li = 0; li < layers.size(); ++li) {
+            if (layer0_only && li > 0) break;
+            auto& lw = layers[li];
+            add_pair(lw.mlp_gate_proj, lw.mlp_up_proj, lw.gate_up_pair_packed, lw.gate_up_pair_layout);
+            if (all_sg8 && !is_pair) {
+                add_single(lw.q_proj); add_single(lw.k_proj); add_single(lw.v_proj);
+                add_single(lw.gate_proj); add_single(lw.o_proj); add_single(lw.mlp_down_proj);
+            }
+        }
+        if (!layer0_only && df2_loaded) {
+            for (auto& dlw : df2_layers) {
+                add_pair(dlw.gate_proj, dlw.up_proj, dlw.gate_up_pair_packed, dlw.gate_up_pair_layout);
+                if (all_sg8 && !is_pair) {
+                    add_single(dlw.q_proj); add_single(dlw.k_proj); add_single(dlw.v_proj);
+                    add_single(dlw.o_proj); add_single(dlw.down_proj);
+                }
+            }
+        }
+
+        if (jobs.empty()) {
+            prepack_fallback_reason = "no_eligible_weights";
+            return;
+        }
+        size_t total_need = 0u;
+        for (const auto& j : jobs) {
+            if (total_need > std::numeric_limits<size_t>::max() - j.need_bytes) {
+                prepack_fallback_reason = "size_overflow";
+                return;
+            }
+            total_need += j.need_bytes;
+        }
+        uint64_t override_budget = 0u;
+        {
+            std::lock_guard<std::mutex> lk(g_test_prepack_mu);
+            override_budget = g_test_prepack_budget_bytes;
+        }
+        const uint64_t rec_ws = dev ? (uint64_t)[dev recommendedMaxWorkingSetSize] : 0u;
+        const uint64_t cur_alloc = dev ? (uint64_t)[dev currentAllocatedSize] : 0u;
+        const uint64_t reserve = 2ULL << 30;
+        const uint64_t dev_budget = (rec_ws > cur_alloc + reserve) ? (rec_ws - cur_alloc - reserve) : 0u;
+        const uint64_t cap_bytes = (override_budget > 0u)
+            ? override_budget
+            : std::min<uint64_t>((uint64_t)prepack_max_mib * 1024ULL * 1024ULL, dev_budget);
+        if ((uint64_t)total_need > cap_bytes) {
+            prepack_fallback_reason = "budget_exceeded";
+            fprintf(stderr,
+                    "[warpgrid] Warning: WARPGRID_MG_PREPACK=%s needs %.1f MiB > budget %.1f MiB; falling back to off\n",
+                    mg_prepack_mode_name(want), (double)total_need / (1024.0 * 1024.0),
+                    (double)cap_bytes / (1024.0 * 1024.0));
+            return;
+        }
+
+        const auto tp0 = std::chrono::steady_clock::now();
+        bool need_i4 = false, need_nv = false;
+        for (const auto& j : jobs) {
+            if (j.w0->is_int4) need_i4 = true; else need_nv = true;
+        }
+        if (need_nv) prepack_psos = build_prepack_pso_bank(false, want);
+        if (need_i4) int4_prepack_psos = build_prepack_pso_bank(true, want);
+        const bool any_pso = (need_nv && prepack_psos.p_gate_up_sg8_2p != nil) ||
+                             (need_i4 && int4_prepack_psos.p_gate_up_sg8_2p != nil);
+        if (!any_pso) {
+            clear_all_prepack_buffers();
+            prepack_fallback_reason = "missing_prepack_pso";
+            return;
+        }
+
+        // Allocate shared buffers on the main thread (same MTLResourceStorageModeShared as w.fp4).
+        std::vector<id<MTLBuffer>> bufs(jobs.size(), nil);
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            bufs[i] = [dev newBufferWithLength:std::max<size_t>(16u, jobs[i].need_bytes)
+                                       options:MTLResourceStorageModeShared];
+            if (!bufs[i]) {
+                bufs.clear();
+                clear_all_prepack_buffers();
+                prepack_fallback_reason = "allocation_failed";
+                return;
+            }
+        }
+
+        std::atomic<size_t> next_idx{0u};
+        std::atomic<bool> failed{false};
+        const size_t n_threads = std::min<size_t>(8u, jobs.size());
+        std::vector<std::thread> pool;
+        pool.reserve(n_threads);
+        for (size_t ti = 0; ti < n_threads; ++ti) {
+            pool.emplace_back([&]() {
+                while (true) {
+                    const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                    if (i >= jobs.size()) break;
+                    const PackJob& j = jobs[i];
+                    uint8_t* dst = static_cast<uint8_t*>(bufs[i].contents);
+                    bool ok = false;
+                    if (j.is_pair) {
+                        ok = mg_pack_gate_up_pair(
+                            static_cast<const uint8_t*>(j.w0->fp4.contents),
+                            static_cast<const uint8_t*>(j.w1->fp4.contents),
+                            (size_t)j.w0->fp4.length,
+                            dst, j.need_bytes, j.w0->N, j.w0->K, j.w0->is_int4);
+                    } else if (want == MgPrepackMode::Sg8_32x64) {
+                        ok = mg_pack_sg8_32x64(
+                            static_cast<const uint8_t*>(j.w0->fp4.contents),
+                            (size_t)j.w0->fp4.length,
+                            dst, j.need_bytes, j.w0->N, j.w0->K, j.w0->is_int4);
+                    } else if (want == MgPrepackMode::Sg8_32x64_Sc) {
+                        ok = mg_pack_sg8_32x64_sc_int4(
+                            static_cast<const uint8_t*>(j.w0->fp4.contents),
+                            (size_t)j.w0->fp4.length,
+                            static_cast<const uint8_t*>(j.w0->sc.contents),
+                            (size_t)j.w0->sc.length,
+                            dst, j.need_bytes, j.w0->N, j.w0->K);
+                    }
+                    if (!ok) {
+                        failed.store(true, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+        if (failed.load()) {
+            bufs.clear();
+            clear_all_prepack_buffers();
+            prepack_fallback_reason = "pack_failed";
+            return;
+        }
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            const PackJob& j = jobs[i];
+            if (j.is_pair) {
+                *j.pair_dst = bufs[i];
+                *j.pair_layout = want;
+            } else {
+                j.w0->fp4_packed = bufs[i];
+                j.w0->prepack_layout = want;
+            }
+        }
+        prepack_eff = want;
+        prepack_bytes = (uint64_t)total_need;
+        prepack_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        prepack_fallback_reason = (all_sg8 && is_pair) ? "active_pair_gate_up_only" : "active";
+        fprintf(stderr,
+                "[warpgrid] MuseGlimmer SG8 prepack %s (%s): %zu buffers, %.1f MiB, %.1f ms\n",
+                mg_prepack_mode_name(prepack_eff), mg_prepack_scope_name(prepack_scope),
+                jobs.size(), (double)prepack_bytes / (1024.0 * 1024.0), prepack_ms);
+    }
+
     id<MTLComputePipelineState> make_pso_u32_fc1(const char* name, uint32_t c0, bool is_int4) {
         if (!is_int4) return make_pso_u32(name, c0);
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
@@ -1474,9 +1799,17 @@ struct MuseGlimmerModel::Impl {
         if (!have_fmt || !same_fmt || (i4 && (D & 255u) != 0u)) return false;
 
         const bool is_sg16 = (M > 8u);
+        auto chk_pk = [&](const MetalNvfp4Weight& w) -> bool {
+            return w.N == 0u || (w.prepack_layout == prepack_eff && w.fp4_packed != nil);
+        };
+        id<MTLComputePipelineState> pk_pso = i4 ? int4_prepack_psos.p_qkvg_v2_sg8 : prepack_psos.p_qkvg_v2_sg8;
+        const bool use_pk = !is_sg16 &&
+                            (prepack_eff == MgPrepackMode::Sg8_32x64 ||
+                             prepack_eff == MgPrepackMode::Sg8_32x64_Sc) &&
+                            pk_pso != nil && chk_pk(wq) && chk_pk(wk) && chk_pk(wv) && chk_pk(wg);
         id<MTLComputePipelineState> pso = is_sg16
             ? (i4 ? int4_psos.p_qkvg_v2_sg16 : p_qkvg_v2_sg16)
-            : (i4 ? int4_psos.p_qkvg_v2_sg8 : p_qkvg_v2_sg8);
+            : (use_pk ? pk_pso : (i4 ? int4_psos.p_qkvg_v2_sg8 : p_qkvg_v2_sg8));
         if (pso == nil) return false;
         const uint32_t tq = (Nq + 31u) / 32u;
         const uint32_t tk = (Nk + 31u) / 32u;
@@ -1495,12 +1828,23 @@ struct MuseGlimmerModel::Impl {
         const uint32_t off_g = off_v + splits * stv;
         if (splits > 1u) ensure_splitk_floats((size_t)off_g + (size_t)splits * (size_t)stg);
         light_qkvg_v2_calls++;
+        id<MTLBuffer> fq = use_pk ? wq.fp4_packed : wq.fp4;
+        id<MTLBuffer> fk = use_pk ? wk.fp4_packed : wk.fp4;
+        id<MTLBuffer> fv = use_pk ? wv.fp4_packed : wv.fp4;
+        id<MTLBuffer> fg = use_pk ? wg.fp4_packed : wg.fp4;
+        if (use_pk) {
+            light_prepack_qkvg_calls++;
+            light_prepack_weight_bytes += (Nq > 0u ? (uint64_t)fq.length : 0u) +
+                                          (Nk > 0u ? (uint64_t)fk.length : 0u) +
+                                          (Nv > 0u ? (uint64_t)fv.length : 0u) +
+                                          (Ng > 0u ? (uint64_t)fg.length : 0u);
+        }
         if (trace_dispatch) {
             if (is_df2) df2_qkv_v2_calls++;
             else if (is_sg16) qkvg_v2_sg16_calls++;
             else qkvg_v2_sg8_calls++;
         }
-        id<MTLBuffer> def_fp4 = (Nk > 0u) ? wk.fp4 : (Nq > 0u ? wq.fp4 : (Nv > 0u ? wv.fp4 : wg.fp4));
+        id<MTLBuffer> def_fp4 = (Nk > 0u) ? fk : (Nq > 0u ? fq : (Nv > 0u ? fv : fg));
         id<MTLBuffer> def_sc  = (Nk > 0u) ? wk.sc  : (Nq > 0u ? wq.sc  : (Nv > 0u ? wv.sc  : wg.sc));
         id<MTLBuffer> def_y   = (Nk > 0u) ? yk     : (Nq > 0u ? yq     : (Nv > 0u ? yv     : yg));
         MgSg8QkvgParams qp{
@@ -1510,13 +1854,13 @@ struct MuseGlimmerModel::Impl {
         };
         [enc setComputePipelineState:pso];
         [enc setBuffer:x_buf offset:0 atIndex:0];
-        [enc setBuffer:(Nq > 0u ? wq.fp4 : def_fp4) offset:0 atIndex:1];
+        [enc setBuffer:(Nq > 0u ? fq : def_fp4) offset:0 atIndex:1];
         [enc setBuffer:(Nq > 0u ? wq.sc  : def_sc)  offset:0 atIndex:2];
-        [enc setBuffer:(Nk > 0u ? wk.fp4 : def_fp4) offset:0 atIndex:3];
+        [enc setBuffer:(Nk > 0u ? fk : def_fp4) offset:0 atIndex:3];
         [enc setBuffer:(Nk > 0u ? wk.sc  : def_sc)  offset:0 atIndex:4];
-        [enc setBuffer:(Nv > 0u ? wv.fp4 : def_fp4) offset:0 atIndex:5];
+        [enc setBuffer:(Nv > 0u ? fv : def_fp4) offset:0 atIndex:5];
         [enc setBuffer:(Nv > 0u ? wv.sc  : def_sc)  offset:0 atIndex:6];
-        [enc setBuffer:(Ng > 0u ? wg.fp4 : def_fp4) offset:0 atIndex:7];
+        [enc setBuffer:(Ng > 0u ? fg : def_fp4) offset:0 atIndex:7];
         [enc setBuffer:(Ng > 0u ? wg.sc  : def_sc)  offset:0 atIndex:8];
         [enc setBuffer:(Nq > 0u ? yq : def_y) offset:0 atIndex:9];
         [enc setBuffer:(Nk > 0u ? yk : def_y) offset:0 atIndex:10];
@@ -1597,7 +1941,9 @@ struct MuseGlimmerModel::Impl {
     bool try_encode_gate_up_v2(id<MTLComputeCommandEncoder> enc, uint32_t M,
                                id<MTLBuffer> x_buf,
                                const MetalNvfp4Weight& wg, const MetalNvfp4Weight& wu,
-                               id<MTLBuffer> y_buf, uint32_t I, uint32_t D, bool is_df2) {
+                               id<MTLBuffer> y_buf, uint32_t I, uint32_t D, bool is_df2,
+                               id<MTLBuffer> pair_packed = nil,
+                               MgPrepackMode pair_layout = MgPrepackMode::Off) {
         const uint32_t eff_min_m = (is_df2 && df2_fused_linear_enabled) ? 4u : verify_v2_min_m;
         if (eff_min_m == 0u || M < eff_min_m || M > 16u || I == 0u || D == 0u || (D & 15u) != 0u) {
             return false;
@@ -1609,6 +1955,14 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> pso = is_sg16
             ? (i4 ? int4_psos.p_gate_up_v2_sg16 : p_gate_up_v2_sg16)
             : (i4 ? int4_psos.p_gate_up_v2_sg8 : p_gate_up_v2_sg8);
+        id<MTLBuffer> bind_wg_fp4 = wg.fp4;
+        id<MTLBuffer> bind_wu_fp4 = wu.fp4;
+        bool use_pk = false;
+        uint64_t pk_bytes = 0u;
+        if (!is_sg16) {
+            resolve_gate_up_prepack_bind(wg, wu, pair_packed, pair_layout, true,
+                                         pso, bind_wg_fp4, bind_wu_fp4, use_pk, pk_bytes);
+        }
         if (pso == nil) return false;
         const uint32_t tg_n = (I + 31u) / 32u;
         uint32_t splits = mg_select_v2_gate_up_splits(M, I, D);
@@ -1617,6 +1971,10 @@ struct MuseGlimmerModel::Impl {
         const uint32_t split_stride = 2u * half_st;
         if (splits > 1u) ensure_splitk_floats((size_t)splits * (size_t)split_stride);
         light_gate_up_v2_calls++;
+        if (use_pk) {
+            light_prepack_gate_up_calls++;
+            light_prepack_weight_bytes += pk_bytes;
+        }
         if (trace_dispatch) {
             if (is_df2) df2_gate_up_v2_calls++;
             else if (is_sg16) gate_up_v2_sg16_calls++;
@@ -1625,9 +1983,9 @@ struct MuseGlimmerModel::Impl {
         MgGateUpV2Params gup{M, I, D, wg.gscale, wu.gscale, splits, half_st, split_stride};
         [enc setComputePipelineState:pso];
         [enc setBuffer:x_buf offset:0 atIndex:0];
-        [enc setBuffer:wg.fp4 offset:0 atIndex:1];
+        [enc setBuffer:bind_wg_fp4 offset:0 atIndex:1];
         [enc setBuffer:wg.sc offset:0 atIndex:2];
-        [enc setBuffer:wu.fp4 offset:0 atIndex:3];
+        [enc setBuffer:bind_wu_fp4 offset:0 atIndex:3];
         [enc setBuffer:wu.sc offset:0 atIndex:4];
         [enc setBuffer:y_buf offset:0 atIndex:5];
         [enc setBuffer:(splits > 1u ? d_splitk_buf : y_buf) offset:0 atIndex:6];
@@ -1649,7 +2007,9 @@ struct MuseGlimmerModel::Impl {
     bool try_encode_df2_gate_up(id<MTLComputeCommandEncoder> enc, uint32_t B,
                                 id<MTLBuffer> x_buf,
                                 const MetalNvfp4Weight& wg, const MetalNvfp4Weight& wu,
-                                id<MTLBuffer> y_buf, uint32_t I, uint32_t D) {
+                                id<MTLBuffer> y_buf, uint32_t I, uint32_t D,
+                                id<MTLBuffer> pair_packed = nil,
+                                MgPrepackMode pair_layout = MgPrepackMode::Off) {
         if (!df2_fused_linear_enabled && verify_v2_min_m == 0u) return false;
         const uint32_t df2_min_b = df2_fused_linear_enabled ? 1u : ((verify_v2_min_m > 4u) ? verify_v2_min_m : 1u);
         if (B < df2_min_b || B > 16u || I == 0u || D == 0u || (D & 15u) != 0u) return false;
@@ -1679,18 +2039,30 @@ struct MuseGlimmerModel::Impl {
             id<MTLComputePipelineState> pso = (sg8_var != MgGateUpSg8Mode::Off)
                 ? gate_up_sg8_pso_for(sg8_var, i4) : nil;
             if (pso != nil) {
+                id<MTLBuffer> bind_wg_fp4 = wg.fp4;
+                id<MTLBuffer> bind_wu_fp4 = wu.fp4;
+                bool use_pk = false;
+                uint64_t pk_bytes = 0u;
+                if (sg8_var == MgGateUpSg8Mode::TwoPlane) {
+                    resolve_gate_up_prepack_bind(wg, wu, pair_packed, pair_layout, false,
+                                                 pso, bind_wg_fp4, bind_wu_fp4, use_pk, pk_bytes);
+                }
                 MgNvfp4GateUpParams gup{B, I, D, wg.gscale, wu.gscale};
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:x_buf offset:0 atIndex:0];
-                [enc setBuffer:wg.fp4 offset:0 atIndex:1];
+                [enc setBuffer:bind_wg_fp4 offset:0 atIndex:1];
                 [enc setBuffer:wg.sc offset:0 atIndex:2];
-                [enc setBuffer:wu.fp4 offset:0 atIndex:3];
+                [enc setBuffer:bind_wu_fp4 offset:0 atIndex:3];
                 [enc setBuffer:wu.sc offset:0 atIndex:4];
                 [enc setBuffer:y_buf offset:0 atIndex:5];
                 [enc setBytes:&gup length:sizeof(gup) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake((sg8_var == MgGateUpSg8Mode::EightSg) ? 256 : 128, 1, 1)];
                 light_gate_up_sg8_calls++;
+                if (use_pk) {
+                    light_prepack_gate_up_calls++;
+                    light_prepack_weight_bytes += pk_bytes;
+                }
                 if (trace_dispatch) {
                     df2_gate_up_v2_calls++;
                     gate_up_sg8_variant_calls[(size_t)sg8_var]++;
@@ -1698,7 +2070,7 @@ struct MuseGlimmerModel::Impl {
                 return true;
             }
         }
-        return try_encode_gate_up_v2(enc, B, x_buf, wg, wu, y_buf, I, D, true);
+        return try_encode_gate_up_v2(enc, B, x_buf, wg, wu, y_buf, I, D, true, pair_packed, pair_layout);
     }
 
     void ensure_splitk_floats(size_t n_floats) {
@@ -1899,15 +2271,25 @@ struct MuseGlimmerModel::Impl {
                    ((M > 8u ? (i4 ? int4_psos.p_linear_v2_sg16 : p_linear_v2_sg16)
                             : (i4 ? int4_psos.p_linear_v2_sg8 : p_linear_v2_sg8)) != nil)) {
             const bool is_sg16 = (M > 8u);
+            id<MTLComputePipelineState> pk_pso = i4 ? int4_prepack_psos.p_linear_v2_sg8 : prepack_psos.p_linear_v2_sg8;
+            const bool use_pk = !is_sg16 &&
+                                (prepack_eff == MgPrepackMode::Sg8_32x64 ||
+                                 prepack_eff == MgPrepackMode::Sg8_32x64_Sc) &&
+                                W.prepack_layout == prepack_eff && W.fp4_packed != nil && pk_pso != nil;
             id<MTLComputePipelineState> pso = is_sg16
                 ? (i4 ? int4_psos.p_linear_v2_sg16 : p_linear_v2_sg16)
-                : (i4 ? int4_psos.p_linear_v2_sg8 : p_linear_v2_sg8);
+                : (use_pk ? pk_pso : (i4 ? int4_psos.p_linear_v2_sg8 : p_linear_v2_sg8));
             const uint32_t tg_n = (W.N + 31u) / 32u;
             uint32_t splits = mg_select_v2_linear_tg_splits(M, tg_n, W.K);
             if (splits > 1u && p_splitk_reduce == nil) splits = 1u;
             const uint32_t st = (M * W.N + 3u) & ~3u;
             if (splits > 1u) ensure_splitk_floats((size_t)splits * (size_t)st);
             light_linear_v2_calls++;
+            id<MTLBuffer> w_buf = use_pk ? W.fp4_packed : W.fp4;
+            if (use_pk) {
+                light_prepack_linear_calls++;
+                light_prepack_weight_bytes += (uint64_t)w_buf.length;
+            }
             if (trace_dispatch) {
                 LinearPath lp = is_sg16
                     ? (splits > 1u ? LinearPath::V2Sg16SplitK : LinearPath::V2Sg16)
@@ -1917,7 +2299,7 @@ struct MuseGlimmerModel::Impl {
             MgSg8LinearParams sp{M, W.N, W.K, W.gscale, splits, st};
             [enc setComputePipelineState:pso];
             [enc setBuffer:A offset:0 atIndex:0];
-            [enc setBuffer:W.fp4 offset:0 atIndex:1];
+            [enc setBuffer:w_buf offset:0 atIndex:1];
             [enc setBuffer:W.sc offset:0 atIndex:2];
             [enc setBuffer:C offset:0 atIndex:3];
             [enc setBuffer:(splits > 1u ? d_splitk_buf : C) offset:0 atIndex:4];
@@ -1942,13 +2324,22 @@ struct MuseGlimmerModel::Impl {
             const uint32_t st = (M * W.N + 3u) & ~3u;
             if (splits > 1u) ensure_splitk_floats((size_t)splits * (size_t)st);
             light_linear_sg8_calls++;
+            id<MTLComputePipelineState> pk_pso = i4 ? int4_prepack_psos.p_linear_sg8 : prepack_psos.p_linear_sg8;
+            const bool use_pk = (prepack_eff == MgPrepackMode::Sg8_32x64 ||
+                                 prepack_eff == MgPrepackMode::Sg8_32x64_Sc) &&
+                                W.prepack_layout == prepack_eff && W.fp4_packed != nil && pk_pso != nil;
+            id<MTLBuffer> w_buf = use_pk ? W.fp4_packed : W.fp4;
+            if (use_pk) {
+                light_prepack_linear_calls++;
+                light_prepack_weight_bytes += (uint64_t)w_buf.length;
+            }
             if (trace_dispatch) {
                 record_linear_trace(caller, splits > 1u ? LinearPath::Sg8SplitK : LinearPath::Sg8, M);
             }
             MgSg8LinearParams sp{M, W.N, W.K, W.gscale, splits, st};
-            [enc setComputePipelineState:l_linear_sg8];
+            [enc setComputePipelineState:(use_pk ? pk_pso : l_linear_sg8)];
             [enc setBuffer:A offset:0 atIndex:0];
-            [enc setBuffer:W.fp4 offset:0 atIndex:1];
+            [enc setBuffer:w_buf offset:0 atIndex:1];
             [enc setBuffer:W.sc offset:0 atIndex:2];
             [enc setBuffer:C offset:0 atIndex:3];
             [enc setBuffer:(splits > 1u ? d_splitk_buf : C) offset:0 atIndex:4];
@@ -2184,21 +2575,38 @@ struct MuseGlimmerModel::Impl {
             const uint32_t off_g = off_v + splits * stk;
             if (splits > 1u) ensure_splitk_floats((size_t)off_g + (size_t)splits * (size_t)stq);
             light_qkvg_sg8_calls++;
+            id<MTLComputePipelineState> pk_pso = i4 ? int4_prepack_psos.p_qkvg_sg8 : prepack_psos.p_qkvg_sg8;
+            const bool use_pk = (prepack_eff == MgPrepackMode::Sg8_32x64 ||
+                                 prepack_eff == MgPrepackMode::Sg8_32x64_Sc) &&
+                                pk_pso != nil &&
+                                lw.q_proj.prepack_layout == prepack_eff && lw.q_proj.fp4_packed != nil &&
+                                lw.k_proj.prepack_layout == prepack_eff && lw.k_proj.fp4_packed != nil &&
+                                lw.v_proj.prepack_layout == prepack_eff && lw.v_proj.fp4_packed != nil &&
+                                lw.gate_proj.prepack_layout == prepack_eff && lw.gate_proj.fp4_packed != nil;
+            id<MTLBuffer> fq = use_pk ? lw.q_proj.fp4_packed : lw.q_proj.fp4;
+            id<MTLBuffer> fk = use_pk ? lw.k_proj.fp4_packed : lw.k_proj.fp4;
+            id<MTLBuffer> fv = use_pk ? lw.v_proj.fp4_packed : lw.v_proj.fp4;
+            id<MTLBuffer> fg = use_pk ? lw.gate_proj.fp4_packed : lw.gate_proj.fp4;
+            if (use_pk) {
+                light_prepack_qkvg_calls++;
+                light_prepack_weight_bytes += (uint64_t)fq.length + (uint64_t)fk.length +
+                                              (uint64_t)fv.length + (uint64_t)fg.length;
+            }
             if (trace_dispatch) qkvg_sg8_calls++;
             MgSg8QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
                 lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale,
                 splits, 0u, stq, stk, stk, stq, off_q, off_k, off_v, off_g
             };
-            [enc setComputePipelineState:l_qkvg_sg8];
+            [enc setComputePipelineState:(use_pk ? pk_pso : l_qkvg_sg8)];
             [enc setBuffer:d_norm offset:0 atIndex:0];
-            [enc setBuffer:lw.q_proj.fp4 offset:0 atIndex:1];
+            [enc setBuffer:fq offset:0 atIndex:1];
             [enc setBuffer:lw.q_proj.sc offset:0 atIndex:2];
-            [enc setBuffer:lw.k_proj.fp4 offset:0 atIndex:3];
+            [enc setBuffer:fk offset:0 atIndex:3];
             [enc setBuffer:lw.k_proj.sc offset:0 atIndex:4];
-            [enc setBuffer:lw.v_proj.fp4 offset:0 atIndex:5];
+            [enc setBuffer:fv offset:0 atIndex:5];
             [enc setBuffer:lw.v_proj.sc offset:0 atIndex:6];
-            [enc setBuffer:lw.gate_proj.fp4 offset:0 atIndex:7];
+            [enc setBuffer:fg offset:0 atIndex:7];
             [enc setBuffer:lw.gate_proj.sc offset:0 atIndex:8];
             [enc setBuffer:d_q offset:0 atIndex:9];
             [enc setBuffer:d_k offset:0 atIndex:10];
@@ -2416,17 +2824,31 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (const MgGateUpSg8Mode sg8_var = resolve_gate_up_sg8_variant(i4);
                    sg8_var != MgGateUpSg8Mode::Off && M <= 8u && I > 0u && D > 0u && (D & 15u) == 0u) {
+            id<MTLComputePipelineState> pso = gate_up_sg8_pso_for(sg8_var, i4);
+            id<MTLBuffer> bind_wg_fp4 = lw.mlp_gate_proj.fp4;
+            id<MTLBuffer> bind_wu_fp4 = lw.mlp_up_proj.fp4;
+            bool use_pk = false;
+            uint64_t pk_bytes = 0u;
+            if (sg8_var == MgGateUpSg8Mode::TwoPlane) {
+                resolve_gate_up_prepack_bind(lw.mlp_gate_proj, lw.mlp_up_proj,
+                                             lw.gate_up_pair_packed, lw.gate_up_pair_layout, false,
+                                             pso, bind_wg_fp4, bind_wu_fp4, use_pk, pk_bytes);
+            }
             light_gate_up_sg8_calls++;
+            if (use_pk) {
+                light_prepack_gate_up_calls++;
+                light_prepack_weight_bytes += pk_bytes;
+            }
             if (trace_dispatch) {
                 gate_up_sg8_calls++;
                 gate_up_sg8_variant_calls[(size_t)sg8_var]++;
             }
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
-            [enc setComputePipelineState:gate_up_sg8_pso_for(sg8_var, i4)];
+            [enc setComputePipelineState:pso];
             [enc setBuffer:d_norm offset:0 atIndex:0];
-            [enc setBuffer:lw.mlp_gate_proj.fp4 offset:0 atIndex:1];
+            [enc setBuffer:bind_wg_fp4 offset:0 atIndex:1];
             [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
-            [enc setBuffer:lw.mlp_up_proj.fp4 offset:0 atIndex:3];
+            [enc setBuffer:bind_wu_fp4 offset:0 atIndex:3];
             [enc setBuffer:lw.mlp_up_proj.sc offset:0 atIndex:4];
             [enc setBuffer:d_mlp_act offset:0 atIndex:5];
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
@@ -2434,7 +2856,8 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake((sg8_var == MgGateUpSg8Mode::EightSg) ? 256 : 128, 1, 1)];
         } else if (M >= 9u && M <= 16u &&
                    try_encode_gate_up_v2(enc, M, d_norm, lw.mlp_gate_proj, lw.mlp_up_proj,
-                                         d_mlp_act, I, D, false)) {
+                                         d_mlp_act, I, D, false,
+                                         lw.gate_up_pair_packed, lw.gate_up_pair_layout)) {
             return;
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
                    I > 0u && D > 0u && (D & 63u) == 0u && l_gate_up32 != nil) {
@@ -2983,6 +3406,10 @@ struct MuseGlimmerModel::Impl {
         p_attn_gqa_reduce = nil;
         p_df2_select_top16 = nil;
         int4_psos = {};
+        clear_all_prepack_buffers();
+        prepack_eff = MgPrepackMode::Off;
+        prepack_fallback_reason = "none";
+        prepack_ms = 0.0;
         int4_psos_ready = false;
         has_int4_weights = false;
         has_nvfp4_weights = false;
@@ -3078,6 +3505,12 @@ struct MuseGlimmerModel::Impl {
         d.opt_profile_req = mg_opt_profile_name(opt_profile_req);
         d.opt_profile = mg_opt_profile_name(opt_profile_effective);
         d.gpu_df2_verify = mg_gpu_df2_verify_mode_name(gpu_df2_verify_mode);
+        d.prepack_req = mg_prepack_mode_name(prepack_req);
+        d.prepack_eff = mg_prepack_mode_name(prepack_eff);
+        d.prepack_scope = mg_prepack_scope_name(prepack_scope);
+        d.prepack_fallback_reason = prepack_fallback_reason;
+        d.prepack_bytes = prepack_bytes;
+        d.prepack_ms = prepack_ms;
         d.pso_summary = pso_summary_str;
         d.fallback_reason = last_fallback_reason;
         d.dequant_calls = dequant_calls;
@@ -3579,7 +4012,8 @@ struct MuseGlimmerModel::Impl {
             encode_df2_conv_proj_and_conv0(enc, df2_x, dlw.mlp_conv_proj, dlw.mlp_conv_base,
                                            df2_dyn, df2_xc, B, D, (uint32_t)df2_group_size, dyn_dim);
 
-            if (!try_encode_df2_gate_up(enc, B, df2_xc, dlw.gate_proj, dlw.up_proj, df2_mlp_g, I, D)) {
+            if (!try_encode_df2_gate_up(enc, B, df2_xc, dlw.gate_proj, dlw.up_proj, df2_mlp_g, I, D,
+                                        dlw.gate_up_pair_packed, dlw.gate_up_pair_layout)) {
                 encode_linear(enc, B, df2_xc, dlw.gate_proj, df2_mlp_g, LinearCaller::Df2Draft);
                 encode_linear(enc, B, df2_xc, dlw.up_proj, df2_mlp_u, LinearCaller::Df2Draft);
                 {
@@ -4399,6 +4833,27 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
         impl_->opt_profile_req = (MgOptProfile)parsed.mode;
     }
+    {
+        const char* ppev = std::getenv("WARPGRID_MG_PREPACK");
+        const auto parsed = parse_mg_prepack_env(ppev);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_PREPACK='%s'; keeping default off\n",
+                    ppev);
+        }
+        impl_->prepack_req = parsed.mode;
+    }
+    {
+        const char* psev = std::getenv("WARPGRID_MG_PREPACK_SCOPE");
+        const auto parsed = parse_mg_prepack_scope_env(psev);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_PREPACK_SCOPE='%s'; keeping default all_gate_up\n",
+                    psev);
+        }
+        impl_->prepack_scope = parsed.scope;
+    }
+    impl_->prepack_max_mib = parse_mg_prepack_max_mib_env(std::getenv("WARPGRID_MG_PREPACK_MAX_MIB"), 16384u);
     cfg = MuseGlimmerConfig::load(model_dir + "/config.json");
     impl_->logit_softcap = cfg.final_logit_softcapping;
     cfg.final_logit_softcapping = 0.0f;
@@ -4969,6 +5424,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
     }
 
+    impl_->apply_prepack_at_load();
+
     // E8a/E8b: Load-time resident BF16 weights (opt-in via WARPGRID_MG_RESIDENT_BF16=ffn|all_linear; default off).
     if (impl_->resident_bf16_mode != MgResidentBf16Mode::Off) {
         const bool req_all = (impl_->resident_bf16_mode == MgResidentBf16Mode::AllLinear);
@@ -5236,7 +5693,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
             const size_t rec_ws = (size_t)[impl_->dev recommendedMaxWorkingSetSize];
             const size_t est_base = impl_->weight_bytes_total + impl_->kv_bytes_total +
-                                    (size_t)impl_->resident_bf16_bytes;
+                                    (size_t)impl_->resident_bf16_bytes + (size_t)impl_->prepack_bytes;
             const size_t cur_alloc = (size_t)[impl_->dev currentAllocatedSize];
             const size_t base_used = std::max(cur_alloc, est_base);
             const size_t safety_reserve = 2ULL << 30;
@@ -7455,6 +7912,706 @@ int run_int4_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t 
     return (total == 1u) ? picked : -1;
 }
 
+void set_prepack_test_budget_bytes(uint64_t bytes) {
+    std::lock_guard<std::mutex> lk(g_test_prepack_mu);
+    g_test_prepack_budget_bytes = bytes;
+}
+
+struct PrepackStateSnapshot {
+    int req = 0;
+    int eff = 0;
+    int scope = 0;
+    uint64_t prepack_bytes = 0u;
+    double prepack_ms = 0.0;
+    uint64_t light_prepack_gate_up_calls = 0u;
+    uint64_t light_prepack_linear_calls = 0u;
+    uint64_t light_prepack_qkvg_calls = 0u;
+    uint64_t light_prepack_weight_bytes = 0u;
+    char fallback_reason[64] = {};
+};
+
+PrepackStateSnapshot inspect_prepack_state(const MuseGlimmerModel& m) {
+    const auto* impl = MgTestAccess::impl(m);
+    PrepackStateSnapshot s;
+    s.req = (int)impl->prepack_req;
+    s.eff = (int)impl->prepack_eff;
+    s.scope = (int)impl->prepack_scope;
+    s.prepack_bytes = impl->prepack_bytes;
+    s.prepack_ms = impl->prepack_ms;
+    s.light_prepack_gate_up_calls = impl->light_prepack_gate_up_calls;
+    s.light_prepack_linear_calls = impl->light_prepack_linear_calls;
+    s.light_prepack_qkvg_calls = impl->light_prepack_qkvg_calls;
+    s.light_prepack_weight_bytes = impl->light_prepack_weight_bytes;
+    std::snprintf(s.fallback_reason, sizeof(s.fallback_reason), "%s", impl->prepack_fallback_reason.c_str());
+    return s;
+}
+
+void run_prepack_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
+                              bool is_int4, bool use_v2, int layout_mode, uint32_t splits,
+                              const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
+                              float gscale, uint16_t* h_y, uint32_t guard_elems, uint16_t canary) {
+    auto* impl = MgTestAccess::impl(m);
+    if (is_int4) impl->ensure_int4_psos();
+    const char* kname = use_v2 ? "mg_nvfp4_linear_v2_sg8" : "mg_nvfp4_linear_sg8";
+    id<MTLComputePipelineState> pso = (layout_mode == 0)
+        ? (is_int4 ? (use_v2 ? impl->int4_psos.p_linear_v2_sg8 : impl->int4_psos.p_linear_sg8)
+                   : (use_v2 ? impl->p_linear_v2_sg8 : impl->p_linear_sg8))
+        : impl->make_pso_prepack(kname, is_int4, (uint32_t)layout_mode, false);
+    if (pso == nil) throw std::runtime_error(std::string("Missing PSO for linear prepack probe: ") + kname);
+    @autoreleasepool {
+        const size_t x_bytes = (size_t)M * (size_t)K * 2u;
+        const size_t w_bytes = (size_t)N * (size_t)(K >> 1u);
+        const size_t s_bytes = is_int4 ? ((size_t)N * (size_t)(K >> 8u) * 4u) : ((size_t)N * (size_t)(K >> 4u));
+        const size_t y_elems = (size_t)M * (size_t)N + (size_t)guard_elems;
+        id<MTLBuffer> bX = impl->alloc_shared(x_bytes);
+        id<MTLBuffer> bS = impl->alloc_shared(s_bytes);
+        id<MTLBuffer> bY = impl->alloc_shared(y_elems * 2u);
+        std::memcpy(bX.contents, h_x, x_bytes);
+        std::memcpy(bS.contents, h_sc, s_bytes);
+        std::fill_n((uint16_t*)bY.contents, y_elems, canary);
+        id<MTLBuffer> bW = nil;
+        if (layout_mode == 0) {
+            bW = impl->alloc_shared(w_bytes);
+            std::memcpy(bW.contents, h_fp4, w_bytes);
+        } else {
+            size_t pk_bytes = 0u;
+            if (!mg_prepack_compute_bytes((MgPrepackMode)layout_mode, N, K, is_int4, pk_bytes)) {
+                throw std::runtime_error("linear prepack shape unsupported");
+            }
+            bW = impl->alloc_shared(pk_bytes);
+            bool ok = (layout_mode == 1)
+                ? mg_pack_sg8_32x64(h_fp4, w_bytes, (uint8_t*)bW.contents, pk_bytes, N, K, is_int4)
+                : mg_pack_sg8_32x64_sc_int4(h_fp4, w_bytes, h_sc, s_bytes, (uint8_t*)bW.contents, pk_bytes, N, K);
+            if (!ok) throw std::runtime_error("linear prepack pack failed");
+        }
+        const uint32_t st = (M * N + 3u) & ~3u;
+        id<MTLBuffer> bPart = (splits > 1u) ? impl->alloc_private((size_t)splits * (size_t)st * sizeof(float)) : bY;
+        MgSg8LinearParams sp{M, N, K, gscale, splits, st};
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bX offset:0 atIndex:0];
+        [enc setBuffer:bW offset:0 atIndex:1];
+        [enc setBuffer:bS offset:0 atIndex:2];
+        [enc setBuffer:bY offset:0 atIndex:3];
+        [enc setBuffer:bPart offset:0 atIndex:4];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, 1, splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (splits > 1u) {
+            MgSplitKReduceParams rp{M * N, st, splits, 0u};
+            uint32_t n4 = (M * N + 3u) / 4u;
+            [enc setComputePipelineState:impl->p_splitk_reduce];
+            [enc setBuffer:bPart offset:0 atIndex:0];
+            [enc setBuffer:bY offset:0 atIndex:1];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error("linear prepack probe GPU failed");
+        }
+        std::memcpy(h_y, bY.contents, y_elems * 2u);
+    }
+}
+
+void run_prepack_qkvg_probe(MuseGlimmerModel& m, uint32_t M, uint32_t K,
+                            uint32_t Nq, uint32_t Nk, uint32_t Nv, uint32_t Ng,
+                            bool is_int4, bool use_v2, int layout_mode, uint32_t splits,
+                            const uint16_t* h_x,
+                            const uint8_t* h_q_fp4, const uint8_t* h_q_sc, float gsq,
+                            const uint8_t* h_k_fp4, const uint8_t* h_k_sc, float gsk,
+                            const uint8_t* h_v_fp4, const uint8_t* h_v_sc, float gsv,
+                            const uint8_t* h_g_fp4, const uint8_t* h_g_sc, float gsg,
+                            uint16_t* h_yq, uint16_t* h_yk, uint16_t* h_yv, uint16_t* h_yg) {
+    auto* impl = MgTestAccess::impl(m);
+    if (is_int4) impl->ensure_int4_psos();
+    const char* kname = use_v2 ? "mg_nvfp4_qkvg_v2_sg8" : "mg_nvfp4_qkvg_sg8";
+    id<MTLComputePipelineState> pso = (layout_mode == 0)
+        ? (is_int4 ? (use_v2 ? impl->int4_psos.p_qkvg_v2_sg8 : impl->int4_psos.p_qkvg_sg8)
+                   : (use_v2 ? impl->p_qkvg_v2_sg8 : impl->p_qkvg_sg8))
+        : impl->make_pso_prepack(kname, is_int4, (uint32_t)layout_mode, false);
+    if (pso == nil) throw std::runtime_error(std::string("Missing PSO for qkvg prepack probe: ") + kname);
+    @autoreleasepool {
+        auto mk_w = [&](uint32_t N, const uint8_t* wf, const uint8_t* ws) -> id<MTLBuffer> {
+            const size_t w_bytes = (size_t)N * (size_t)(K >> 1u);
+            const size_t s_bytes = is_int4 ? ((size_t)N * (size_t)(K >> 8u) * 4u) : ((size_t)N * (size_t)(K >> 4u));
+            if (layout_mode == 0) {
+                id<MTLBuffer> b = impl->alloc_shared(w_bytes);
+                std::memcpy(b.contents, wf, w_bytes);
+                return b;
+            }
+            size_t pk_bytes = 0u;
+            if (!mg_prepack_compute_bytes((MgPrepackMode)layout_mode, N, K, is_int4, pk_bytes)) {
+                throw std::runtime_error("qkvg prepack shape unsupported");
+            }
+            id<MTLBuffer> b = impl->alloc_shared(pk_bytes);
+            bool ok = (layout_mode == 1)
+                ? mg_pack_sg8_32x64(wf, w_bytes, (uint8_t*)b.contents, pk_bytes, N, K, is_int4)
+                : mg_pack_sg8_32x64_sc_int4(wf, w_bytes, ws, s_bytes, (uint8_t*)b.contents, pk_bytes, N, K);
+            if (!ok) throw std::runtime_error("qkvg prepack pack failed");
+            return b;
+        };
+        auto mk_s = [&](uint32_t N, const uint8_t* ws) -> id<MTLBuffer> {
+            const size_t s_bytes = is_int4 ? ((size_t)N * (size_t)(K >> 8u) * 4u) : ((size_t)N * (size_t)(K >> 4u));
+            id<MTLBuffer> b = impl->alloc_shared(s_bytes);
+            std::memcpy(b.contents, ws, s_bytes);
+            return b;
+        };
+        const size_t x_bytes = (size_t)M * (size_t)K * 2u;
+        id<MTLBuffer> bX = impl->alloc_shared(x_bytes);
+        std::memcpy(bX.contents, h_x, x_bytes);
+        id<MTLBuffer> bWq = mk_w(Nq, h_q_fp4, h_q_sc), bSq = mk_s(Nq, h_q_sc);
+        id<MTLBuffer> bWk = mk_w(Nk, h_k_fp4, h_k_sc), bSk = mk_s(Nk, h_k_sc);
+        id<MTLBuffer> bWv = mk_w(Nv, h_v_fp4, h_v_sc), bSv = mk_s(Nv, h_v_sc);
+        id<MTLBuffer> bWg = mk_w(Ng, h_g_fp4, h_g_sc), bSg = mk_s(Ng, h_g_sc);
+        id<MTLBuffer> bYq = impl->alloc_shared((size_t)M * Nq * 2u);
+        id<MTLBuffer> bYk = impl->alloc_shared((size_t)M * Nk * 2u);
+        id<MTLBuffer> bYv = impl->alloc_shared((size_t)M * Nv * 2u);
+        id<MTLBuffer> bYg = impl->alloc_shared((size_t)M * Ng * 2u);
+        const uint32_t stq = (M * Nq + 3u) & ~3u, stk = (M * Nk + 3u) & ~3u;
+        const uint32_t stv = (M * Nv + 3u) & ~3u, stg = (M * Ng + 3u) & ~3u;
+        const uint32_t off_q = 0u, off_k = splits * stq, off_v = off_k + splits * stk, off_g = off_v + splits * stv;
+        const uint32_t tg_total = (Nq + 31u) / 32u + (Nk + 31u) / 32u + (Nv + 31u) / 32u + (Ng + 31u) / 32u;
+        id<MTLBuffer> bPart = (splits > 1u)
+            ? impl->alloc_private(((size_t)off_g + (size_t)splits * stg) * sizeof(float)) : bYq;
+        MgSg8QkvgParams qp{M, K, Nq, Nk, Nv, Ng, gsq, gsk, gsv, gsg, splits, 0u, stq, stk, stv, stg, off_q, off_k, off_v, off_g};
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bX offset:0 atIndex:0];
+        [enc setBuffer:bWq offset:0 atIndex:1]; [enc setBuffer:bSq offset:0 atIndex:2];
+        [enc setBuffer:bWk offset:0 atIndex:3]; [enc setBuffer:bSk offset:0 atIndex:4];
+        [enc setBuffer:bWv offset:0 atIndex:5]; [enc setBuffer:bSv offset:0 atIndex:6];
+        [enc setBuffer:bWg offset:0 atIndex:7]; [enc setBuffer:bSg offset:0 atIndex:8];
+        [enc setBuffer:bYq offset:0 atIndex:9]; [enc setBuffer:bYk offset:0 atIndex:10];
+        [enc setBuffer:bYv offset:0 atIndex:11]; [enc setBuffer:bYg offset:0 atIndex:12];
+        [enc setBuffer:bPart offset:0 atIndex:13];
+        [enc setBytes:&qp length:sizeof(qp) atIndex:14];
+        [enc dispatchThreadgroups:MTLSizeMake(tg_total, 1, splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (splits > 1u) {
+            auto enc_red = [&](id<MTLBuffer> dst, uint32_t ne, uint32_t st, uint32_t off) {
+                MgSplitKReduceParams rp{ne, st, splits, off};
+                uint32_t n4 = (ne + 3u) / 4u;
+                [enc setComputePipelineState:impl->p_splitk_reduce];
+                [enc setBuffer:bPart offset:0 atIndex:0];
+                [enc setBuffer:dst offset:0 atIndex:1];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            };
+            enc_red(bYq, M * Nq, stq, off_q);
+            enc_red(bYk, M * Nk, stk, off_k);
+            enc_red(bYv, M * Nv, stv, off_v);
+            enc_red(bYg, M * Ng, stg, off_g);
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error("qkvg prepack probe GPU failed");
+        }
+        std::memcpy(h_yq, bYq.contents, (size_t)M * Nq * 2u);
+        std::memcpy(h_yk, bYk.contents, (size_t)M * Nk * 2u);
+        std::memcpy(h_yv, bYv.contents, (size_t)M * Nv * 2u);
+        std::memcpy(h_yg, bYg.contents, (size_t)M * Ng * 2u);
+    }
+}
+
+void run_prepack_gate_up_probe(MuseGlimmerModel& m, uint32_t M, uint32_t I, uint32_t D,
+                               bool is_int4, bool use_v2, int layout_mode, uint32_t splits,
+                               const uint16_t* h_x,
+                               const uint8_t* h_g_fp4, const uint8_t* h_g_sc, float gsg,
+                               const uint8_t* h_u_fp4, const uint8_t* h_u_sc, float gsu,
+                               uint16_t* h_y, uint32_t guard_elems, uint16_t canary) {
+    auto* impl = MgTestAccess::impl(m);
+    if (is_int4) impl->ensure_int4_psos();
+    const char* kname = use_v2 ? "mg_nvfp4_gate_up_v2_sg8" : "mg_nvfp4_gate_up_swiglu_sg8_2p";
+    id<MTLComputePipelineState> pso = (layout_mode == 0)
+        ? (is_int4 ? (use_v2 ? impl->int4_psos.p_gate_up_v2_sg8 : impl->int4_psos.p_gate_up_sg8_2p)
+                   : (use_v2 ? impl->p_gate_up_v2_sg8 : impl->p_gate_up_sg8_2p))
+        : impl->make_pso_prepack(kname, is_int4, (uint32_t)layout_mode, false);
+    if (pso == nil) throw std::runtime_error(std::string("Missing PSO for gate_up prepack probe: ") + kname);
+    @autoreleasepool {
+        const size_t x_bytes = (size_t)M * (size_t)D * 2u;
+        const size_t w_bytes = (size_t)I * (size_t)(D >> 1u);
+        const size_t s_bytes = is_int4 ? ((size_t)I * (size_t)(D >> 8u) * 4u) : ((size_t)I * (size_t)(D >> 4u));
+        const size_t y_elems = (size_t)M * (size_t)I + (size_t)guard_elems;
+        id<MTLBuffer> bX = impl->alloc_shared(x_bytes);
+        id<MTLBuffer> bSg = impl->alloc_shared(s_bytes);
+        id<MTLBuffer> bSu = impl->alloc_shared(s_bytes);
+        id<MTLBuffer> bY = impl->alloc_shared(y_elems * 2u);
+        std::memcpy(bX.contents, h_x, x_bytes);
+        std::memcpy(bSg.contents, h_g_sc, s_bytes);
+        std::memcpy(bSu.contents, h_u_sc, s_bytes);
+        std::fill_n((uint16_t*)bY.contents, y_elems, canary);
+        id<MTLBuffer> bWg = nil, bWu = nil;
+        if (layout_mode == 0) {
+            bWg = impl->alloc_shared(w_bytes);
+            bWu = impl->alloc_shared(w_bytes);
+            std::memcpy(bWg.contents, h_g_fp4, w_bytes);
+            std::memcpy(bWu.contents, h_u_fp4, w_bytes);
+        } else if (layout_mode == 2) {
+            size_t pk_bytes = 0u;
+            if (!mg_prepack_compute_bytes(MgPrepackMode::GateUpPair, I, D, is_int4, pk_bytes)) {
+                throw std::runtime_error("gate_up pair shape unsupported");
+            }
+            bWg = impl->alloc_shared(pk_bytes);
+            bWu = bWg;
+            if (!mg_pack_gate_up_pair(h_g_fp4, h_u_fp4, w_bytes, (uint8_t*)bWg.contents, pk_bytes, I, D, is_int4)) {
+                throw std::runtime_error("gate_up pair pack failed");
+            }
+        } else {
+            size_t pk_bytes = 0u;
+            if (!mg_prepack_compute_bytes((MgPrepackMode)layout_mode, I, D, is_int4, pk_bytes)) {
+                throw std::runtime_error("gate_up prepack shape unsupported");
+            }
+            bWg = impl->alloc_shared(pk_bytes);
+            bWu = impl->alloc_shared(pk_bytes);
+            bool okg = (layout_mode == 1)
+                ? mg_pack_sg8_32x64(h_g_fp4, w_bytes, (uint8_t*)bWg.contents, pk_bytes, I, D, is_int4)
+                : mg_pack_sg8_32x64_sc_int4(h_g_fp4, w_bytes, h_g_sc, s_bytes, (uint8_t*)bWg.contents, pk_bytes, I, D);
+            bool oku = (layout_mode == 1)
+                ? mg_pack_sg8_32x64(h_u_fp4, w_bytes, (uint8_t*)bWu.contents, pk_bytes, I, D, is_int4)
+                : mg_pack_sg8_32x64_sc_int4(h_u_fp4, w_bytes, h_u_sc, s_bytes, (uint8_t*)bWu.contents, pk_bytes, I, D);
+            if (!okg || !oku) throw std::runtime_error("gate_up prepack pack failed");
+        }
+        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bX offset:0 atIndex:0];
+        [enc setBuffer:bWg offset:0 atIndex:1];
+        [enc setBuffer:bSg offset:0 atIndex:2];
+        [enc setBuffer:bWu offset:0 atIndex:3];
+        [enc setBuffer:bSu offset:0 atIndex:4];
+        [enc setBuffer:bY offset:0 atIndex:5];
+        if (!use_v2) {
+            MgNvfp4GateUpParams gup{M, I, D, gsg, gsu};
+            [enc setBytes:&gup length:sizeof(gup) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            const uint32_t half_st = (M * I + 3u) & ~3u;
+            const uint32_t split_stride = 2u * half_st;
+            id<MTLBuffer> bPart = (splits > 1u)
+                ? impl->alloc_private((size_t)splits * (size_t)split_stride * sizeof(float)) : bY;
+            MgGateUpV2Params gup{M, I, D, gsg, gsu, splits, half_st, split_stride};
+            [enc setBuffer:bPart offset:0 atIndex:6];
+            [enc setBytes:&gup length:sizeof(gup) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            if (splits > 1u) {
+                uint32_t n4 = (M * I + 3u) / 4u;
+                [enc setComputePipelineState:impl->p_gate_up_splitk_reduce];
+                [enc setBuffer:bPart offset:0 atIndex:0];
+                [enc setBuffer:bY offset:0 atIndex:1];
+                [enc setBytes:&gup length:sizeof(gup) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            throw std::runtime_error("gate_up prepack probe GPU failed");
+        }
+        std::memcpy(h_y, bY.contents, y_elems * 2u);
+    }
+}
+
 } // namespace mg_test_internal
+
+void MuseGlimmerModel::run_prepack_microbench(const std::string& out_json_path) {
+    auto* impl = impl_.get();
+    if (impl->layers.empty()) {
+        throw std::runtime_error("run_prepack_microbench called with no loaded layers");
+    }
+    const uint32_t n_layers = (uint32_t)impl->layers.size();
+    const uint32_t D = (uint32_t)cfg.hidden_size;
+    const uint32_t I = (uint32_t)cfg.intermediate_size;
+    const uint32_t Qdim = (uint32_t)cfg.num_attention_heads * (uint32_t)cfg.head_dim;
+    const uint32_t KVdim = (uint32_t)cfg.num_key_value_heads * (uint32_t)cfg.head_dim;
+    const bool i4 = impl->layers[0].mlp_gate_proj.is_int4;
+    if (i4) impl->ensure_int4_psos();
+
+    auto median_of = [](std::vector<double>& v) -> double {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    auto pct_of = [](std::vector<double>& v, double q) -> double {
+        if (v.empty()) return 0.0;
+        std::sort(v.begin(), v.end());
+        return v[std::min(v.size() - 1, (size_t)(q * v.size()))];
+    };
+
+    std::ofstream jf(out_json_path);
+    if (!jf) throw std::runtime_error("Cannot open --bench-prepack-micro output: " + out_json_path);
+
+    jf << "{\"schema_version\":\"w5.prepack_micro.v1\""
+       << ",\"gpu\":\"" << impl->gpu_name << "\""
+       << ",\"metal_std\":\"" << (impl->metal4_lib ? "metal4.0" : "metal3.1") << "\""
+       << ",\"quant_format\":\"" << impl->quant_format_name() << "\""
+       << ",\"opt_profile\":\"" << mg_opt_profile_name(impl->opt_profile_effective) << "\""
+       << ",\"verify_v2\":\"" << mg_verify_v2_mode_name(impl->verify_v2_min_m) << "\""
+       << ",\"gate_up_sg8\":\"" << mg_gate_up_sg8_mode_name(impl->resolve_gate_up_sg8_variant(i4)) << "\""
+       << ",\"df2_loaded\":" << (impl->df2_loaded ? "true" : "false")
+       << ",\"n_layers\":" << n_layers
+       << ",\"D\":" << D << ",\"I\":" << I << ",\"Qdim\":" << Qdim << ",\"KVdim\":" << KVdim;
+
+    // 1) PSO Diagnosis across M = 1,4,7,8,9 + DF2 B = 8
+    jf << ",\"pso_diagnosis\":[";
+    bool first_diag = true;
+    auto emit_diag = [&](const char* op, uint32_t M, uint32_t N, uint32_t K,
+                         const std::string& pso_name, uint32_t splits, double gpu_ms) {
+        if (!first_diag) jf << ',';
+        first_diag = false;
+        jf << "{\"op\":\"" << op << "\",\"M\":" << M << ",\"N\":" << N << ",\"K\":" << K
+           << ",\"active_pso\":\"" << pso_name << "\",\"splits\":" << splits
+           << ",\"gpu_ms_median\":" << gpu_ms << "}";
+    };
+    const auto& lw0 = impl->layers[0];
+    for (uint32_t M : {1u, 4u, 7u, 8u, 9u}) {
+        // Target Gate/Up
+        {
+            std::string pname = "unknown";
+            uint32_t sp = 1u;
+            std::vector<double> gs;
+            for (int r = 0; r < 7; ++r) {
+                impl->reset_trace();
+                impl->trace_dispatch = (r == 0);
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    impl->encode_gate_up(enc, M, lw0, I, D);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (r == 0) {
+                        if (M <= impl->linear_multi_m_max) pname = (M == 1u) ? "gate_up_swiglu_t1" : "gate_up_swiglu_multi_m";
+                        else if (impl->gate_up_sg8_calls > 0) pname = std::string("gate_up_sg8_") + mg_gate_up_sg8_mode_name(impl->resolve_gate_up_sg8_variant(i4));
+                        else if (impl->gate_up_v2_sg16_calls > 0) { pname = "gate_up_v2_sg16"; sp = mg_select_v2_gate_up_splits(M, I, D); }
+                        else if (impl->gate_up_v2_sg8_calls > 0) { pname = "gate_up_v2_sg8"; sp = mg_select_v2_gate_up_splits(M, I, D); }
+                    } else if (r >= 2) {
+                        gs.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e3);
+                    }
+                }
+            }
+            impl->trace_dispatch = false;
+            emit_diag("target_gate_up", M, I, D, pname, sp, median_of(gs));
+        }
+        // Target QKVG
+        {
+            std::string pname = "unknown";
+            uint32_t sp = 1u;
+            std::vector<double> gs;
+            for (int r = 0; r < 7; ++r) {
+                impl->reset_trace();
+                impl->trace_dispatch = (r == 0);
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    impl->encode_qkvg(enc, M, lw0, Qdim, KVdim, D);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (r == 0) {
+                        const uint32_t tgt = (Qdim + 31u) / 32u * 2u + (KVdim + 31u) / 32u * 2u;
+                        if (M <= impl->linear_multi_m_max) pname = (M == 1u) ? "qkvg_t1" : "qkvg_multi_m";
+                        else if (impl->qkvg_v2_sg16_calls > 0) { pname = "qkvg_v2_sg16"; sp = mg_select_v2_linear_tg_splits(M, tgt, D); }
+                        else if (impl->qkvg_v2_sg8_calls > 0) { pname = "qkvg_v2_sg8"; sp = mg_select_v2_linear_tg_splits(M, tgt, D); }
+                        else if (impl->qkvg_sg8_calls > 0) { pname = "qkvg_sg8"; sp = impl->choose_sg8_splits(tgt, D); }
+                    } else if (r >= 2) {
+                        gs.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e3);
+                    }
+                }
+            }
+            impl->trace_dispatch = false;
+            emit_diag("target_qkvg", M, Qdim * 2u + KVdim * 2u, D, pname, sp, median_of(gs));
+        }
+        // Target MLP Down
+        {
+            std::string pname = "unknown";
+            uint32_t sp = 1u;
+            std::vector<double> gs;
+            for (int r = 0; r < 7; ++r) {
+                impl->reset_trace();
+                impl->trace_dispatch = (r == 0);
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    impl->encode_linear(enc, M, impl->d_mlp_act, lw0.mlp_down_proj, impl->d_sub_out,
+                                        Impl::LinearCaller::TargetMlpDn);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (r == 0) {
+                        const auto mb = Impl::m_bucket(M);
+                        const uint32_t tgn = (D + 31u) / 32u;
+                        for (size_t lp = 0; lp < (size_t)Impl::LinearPath::Count; ++lp) {
+                            if (impl->linear_path_m[lp][mb] > 0) {
+                                pname = "linear_path_" + std::to_string(lp);
+                                if (lp == (size_t)Impl::LinearPath::V2Sg8SplitK || lp == (size_t)Impl::LinearPath::V2Sg16SplitK) {
+                                    sp = mg_select_v2_linear_tg_splits(M, tgn, I);
+                                } else if (lp == (size_t)Impl::LinearPath::Sg8SplitK) {
+                                    sp = impl->choose_sg8_splits(tgn, I);
+                                }
+                                break;
+                            }
+                        }
+                    } else if (r >= 2) {
+                        gs.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e3);
+                    }
+                }
+            }
+            impl->trace_dispatch = false;
+            emit_diag("target_mlp_down", M, D, I, pname, sp, median_of(gs));
+        }
+    }
+    if (impl->df2_loaded && !impl->df2_layers.empty()) {
+        const auto& dlw0 = impl->df2_layers[0];
+        const uint32_t dI = dlw0.gate_proj.N, dD = dlw0.gate_proj.K;
+        for (uint32_t B : {4u, 7u, 8u}) {
+            std::string pname = "unknown";
+            std::vector<double> gs;
+            for (int r = 0; r < 7; ++r) {
+                impl->reset_trace();
+                impl->trace_dispatch = (r == 0);
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    impl->try_encode_df2_gate_up(enc, B, impl->df2_xc, dlw0.gate_proj, dlw0.up_proj,
+                                                 impl->df2_mlp_g, dI, dD,
+                                                 dlw0.gate_up_pair_packed, dlw0.gate_up_pair_layout);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (r == 0) {
+                        const auto sg8v = impl->resolve_gate_up_sg8_variant(dlw0.gate_proj.is_int4);
+                        if (impl->gate_up_sg8_variant_calls[(size_t)sg8v] > 0) {
+                            pname = std::string("df2_gate_up_sg8_") + mg_gate_up_sg8_mode_name(sg8v);
+                        } else if (impl->df2_gate_up_v2_calls > 0) {
+                            pname = "df2_gate_up_v2";
+                        }
+                    } else if (r >= 2) {
+                        gs.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e3);
+                    }
+                }
+            }
+            impl->trace_dispatch = false;
+            emit_diag("df2_gate_up", B, dI, dD, pname, 1u, median_of(gs));
+        }
+    }
+    jf << "]";
+
+    // 2) Gate/Up real-weight microbench: 1-layer repeated (52x L0) vs 52-layer streaming (L0..L51)
+    const size_t x_max_bytes = 8u * (size_t)D * 2u;
+    id<MTLBuffer> bX = impl->alloc_shared(x_max_bytes);
+    {
+        uint16_t* xp = static_cast<uint16_t*>(bX.contents);
+        uint32_t rng = 0x5A17C0DEu;
+        for (size_t i = 0; i < 8u * (size_t)D; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            float f = ((float)((int32_t)(rng >> 16) - 32768)) / 65536.0f;
+            uint32_t u; std::memcpy(&u, &f, 4);
+            xp[i] = (uint16_t)(u >> 16);
+        }
+    }
+    const size_t y_bytes = 8u * (size_t)I * 2u;
+    id<MTLBuffer> bY = impl->alloc_shared(y_bytes);
+    std::vector<uint16_t> ref_l0[3];
+    std::vector<uint16_t> ref_last;
+    std::vector<uint16_t> ref_v2_l0[3];
+    std::vector<uint16_t> ref_v2_last;
+    const uint32_t Ms[3] = {4u, 7u, 8u};
+    const uint32_t max_v2_sp = mg_select_v2_gate_up_splits(8u, I, D);
+    const uint32_t max_v2_st = 2u * ((8u * I + 3u) & ~3u);
+    id<MTLBuffer> bSk = impl->alloc_private((size_t)std::max(1u, max_v2_sp) * (size_t)max_v2_st * sizeof(float));
+
+    std::vector<MgPrepackMode> layouts = {MgPrepackMode::Off, MgPrepackMode::Sg8_32x64, MgPrepackMode::GateUpPair};
+    if (i4) layouts.push_back(MgPrepackMode::Sg8_32x64_Sc);
+    const uint64_t logical_w_bytes_52 = (uint64_t)n_layers * 2ull * (uint64_t)I * (uint64_t)(D >> 1u);
+    const uint64_t logical_sc_bytes_52 = (uint64_t)n_layers * 2ull *
+        (i4 ? ((uint64_t)I * (uint64_t)(D >> 8u) * 4ull) : ((uint64_t)I * (uint64_t)(D >> 4u)));
+    const uint64_t logical_total_bytes_52 = logical_w_bytes_52 + logical_sc_bytes_52;
+
+    jf << ",\"gate_up_microbench\":[";
+    bool first_mb = true;
+    for (MgPrepackMode lm : layouts) {
+        const double tp0 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::vector<id<MTLBuffer>> tmp_g(n_layers, nil), tmp_u(n_layers, nil);
+        uint64_t pack_bytes = 0u;
+        double pack_ms = 0.0;
+        if (lm != MgPrepackMode::Off) {
+            size_t nb = 0u;
+            if (!mg_prepack_compute_bytes(lm, I, D, i4, nb)) continue;
+            const bool is_pair = (lm == MgPrepackMode::GateUpPair);
+            for (uint32_t li = 0; li < n_layers; ++li) {
+                tmp_g[li] = impl->alloc_shared(nb);
+                if (!is_pair) tmp_u[li] = impl->alloc_shared(nb);
+                pack_bytes += is_pair ? (uint64_t)nb : (uint64_t)nb * 2ull;
+            }
+            std::atomic<uint32_t> next_li{0u};
+            std::vector<std::thread> pool;
+            const size_t nt = std::min<size_t>(8u, n_layers);
+            for (size_t t = 0; t < nt; ++t) {
+                pool.emplace_back([&]() {
+                    while (true) {
+                        uint32_t li = next_li.fetch_add(1u, std::memory_order_relaxed);
+                        if (li >= n_layers) break;
+                        const auto& lw = impl->layers[li];
+                        const size_t wb = (size_t)lw.mlp_gate_proj.fp4.length;
+                        const size_t sb = (size_t)lw.mlp_gate_proj.sc.length;
+                        if (is_pair) {
+                            mg_pack_gate_up_pair((const uint8_t*)lw.mlp_gate_proj.fp4.contents,
+                                                 (const uint8_t*)lw.mlp_up_proj.fp4.contents,
+                                                 wb, (uint8_t*)tmp_g[li].contents, nb, I, D, i4);
+                        } else if (lm == MgPrepackMode::Sg8_32x64) {
+                            mg_pack_sg8_32x64((const uint8_t*)lw.mlp_gate_proj.fp4.contents, wb,
+                                              (uint8_t*)tmp_g[li].contents, nb, I, D, i4);
+                            mg_pack_sg8_32x64((const uint8_t*)lw.mlp_up_proj.fp4.contents, wb,
+                                              (uint8_t*)tmp_u[li].contents, nb, I, D, i4);
+                        } else {
+                            mg_pack_sg8_32x64_sc_int4((const uint8_t*)lw.mlp_gate_proj.fp4.contents, wb,
+                                                      (const uint8_t*)lw.mlp_gate_proj.sc.contents, sb,
+                                                      (uint8_t*)tmp_g[li].contents, nb, I, D);
+                            mg_pack_sg8_32x64_sc_int4((const uint8_t*)lw.mlp_up_proj.fp4.contents, wb,
+                                                      (const uint8_t*)lw.mlp_up_proj.sc.contents, sb,
+                                                      (uint8_t*)tmp_u[li].contents, nb, I, D);
+                        }
+                    }
+                });
+            }
+            for (auto& th : pool) th.join();
+            pack_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count() - tp0;
+        }
+
+        for (int use_v2 = 0; use_v2 < 2; ++use_v2) {
+            const char* kname = use_v2 ? "mg_nvfp4_gate_up_v2_sg8" : "mg_nvfp4_gate_up_swiglu_sg8_2p";
+            id<MTLComputePipelineState> pso = (lm == MgPrepackMode::Off)
+                ? (i4 ? (use_v2 ? impl->int4_psos.p_gate_up_v2_sg8 : impl->int4_psos.p_gate_up_sg8_2p)
+                      : (use_v2 ? impl->p_gate_up_v2_sg8 : impl->p_gate_up_sg8_2p))
+                : impl->make_pso_prepack(kname, i4, (uint32_t)lm, true);
+            if (!pso) continue;
+
+            auto encode_one = [&](id<MTLComputeCommandEncoder> enc, uint32_t li, uint32_t M) {
+                const auto& lw = impl->layers[li];
+                id<MTLBuffer> wg_b = (lm == MgPrepackMode::Off) ? lw.mlp_gate_proj.fp4 : tmp_g[li];
+                id<MTLBuffer> wu_b = (lm == MgPrepackMode::Off) ? lw.mlp_up_proj.fp4
+                                   : ((lm == MgPrepackMode::GateUpPair) ? tmp_g[li] : tmp_u[li]);
+                [enc setComputePipelineState:pso];
+                [enc setBuffer:bX offset:0 atIndex:0];
+                [enc setBuffer:wg_b offset:0 atIndex:1];
+                [enc setBuffer:lw.mlp_gate_proj.sc offset:0 atIndex:2];
+                [enc setBuffer:wu_b offset:0 atIndex:3];
+                [enc setBuffer:lw.mlp_up_proj.sc offset:0 atIndex:4];
+                [enc setBuffer:bY offset:0 atIndex:5];
+                if (!use_v2) {
+                    MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
+                    [enc setBytes:&gup length:sizeof(gup) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                } else {
+                    uint32_t splits = mg_select_v2_gate_up_splits(M, I, D);
+                    if (splits > 1u && impl->p_gate_up_splitk_reduce == nil) splits = 1u;
+                    const uint32_t hs = (M * I + 3u) & ~3u;
+                    const uint32_t ss = 2u * hs;
+                    MgGateUpV2Params gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale, splits, hs, ss};
+                    [enc setBuffer:(splits > 1u ? bSk : bY) offset:0 atIndex:6];
+                    [enc setBytes:&gup length:sizeof(gup) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    if (splits > 1u) {
+                        uint32_t n4 = (M * I + 3u) / 4u;
+                        [enc setComputePipelineState:impl->p_gate_up_splitk_reduce];
+                        [enc setBuffer:bSk offset:0 atIndex:0];
+                        [enc setBuffer:bY offset:0 atIndex:1];
+                        [enc setBytes:&gup length:sizeof(gup) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                }
+            };
+
+            for (int mi = 0; mi < 3; ++mi) {
+                const uint32_t M = Ms[mi];
+                const size_t out_n = (size_t)M * (size_t)I;
+                uint64_t mm_l0 = 0u, mm_last = 0u;
+                // Correctness check vs row_major on L0 (M=4,7,8) and L51 (M=8)
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    encode_one(enc, 0u, M);
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    auto& ref = use_v2 ? ref_v2_l0[mi] : ref_l0[mi];
+                    if (lm == MgPrepackMode::Off) {
+                        ref.resize(out_n);
+                        std::memcpy(ref.data(), bY.contents, out_n * 2u);
+                    } else if (ref.size() == out_n) {
+                        const uint16_t* got = static_cast<const uint16_t*>(bY.contents);
+                        for (size_t k = 0; k < out_n; ++k) if (got[k] != ref[k]) ++mm_l0;
+                    }
+                }
+                if (M == 8u && n_layers > 1u) {
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                        encode_one(enc, n_layers - 1u, M);
+                        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        auto& ref = use_v2 ? ref_v2_last : ref_last;
+                        if (lm == MgPrepackMode::Off) {
+                            ref.resize(out_n);
+                            std::memcpy(ref.data(), bY.contents, out_n * 2u);
+                        } else if (ref.size() == out_n) {
+                            const uint16_t* got = static_cast<const uint16_t*>(bY.contents);
+                            for (size_t k = 0; k < out_n; ++k) if (got[k] != ref[k]) ++mm_last;
+                        }
+                    }
+                }
+
+                for (int streaming = 0; streaming < 2; ++streaming) {
+                    std::vector<double> gpu_ms_v, wall_ms_v;
+                    for (int r = 0; r < 25; ++r) {
+                        @autoreleasepool {
+                            auto tw0 = std::chrono::steady_clock::now();
+                            id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                            for (uint32_t s = 0; s < n_layers; ++s) {
+                                encode_one(enc, streaming ? s : 0u, M);
+                            }
+                            [enc endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            auto tw1 = std::chrono::steady_clock::now();
+                            if (r >= 5) {
+                                gpu_ms_v.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e3);
+                                wall_ms_v.push_back(std::chrono::duration<double, std::milli>(tw1 - tw0).count());
+                            }
+                        }
+                    }
+                    const double g_med = median_of(gpu_ms_v);
+                    const double g_p95 = pct_of(gpu_ms_v, 0.95);
+                    const double w_med = median_of(wall_ms_v);
+                    const double eff_gb_s = (g_med > 0.0) ? ((double)logical_total_bytes_52 / (g_med * 1e6)) : 0.0;
+                    if (!first_mb) jf << ',';
+                    first_mb = false;
+                    jf << "{\"pso\":\"" << (use_v2 ? "gate_up_v2_sg8" : "gate_up_sg8_2p") << "\""
+                       << ",\"layout\":\"" << (lm == MgPrepackMode::Off ? "row_major" : mg_prepack_mode_name(lm)) << "\""
+                       << ",\"mode\":\"" << (streaming ? "52layer_streaming" : "1layer_repeated_52x") << "\""
+                       << ",\"M\":" << M
+                       << ",\"dispatches\":" << n_layers
+                       << ",\"gpu_ms_median\":" << g_med
+                       << ",\"gpu_ms_p95\":" << g_p95
+                       << ",\"wall_ms_median\":" << w_med
+                       << ",\"logical_weight_bytes\":" << logical_total_bytes_52
+                       << ",\"logical_effective_gb_s\":" << eff_gb_s
+                       << ",\"logical_gb_s_note\":\"logical_bytes_div_gpu_time_not_dram_counter\""
+                       << ",\"pack_bytes\":" << pack_bytes
+                       << ",\"pack_ms\":" << pack_ms
+                       << ",\"mismatched_l0\":" << mm_l0
+                       << ",\"mismatched_last\":" << mm_last << "}";
+                }
+            }
+        }
+    }
+    jf << "]}\n";
+    jf.flush();
+    fprintf(stderr, "[warpgrid] Prepack microbench written to %s\n", out_json_path.c_str());
+}
 
 }

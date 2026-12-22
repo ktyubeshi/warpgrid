@@ -1201,6 +1201,7 @@ int main(int argc, char** argv) {
     int bench_pair_id = -1;
     bool bench_trace_diag = false;
     std::string bench_dump_tokens_dir;
+    std::string bench_prepack_micro_path;
     int draft_k = 0;
     std::string draft_model_path;
     bool spec_ngram = false;
@@ -1299,6 +1300,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-pair-id" && i + 1 < argc) bench_pair_id = std::stoi(argv[++i]);
         else if (a == "--bench-trace-diag") bench_trace_diag = true;
         else if (a == "--bench-dump-tokens-dir" && i + 1 < argc) bench_dump_tokens_dir = argv[++i];
+        else if (a == "--bench-prepack-micro" && i + 1 < argc) bench_prepack_micro_path = argv[++i];
         else if (a == "--draft-k" && i + 1 < argc) { draft_k = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DraftK); }
         else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
         else if (a == "--spec-ngram") spec_ngram = true;
@@ -3091,6 +3093,10 @@ int main(int argc, char** argv) {
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
 #if defined(WARPGRID_METAL)
+            if (!bench_prepack_micro_path.empty()) {
+                mgmodel.run_prepack_microbench(bench_prepack_micro_path);
+                return 0;
+            }
             const bool use_jsonl_bench = (!bench_jsonl_path.empty() || bench_repeats > 1 ||
                                           bench_warmup > 0 || bench_warmup_tokens > 0 || bench_trace_diag);
             auto open_jsonl = [&]() -> std::ofstream {

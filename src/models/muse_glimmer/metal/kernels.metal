@@ -16,6 +16,8 @@ constant bool kMgInt4Fast_fc [[function_constant(2)]];
 constant bool kMgInt4Fast = is_function_constant_defined(kMgInt4Fast_fc) ? kMgInt4Fast_fc : false;
 constant bool kMgInt4Magic_fc [[function_constant(3)]];
 constant bool kMgInt4Magic = is_function_constant_defined(kMgInt4Magic_fc) ? kMgInt4Magic_fc : false;
+constant uint kMgWeightLayout_fc [[function_constant(4)]];
+constant uint kMgWeightLayout = is_function_constant_defined(kMgWeightLayout_fc) ? kMgWeightLayout_fc : 0u;
 
 constant float kMgE4M3Lut[256] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
@@ -327,6 +329,68 @@ inline void mg_load_unpack16_hoisted(
     } else {
         float sc = 0.0f, off = 0.0f;
         mg_read_sc_off_b16(w_sc, row, K, g, gscale, sc, off);
+        mg_unpack16_q_exact(bw.x, bw.y, sc, off, f0, f1, f2, f3);
+    }
+}
+
+// Wave 5 E29-E31: Layout-specialized loader exclusively for the 6 SG8 32x64 kernels.
+// kMgWeightLayout: 0=row_major, 1=sg8_32x64, 2=gate_up_pair, 3=sg8_32x64_sc (INT4 only).
+// Non-SG8 kernels continue calling mg_load_unpack16_hoisted unchanged.
+inline void mg_load_unpack16_sg8_layout(
+    device const uchar* w_fp4, device const uchar* w_sc,
+    uint n0, uint wr, uint K, uint wk, float gscale, ulong w_stride, uint plane,
+    thread uint& cur_g256, thread float& sc_c, thread float& bias_c,
+    thread float4& f0, thread float4& f1, thread float4& f2, thread float4& f3)
+{
+    const ulong row = ulong(n0 + wr);
+    uint2 bw;
+    ulong blk_base = 0ul;
+    if (kMgWeightLayout == 1u) {
+        const ulong tile_id = ulong(n0 >> 5u) * ulong(K >> 6u) + ulong(wk >> 6u);
+        const ulong byte_off = tile_id * 1024ul + ulong(wr) * 32ul + ulong((wk >> 1u) & 31u);
+        bw = reinterpret_cast<device const uint2*>(w_fp4 + byte_off)[0];
+    } else if (kMgWeightLayout == 2u) {
+        const ulong tile_id = ulong(n0 >> 5u) * ulong(K >> 6u) + ulong(wk >> 6u);
+        const ulong byte_off = tile_id * 2048ul + ulong(plane) * 1024ul + ulong(wr) * 32ul + ulong((wk >> 1u) & 31u);
+        bw = reinterpret_cast<device const uint2*>(w_fp4 + byte_off)[0];
+    } else if (kMgWeightLayout == 3u && kMgIsInt4) {
+        const ulong blk256_id = ulong(n0 >> 5u) * ulong(K >> 8u) + ulong(wk >> 8u);
+        const uint sub_k = (wk >> 6u) & 3u;
+        blk_base = blk256_id * 4224ul;
+        const ulong byte_off = blk_base + ulong(sub_k) * 1024ul + ulong(wr) * 32ul + ulong((wk >> 1u) & 31u);
+        bw = reinterpret_cast<device const uint2*>(w_fp4 + byte_off)[0];
+    } else {
+        const uint g = wk >> 4u;
+        bw = reinterpret_cast<device const uint2*>(w_fp4 + row * w_stride)[g];
+    }
+
+    if (kMgIsInt4 && kMgInt4Fast) {
+        const uint g256 = wk >> 8u;
+        if (g256 != cur_g256) {
+            half2 so;
+            if (kMgWeightLayout == 3u) {
+                so = reinterpret_cast<device const half2*>(w_fp4 + blk_base + 4096ul + ulong(wr) * 4ul)[0];
+            } else {
+                so = reinterpret_cast<device const half2*>(w_sc)[row * ulong(K >> 8u) + ulong(g256)];
+            }
+            sc_c = float(so.x);
+            bias_c = float(so.y) * sc_c;
+            cur_g256 = g256;
+        }
+        if (kMgInt4Magic) {
+            mg_unpack16_int4_magic_fma(bw.x, bw.y, sc_c, bias_c, f0, f1, f2, f3);
+        } else {
+            mg_unpack16_int4_fma(bw.x, bw.y, sc_c, bias_c, f0, f1, f2, f3);
+        }
+    } else {
+        float sc = 0.0f, off = 0.0f;
+        if (kMgWeightLayout == 3u && kMgIsInt4) {
+            half2 so = reinterpret_cast<device const half2*>(w_fp4 + blk_base + 4096ul + ulong(wr) * 4ul)[0];
+            sc = float(so.x);
+            off = float(so.y);
+        } else {
+            mg_read_sc_off_b16(w_sc, row, K, wk >> 4u, gscale, sc, off);
+        }
         mg_unpack16_q_exact(bw.x, bw.y, sc, off, f0, f1, f2, f3);
     }
 }
@@ -1177,8 +1241,8 @@ kernel void mg_nvfp4_linear_sg8(
         threadgroup bfloat4* dw = reinterpret_cast<threadgroup bfloat4*>(smW + wr * 68u + wc);
         if (gn_load < p.N && wk < k_end) {
             float4 f0, f1, f2, f3;
-            mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn_load), p.K, wk, p.gscale, w_stride,
-                                     cur_g256, sc_c, bias_c, f0, f1, f2, f3);
+            mg_load_unpack16_sg8_layout(w_fp4, w_sc, n0, wr, p.K, wk, p.gscale, w_stride, 0u,
+                                        cur_g256, sc_c, bias_c, f0, f1, f2, f3);
             dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
         } else {
             dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
@@ -1360,13 +1424,13 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8_2p(
         threadgroup bfloat4* dwu = reinterpret_cast<threadgroup bfloat4*>(smWU + wr * 68u + wc);
         if (gn_load < p.inter && wk < p.K) {
             float4 fg0, fg1, fg2, fg3;
-            mg_load_unpack16_hoisted(wg_fp4, wg_sc, ulong(gn_load), p.K, wk, p.gsg, w_stride,
-                                     cur_g256_g, sc_g, bias_g, fg0, fg1, fg2, fg3);
+            mg_load_unpack16_sg8_layout(wg_fp4, wg_sc, n0, wr, p.K, wk, p.gsg, w_stride, 0u,
+                                        cur_g256_g, sc_g, bias_g, fg0, fg1, fg2, fg3);
             dwg[0] = bfloat4(fg0); dwg[1] = bfloat4(fg1); dwg[2] = bfloat4(fg2); dwg[3] = bfloat4(fg3);
 
             float4 fu0, fu1, fu2, fu3;
-            mg_load_unpack16_hoisted(wu_fp4, wu_sc, ulong(gn_load), p.K, wk, p.gsu, w_stride,
-                                     cur_g256_u, sc_u, bias_u, fu0, fu1, fu2, fu3);
+            mg_load_unpack16_sg8_layout(wu_fp4, wu_sc, n0, wr, p.K, wk, p.gsu, w_stride, 1u,
+                                        cur_g256_u, sc_u, bias_u, fu0, fu1, fu2, fu3);
             dwu[0] = bfloat4(fu0); dwu[1] = bfloat4(fu1); dwu[2] = bfloat4(fu2); dwu[3] = bfloat4(fu3);
         } else {
             dwg[0] = bfloat4(0.0bf); dwg[1] = bfloat4(0.0bf); dwg[2] = bfloat4(0.0bf); dwg[3] = bfloat4(0.0bf);
@@ -1968,8 +2032,8 @@ kernel void mg_nvfp4_qkvg_sg8(
         threadgroup bfloat4* dw = reinterpret_cast<threadgroup bfloat4*>(smW + wr * 68u + wc);
         if (gn_load < N && wk < k_end) {
             float4 f0, f1, f2, f3;
-            mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn_load), p.K, wk, gscale, w_stride,
-                                     cur_g256, sc_c, bias_c, f0, f1, f2, f3);
+            mg_load_unpack16_sg8_layout(w_fp4, w_sc, n0, wr, p.K, wk, gscale, w_stride, 0u,
+                                        cur_g256, sc_c, bias_c, f0, f1, f2, f3);
             dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
         } else {
             dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
@@ -2229,6 +2293,30 @@ inline void mg_v2_load_w32_k64(
         float4 f0, f1, f2, f3;
         mg_load_unpack16_hoisted(w_fp4, w_sc, ulong(gn), K, wk, gscale, ulong(K >> 1u),
                                  cur_g256, sc_c, bias_c, f0, f1, f2, f3);
+        dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
+    } else {
+        dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
+    }
+}
+
+inline void mg_v2_load_w32_k64_sg8_layout(
+    device const uchar* w_fp4,
+    device const uchar* w_sc,
+    uint N, uint K, float gscale,
+    uint n0, uint k0, uint k_end,
+    uint tid, uint plane,
+    thread uint& cur_g256, thread float& sc_c, thread float& bias_c,
+    threadgroup bfloat* smW)
+{
+    uint wr = tid >> 2u;
+    uint wc = (tid & 3u) * 16u;
+    uint gn = n0 + wr;
+    uint wk = k0 + wc;
+    threadgroup bfloat4* dw = reinterpret_cast<threadgroup bfloat4*>(smW + wr * 68u + wc);
+    if (gn < N && wk < k_end) {
+        float4 f0, f1, f2, f3;
+        mg_load_unpack16_sg8_layout(w_fp4, w_sc, n0, wr, K, wk, gscale, ulong(K >> 1u), plane,
+                                    cur_g256, sc_c, bias_c, f0, f1, f2, f3);
         dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
     } else {
         dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
@@ -2658,7 +2746,7 @@ kernel void mg_nvfp4_linear_v2_sg8(
         dx[0] = (xr < p.M && xk < k_end)
             ? reinterpret_cast<device const bfloat4*>(x + ulong(xr) * ulong(p.K) + ulong(xk))[0]
             : bfloat4(0.0bf);
-        mg_v2_load_w32_k64(w_fp4, w_sc, p.N, p.K, p.gscale, n0, k0, k_end, tid, cur_g256, sc_c, bias_c, smW);
+        mg_v2_load_w32_k64_sg8_layout(w_fp4, w_sc, p.N, p.K, p.gscale, n0, k0, k_end, tid, 0u, cur_g256, sc_c, bias_c, smW);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint kk = 0u; kk < 64u; kk += 8u) {
@@ -2831,7 +2919,7 @@ kernel void mg_nvfp4_qkvg_v2_sg8(
         dx[0] = (xr < p.M && xk < k_end)
             ? reinterpret_cast<device const bfloat4*>(x + ulong(xr) * ulong(p.K) + ulong(xk))[0]
             : bfloat4(0.0bf);
-        mg_v2_load_w32_k64(w_fp4, w_sc, N, p.K, gscale, n0, k0, k_end, tid, cur_g256, sc_c, bias_c, smW);
+        mg_v2_load_w32_k64_sg8_layout(w_fp4, w_sc, N, p.K, gscale, n0, k0, k_end, tid, 0u, cur_g256, sc_c, bias_c, smW);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint kk = 0u; kk < 64u; kk += 8u) {
@@ -3059,7 +3147,7 @@ kernel void mg_nvfp4_gate_up_v2_sg8(
         dx[0] = (xr < p.M && xk < k_end)
             ? reinterpret_cast<device const bfloat4*>(x + ulong(xr) * ulong(p.K) + ulong(xk))[0]
             : bfloat4(0.0bf);
-        mg_v2_load_w32_k64(wg_fp4, wg_sc, p.inter, p.K, p.gsg, n0, k0, k_end, tid, cur_g256_g, sc_g, bias_g, smW);
+        mg_v2_load_w32_k64_sg8_layout(wg_fp4, wg_sc, p.inter, p.K, p.gsg, n0, k0, k_end, tid, 0u, cur_g256_g, sc_g, bias_g, smW);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint kk = 0u; kk < 64u; kk += 8u) {
@@ -3070,7 +3158,7 @@ kernel void mg_nvfp4_gate_up_v2_sg8(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        mg_v2_load_w32_k64(wu_fp4, wu_sc, p.inter, p.K, p.gsu, n0, k0, k_end, tid, cur_g256_u, sc_u, bias_u, smW);
+        mg_v2_load_w32_k64_sg8_layout(wu_fp4, wu_sc, p.inter, p.K, p.gsu, n0, k0, k_end, tid, 1u, cur_g256_u, sc_u, bias_u, smW);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint kk = 0u; kk < 64u; kk += 8u) {

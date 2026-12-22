@@ -24,6 +24,7 @@
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/muse_glimmer/spec_lookup.hpp"
+#include "models/muse_glimmer/weight_pack.hpp"
 #include "models/nemochonk/config.hpp"
 #include <random>
 
@@ -159,6 +160,39 @@ int run_gate_up_probe(MuseGlimmerModel& m, uint32_t M, uint32_t I, uint32_t D,
                       const uint8_t* h_u_fp4, const uint8_t* h_u_sc, float gsu,
                       uint16_t* h_y, uint32_t guard_elems, uint16_t canary,
                       MgGateUpSg8Mode mode_override);
+struct PrepackStateSnapshot {
+    int req = 0;
+    int eff = 0;
+    int scope = 0;
+    uint64_t prepack_bytes = 0u;
+    double prepack_ms = 0.0;
+    uint64_t light_prepack_gate_up_calls = 0u;
+    uint64_t light_prepack_linear_calls = 0u;
+    uint64_t light_prepack_qkvg_calls = 0u;
+    uint64_t light_prepack_weight_bytes = 0u;
+    char fallback_reason[64] = {};
+};
+void set_prepack_test_budget_bytes(uint64_t bytes);
+PrepackStateSnapshot inspect_prepack_state(const MuseGlimmerModel& m);
+void run_prepack_linear_probe(MuseGlimmerModel& m, uint32_t M, uint32_t N, uint32_t K,
+                              bool is_int4, bool use_v2, int layout_mode, uint32_t splits,
+                              const uint16_t* h_x, const uint8_t* h_fp4, const uint8_t* h_sc,
+                              float gscale, uint16_t* h_y, uint32_t guard_elems, uint16_t canary);
+void run_prepack_qkvg_probe(MuseGlimmerModel& m, uint32_t M, uint32_t K,
+                            uint32_t Nq, uint32_t Nk, uint32_t Nv, uint32_t Ng,
+                            bool is_int4, bool use_v2, int layout_mode, uint32_t splits,
+                            const uint16_t* h_x,
+                            const uint8_t* h_q_fp4, const uint8_t* h_q_sc, float gsq,
+                            const uint8_t* h_k_fp4, const uint8_t* h_k_sc, float gsk,
+                            const uint8_t* h_v_fp4, const uint8_t* h_v_sc, float gsv,
+                            const uint8_t* h_g_fp4, const uint8_t* h_g_sc, float gsg,
+                            uint16_t* h_yq, uint16_t* h_yk, uint16_t* h_yv, uint16_t* h_yg);
+void run_prepack_gate_up_probe(MuseGlimmerModel& m, uint32_t M, uint32_t I, uint32_t D,
+                               bool is_int4, bool use_v2, int layout_mode, uint32_t splits,
+                               const uint16_t* h_x,
+                               const uint8_t* h_g_fp4, const uint8_t* h_g_sc, float gsg,
+                               const uint8_t* h_u_fp4, const uint8_t* h_u_sc, float gsu,
+                               uint16_t* h_y, uint32_t guard_elems, uint16_t canary);
 } // namespace mg_test_internal
 } // namespace ink
 
@@ -328,7 +362,10 @@ struct MetalCtx {
 
 static MetalCtx g_ctx;
 
+static std::string g_metal_filter;
+
 static void run_test(const char* name, void (*fn)()) {
+    if (!g_metal_filter.empty() && std::strstr(name, g_metal_filter.c_str()) == nullptr) return;
     int before = g_failed;
     fn();
     if (g_failed == before) {
@@ -10479,7 +10516,8 @@ static void test_qwen4_verify_rollback_snapshots_parity() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc >= 2 && argv[1] && argv[1][0] != '\0') g_metal_filter = argv[1];
     @autoreleasepool {
         if (!g_ctx.init()) {
             fprintf(stderr, "Failed to initialize Metal context\n");
@@ -21276,7 +21314,336 @@ int main() {
                 EXPECT_TRUE(std::memcmp(out3, out4, sizeof(out3)) == 0);
             }
         });
+        run_test("muse_glimmer_e29_e32_prepack_metal_parity_and_routing", []() {
+            namespace fs = std::filesystem;
+            struct TmpDirGuard {
+                fs::path p;
+                ~TmpDirGuard() { std::error_code ec; fs::remove_all(p, ec); }
+            };
+            struct EnvGuard {
+                const char* key; bool had_old = false; std::string old_val;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* cur = getenv(k)) { had_old = true; old_val = cur; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            auto f32_to_bf16 = [](float x) -> uint16_t {
+                uint32_t u; std::memcpy(&u, &x, 4); return (uint16_t)(u >> 16);
+            };
+            auto f32_to_f16 = [](float x) -> uint16_t {
+                _Float16 h = (_Float16)x;
+                uint16_t u; std::memcpy(&u, &h, 2); return u;
+            };
+            // Helper to fill random fp4 + distinct per-group scales/offsets
+            auto fill_w = [&](std::vector<uint8_t>& w, std::vector<uint8_t>& sc,
+                              uint32_t N, uint32_t K, bool is_int4, uint32_t seed) {
+                uint32_t r = seed;
+                w.resize((size_t)N * (K / 2u));
+                for (auto& b : w) { r = r * 1664525u + 1013904223u; b = (uint8_t)(r >> 24); }
+                if (is_int4) {
+                    const size_t ng = (size_t)N * (K / 256u);
+                    sc.resize(ng * 4u);
+                    uint16_t* hp = reinterpret_cast<uint16_t*>(sc.data());
+                    for (size_t i = 0; i < ng; ++i) {
+                        float s = 0.02f + 0.005f * (float)(i % 13u);
+                        float o = -7.5f + 0.5f * (float)(i % 9u);
+                        hp[i * 2u + 0u] = f32_to_f16(s);
+                        hp[i * 2u + 1u] = f32_to_f16(o);
+                    }
+                } else {
+                    const size_t ng = (size_t)N * (K / 16u);
+                    sc.resize(ng);
+                    // Valid non-zero E4M3 codes (0x20..0x47 -> 0.125..3.5)
+                    for (size_t i = 0; i < ng; ++i) sc[i] = (uint8_t)(0x20u + (i * 7u) % 36u);
+                }
+            };
+            auto fill_x = [&](std::vector<uint16_t>& x, uint32_t M, uint32_t K, uint32_t seed) {
+                uint32_t r = seed;
+                x.resize((size_t)M * K);
+                for (auto& v : x) {
+                    r = r * 1664525u + 1013904223u;
+                    float f = ((float)((int32_t)(r >> 16) - 32768)) / 32768.0f;
+                    v = f32_to_bf16(f);
+                }
+            };
+
+            const uint32_t sV = 256u, sD = 256u, sI = 512u, sHq = 32u, sHkv = 2u, sHD = 128u;
+            for (int i4_idx = 0; i4_idx < 2; ++i4_idx) {
+                const bool is_i4 = (i4_idx == 1);
+                fs::path base = fs::temp_directory_path() / (is_i4 ? "wg_e29_i4_base" : "wg_e29_nv_base");
+                fs::path df2d = base / "df2";
+                std::error_code ec; fs::remove_all(base, ec); fs::create_directories(df2d);
+                TmpDirGuard tg{base};
+                std::mt19937 rng(is_i4 ? 20261231u : 20261230u);
+                auto write_st = [&](const fs::path& dir, const std::string& cfg, auto&& pop) {
+                    std::ofstream(dir / "config.json") << cfg;
+                    std::vector<uint8_t> pay;
+                    std::string hdr = "{";
+                    bool first = true;
+                    auto put = [&](const std::string& n, const char* dt, const std::vector<uint64_t>& sh, const void* d, size_t nb) {
+                        if (!first) hdr += ",";
+                        first = false;
+                        size_t off = pay.size();
+                        pay.insert(pay.end(), (const uint8_t*)d, (const uint8_t*)d + nb);
+                        while (pay.size() & 15u) pay.push_back(0);
+                        hdr += "\"" + n + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                        for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ","; hdr += std::to_string(sh[i]); }
+                        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+                    };
+                    auto ab = [&](const std::string& n, uint32_t len, float v) {
+                        std::vector<uint16_t> b(len, f32_to_bf16(v));
+                        put(n, "BF16", {len}, b.data(), b.size() * 2u);
+                    };
+                    auto abs = [&](const std::string& n, const std::vector<uint64_t>& sh) {
+                        size_t cnt = 1; for (auto s : sh) cnt *= (size_t)s;
+                        std::vector<uint16_t> b(cnt);
+                        for (auto& e : b) e = f32_to_bf16(((float)((int)(rng() & 255) - 128)) / 1024.0f);
+                        put(n, "BF16", sh, b.data(), b.size() * 2u);
+                    };
+                    auto aq = [&](const std::string& p, uint32_t N, uint32_t K) {
+                        std::vector<uint8_t> w, sc;
+                        fill_w(w, sc, N, K, is_i4, (uint32_t)rng());
+                        if (is_i4) {
+                            put(p + ".weight_packed", "U8", {N, K / 2u}, w.data(), w.size());
+                            const size_t ng = (size_t)N * (K / 256u);
+                            std::vector<uint16_t> sf(ng), zf(ng);
+                            const uint16_t* hp = reinterpret_cast<const uint16_t*>(sc.data());
+                            for (size_t i = 0; i < ng; ++i) {
+                                sf[i] = hp[i * 2u + 0u];
+                                zf[i] = hp[i * 2u + 1u];
+                            }
+                            put(p + ".weight_scale", "F16", {N, K / 256u}, sf.data(), sf.size() * 2u);
+                            put(p + ".weight_offset", "F16", {N, K / 256u}, zf.data(), zf.size() * 2u);
+                        } else {
+                            put(p + ".weight", "U8", {N, K / 2u}, w.data(), w.size());
+                            put(p + ".weight_scale", "F8_E4M3", {N, K / 16u}, sc.data(), sc.size());
+                            float gs = 0.75f;
+                            put(p + ".weight_scale_2", "F32", {1}, &gs, 4);
+                        }
+                    };
+                    pop(ab, abs, aq);
+                    hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                    uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+                };
+                write_st(base,
+                    R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})",
+                    [&](auto& ab, auto&, auto& aq) {
+                        aq("model.language_model.embed_tokens", sV, sD); aq("lm_head", sV, sD); ab("model.language_model.norm.weight", sD, 1.0f);
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "model.language_model.layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 0.0f);
+                            ab(lp + ".pre_feedforward_layernorm.weight", sD, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", sD, 0.0f);
+                            aq(lp + ".self_attn.q_proj", sHq * sHD, sD); aq(lp + ".self_attn.k_proj", sHkv * sHD, sD);
+                            aq(lp + ".self_attn.v_proj", sHkv * sHD, sD); aq(lp + ".self_attn.gate_proj", sHq * sHD, sD);
+                            aq(lp + ".self_attn.o_proj", sD, sHq * sHD);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+                write_st(df2d,
+                    R"({"num_hidden_layers":2,"hidden_size":256,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128,"intermediate_size":512,"rms_norm_eps":1e-5,"sliding_window":256,"rope_theta":500000.0,"dflash_config":{"block_size":16,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1]}})",
+                    [&](auto& ab, auto& abs, auto& aq) {
+                        aq("fc", sD, sD); ab("hidden_norm.weight", sD, 1.0f); ab("norm.weight", sD, 1.0f);
+                        abs("candidate_selector.hidden_projection.weight", {16, sD});
+                        abs("candidate_selector.predecessor_codebook", {sV, 16});
+                        abs("candidate_selector.successor_codebook", {sV, 16});
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 1.0f);
+                            ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                            abs(lp + ".attention_conv.base_kernel", {sD, 4});
+                            abs(lp + ".attention_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            abs(lp + ".mlp_conv.base_kernel", {sD, 4});
+                            abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            aq(lp + ".self_attn.q_proj", 1024, sD); aq(lp + ".self_attn.k_proj", 256, sD);
+                            aq(lp + ".self_attn.v_proj", 256, sD); aq(lp + ".self_attn.o_proj", sD, 1024);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+
+                EnvGuard eg_prof("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                // 1) Kernel-level bit-exact probes (splits=1 and splits=2, all 6 SG8 kernels, layouts 1/2/3)
+                {
+                    EnvGuard eg_off("WARPGRID_MG_PREPACK", "off");
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d.string(); m.draft_k = 7; m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+
+                    const uint32_t K = 512u, N = 96u, Nq = 64u, Nk = 32u, Nv = 32u, Ng = 64u;
+                    const uint16_t canary = 0xDEADu;
+                    std::vector<uint8_t> wg, sg, wu, su, wk, sk, wv, sv, wgg, sgg;
+                    fill_w(wg, sg, N, K, is_i4, 1001u); fill_w(wu, su, N, K, is_i4, 1002u);
+                    fill_w(wk, sk, Nk, K, is_i4, 1003u); fill_w(wv, sv, Nv, K, is_i4, 1004u);
+                    fill_w(wgg, sgg, Ng, K, is_i4, 1005u);
+                    std::vector<uint8_t> wq_p, sq_p; fill_w(wq_p, sq_p, Nq, K, is_i4, 1006u);
+
+                    std::vector<int> lin_layouts = is_i4 ? std::vector<int>{1, 3} : std::vector<int>{1};
+                    std::vector<int> gu_layouts = is_i4 ? std::vector<int>{1, 2, 3} : std::vector<int>{1, 2};
+
+                    for (uint32_t M : {4u, 7u, 8u}) {
+                        std::vector<uint16_t> x; fill_x(x, M, K, 2000u + M);
+                        for (uint32_t sp : {1u, 2u}) {
+                            // Linear v1 & v2
+                            for (int uv2 = 0; uv2 < 2; ++uv2) {
+                                std::vector<uint16_t> yref((size_t)M * N + 8u, 0);
+                                ink::mg_test_internal::run_prepack_linear_probe(
+                                    m, M, N, K, is_i4, uv2 != 0, 0, sp, x.data(), wg.data(), sg.data(), 0.7f, yref.data(), 8u, canary);
+                                for (int lm : lin_layouts) {
+                                    std::vector<uint16_t> ygot((size_t)M * N + 8u, 0);
+                                    ink::mg_test_internal::run_prepack_linear_probe(
+                                        m, M, N, K, is_i4, uv2 != 0, lm, sp, x.data(), wg.data(), sg.data(), 0.7f, ygot.data(), 8u, canary);
+                                    EXPECT_TRUE(std::memcmp(yref.data(), ygot.data(), yref.size() * 2u) == 0);
+                                }
+                            }
+                            // QKVG v1 & v2
+                            for (int uv2 = 0; uv2 < 2; ++uv2) {
+                                std::vector<uint16_t> rq(M * Nq), rk(M * Nk), rv(M * Nv), rg(M * Ng);
+                                ink::mg_test_internal::run_prepack_qkvg_probe(
+                                    m, M, K, Nq, Nk, Nv, Ng, is_i4, uv2 != 0, 0, sp, x.data(),
+                                    wq_p.data(), sq_p.data(), 0.5f, wk.data(), sk.data(), 0.6f,
+                                    wv.data(), sv.data(), 0.7f, wgg.data(), sgg.data(), 0.8f,
+                                    rq.data(), rk.data(), rv.data(), rg.data());
+                                for (int lm : lin_layouts) {
+                                    std::vector<uint16_t> gq(M * Nq), gk(M * Nk), gv(M * Nv), gg(M * Ng);
+                                    ink::mg_test_internal::run_prepack_qkvg_probe(
+                                        m, M, K, Nq, Nk, Nv, Ng, is_i4, uv2 != 0, lm, sp, x.data(),
+                                        wq_p.data(), sq_p.data(), 0.5f, wk.data(), sk.data(), 0.6f,
+                                        wv.data(), sv.data(), 0.7f, wgg.data(), sgg.data(), 0.8f,
+                                        gq.data(), gk.data(), gv.data(), gg.data());
+                                    EXPECT_TRUE(std::memcmp(rq.data(), gq.data(), rq.size() * 2u) == 0);
+                                    EXPECT_TRUE(std::memcmp(rk.data(), gk.data(), rk.size() * 2u) == 0);
+                                    EXPECT_TRUE(std::memcmp(rv.data(), gv.data(), rv.size() * 2u) == 0);
+                                    EXPECT_TRUE(std::memcmp(rg.data(), gg.data(), rg.size() * 2u) == 0);
+                                }
+                            }
+                            // Gate/Up sg8_2p (sp==1) & v2_sg8 (sp==1,2)
+                            for (int uv2 = 0; uv2 < 2; ++uv2) {
+                                if (!uv2 && sp > 1u) continue;
+                                std::vector<uint16_t> yref((size_t)M * N + 8u, 0);
+                                ink::mg_test_internal::run_prepack_gate_up_probe(
+                                    m, M, N, K, is_i4, uv2 != 0, 0, sp, x.data(),
+                                    wg.data(), sg.data(), 0.7f, wu.data(), su.data(), 0.8f, yref.data(), 8u, canary);
+                                for (int lm : gu_layouts) {
+                                    std::vector<uint16_t> ygot((size_t)M * N + 8u, 0);
+                                    ink::mg_test_internal::run_prepack_gate_up_probe(
+                                        m, M, N, K, is_i4, uv2 != 0, lm, sp, x.data(),
+                                        wg.data(), sg.data(), 0.7f, wu.data(), su.data(), 0.8f, ygot.data(), 8u, canary);
+                                    EXPECT_TRUE(std::memcmp(yref.data(), ygot.data(), yref.size() * 2u) == 0);
+                                }
+                            }
+                        }
+                    }
+
+                    // Unaligned N=68 fallback probe (row-major must succeed; prepack rejects N=68)
+                    size_t bad_nb = 0u;
+                    EXPECT_TRUE(!ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 68u, 256u, is_i4, bad_nb));
+                    std::vector<uint8_t> w68, s68; fill_w(w68, s68, 68u, 256u, is_i4, 777u);
+                    std::vector<uint16_t> x68; fill_x(x68, 8u, 256u, 778u);
+                    std::vector<uint16_t> y68(8u * 68u + 8u, 0);
+                    ink::mg_test_internal::run_prepack_linear_probe(
+                        m, 8u, 68u, 256u, is_i4, true, 0, 1u, x68.data(), w68.data(), s68.data(), 0.7f, y68.data(), 8u, canary);
+                    EXPECT_TRUE(y68[8u * 68u] == canary);
+                }
+
+                // 2) Integration parity + M=1/2/4/7/8/9 routing + mixed Layer0GateUp + budget fallback
+                std::vector<int32_t> prompt(64);
+                for (int i = 0; i < 64; ++i) prompt[i] = 2 + (i * 11) % 200;
+                int32_t ref_d[7] = {}, ref_v[8] = {};
+                {
+                    EnvGuard eg_off("WARPGRID_MG_PREPACK", "off");
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d.string(); m.draft_k = 7; m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+                    EXPECT_TRUE(ink::mg_test_internal::inspect_prepack_state(m).eff == (int)ink::MgPrepackMode::Off);
+                    m.forward_kv_only(prompt.data(), 64, 0, 0);
+                    m.commit_dspark_context(64, 0, 0, 0);
+                    EXPECT_TRUE(m.draft_and_verify_greedy_round(prompt.back(), 64, 7, ref_d, ref_v, 0));
+                }
+
+                // Mixed Layer0GateUp packed + rest row-major
+                {
+                    EnvGuard eg_pk("WARPGRID_MG_PREPACK", "sg8_32x64");
+                    EnvGuard eg_sc("WARPGRID_MG_PREPACK_SCOPE", "layer0_gate_up");
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d.string(); m.draft_k = 7; m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+                    auto ps = ink::mg_test_internal::inspect_prepack_state(m);
+                    EXPECT_TRUE(ps.eff == (int)ink::MgPrepackMode::Sg8_32x64);
+                    m.begin_bench_trial(false);
+                    int32_t pk_d[7] = {}, pk_v[8] = {};
+                    m.forward_kv_only(prompt.data(), 64, 0, 0);
+                    m.commit_dspark_context(64, 0, 0, 0);
+                    EXPECT_TRUE(m.draft_and_verify_greedy_round(prompt.back(), 64, 7, pk_d, pk_v, 0));
+                    auto diag = m.end_bench_trial();
+                    EXPECT_TRUE(diag.light_prepack_gate_up_calls >= 1u);
+                    EXPECT_TRUE(std::memcmp(pk_d, ref_d, sizeof(ref_d)) == 0);
+                    EXPECT_TRUE(std::memcmp(pk_v, ref_v, sizeof(ref_v)) == 0);
+                }
+
+                // M=1,2,9 must stay on row-major; M=4,7,8 must use packed (all_sg8)
+                {
+                    EnvGuard eg_pk("WARPGRID_MG_PREPACK", is_i4 ? "sg8_32x64_sc" : "gate_up_pair");
+                    EnvGuard eg_sc("WARPGRID_MG_PREPACK_SCOPE", "all_sg8");
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d.string(); m.draft_k = 7; m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 1);
+                    for (int M : {1, 2, 9}) {
+                        std::vector<int32_t> tin(M, 5), tout(M, 0);
+                        m.reset_cache(0);
+                        m.begin_bench_trial(false);
+                        m.forward_verify_greedy(tin.data(), M, 0, tout.data(), 0);
+                        auto d = m.end_bench_trial();
+                        EXPECT_TRUE(d.light_prepack_gate_up_calls == 0u);
+                        EXPECT_TRUE(d.light_prepack_linear_calls == 0u);
+                        EXPECT_TRUE(d.light_prepack_qkvg_calls == 0u);
+                    }
+                    for (int M : {4, 7, 8}) {
+                        std::vector<int32_t> tin(M, 5), tout(M, 0);
+                        m.reset_cache(0);
+                        m.begin_bench_trial(false);
+                        m.forward_verify_greedy(tin.data(), M, 0, tout.data(), 0);
+                        auto d = m.end_bench_trial();
+                        EXPECT_TRUE(d.light_prepack_gate_up_calls > 0u);
+                    }
+                    m.reset_cache(0);
+                    m.forward_kv_only(prompt.data(), 64, 0, 0);
+                    m.commit_dspark_context(64, 0, 0, 0);
+                    int32_t pk_d[7] = {}, pk_v[8] = {};
+                    EXPECT_TRUE(m.draft_and_verify_greedy_round(prompt.back(), 64, 7, pk_d, pk_v, 0));
+                    EXPECT_TRUE(std::memcmp(pk_d, ref_d, sizeof(ref_d)) == 0);
+                    EXPECT_TRUE(std::memcmp(pk_v, ref_v, sizeof(ref_v)) == 0);
+                }
+
+                // Budget override forces clean fallback to Off
+                {
+                    ink::mg_test_internal::set_prepack_test_budget_bytes(1024u);
+                    EnvGuard eg_pk("WARPGRID_MG_PREPACK", "sg8_32x64");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 1024, 512, 1);
+                    ink::mg_test_internal::set_prepack_test_budget_bytes(0u);
+                    auto ps = ink::mg_test_internal::inspect_prepack_state(m);
+                    EXPECT_TRUE(ps.eff == (int)ink::MgPrepackMode::Off);
+                    EXPECT_TRUE(std::string(ps.fallback_reason) == "budget_exceeded");
+                }
+                if (!is_i4) {
+                    // sg8_32x64_sc rejected cleanly on NVFP4
+                    EnvGuard eg_pk("WARPGRID_MG_PREPACK", "sg8_32x64_sc");
+                    ink::MuseGlimmerModel m;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 1024, 512, 1);
+                    auto ps = ink::mg_test_internal::inspect_prepack_state(m);
+                    EXPECT_TRUE(ps.eff == (int)ink::MgPrepackMode::Off);
+                    EXPECT_TRUE(std::string(ps.fallback_reason) == "sc_coloc_int4_only");
+                }
+            }
+        });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
+        if (!g_metal_filter.empty() && g_passed == 0) {
+            fprintf(stderr, "No Metal kernel test matched filter '%s'\n", g_metal_filter.c_str());
+            return 1;
+        }
         return g_failed == 0 ? 0 : 1;
     }
 }

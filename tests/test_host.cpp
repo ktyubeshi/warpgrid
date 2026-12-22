@@ -127,6 +127,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/spec_lookup.hpp"
+#include "models/muse_glimmer/weight_pack.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/ergo/hot_experts.hpp"
@@ -28397,6 +28398,149 @@ int main(int argc, char** argv) {
         EXPECT_EQ(na, nb);
         EXPECT_EQ(oa[0].cont_pos, ob[0].cont_pos);
         EXPECT_EQ(oa[0].support, ob[0].support);
+    });
+    run_test("muse_glimmer_e29_e31_weight_pack_cpu_and_bounds", []() {
+        // 1) §5.2 exact address table on N=64, K=256 + strictly-once write count
+        {
+            const uint32_t N = 64u, K = 256u, row_b = K / 2u;
+            size_t off = 0u;
+            EXPECT_TRUE(ink::mg_prepack_e29_offset(N, K, 0u, 0u, off));   EXPECT_EQ(off, (size_t)0u);
+            EXPECT_TRUE(ink::mg_prepack_e29_offset(N, K, 0u, 32u, off));  EXPECT_EQ(off, (size_t)1024u);
+            EXPECT_TRUE(ink::mg_prepack_e29_offset(N, K, 1u, 0u, off));   EXPECT_EQ(off, (size_t)32u);
+            EXPECT_TRUE(ink::mg_prepack_e29_offset(N, K, 32u, 0u, off));  EXPECT_EQ(off, (size_t)4096u);
+            EXPECT_TRUE(ink::mg_prepack_e29_offset(N, K, 63u, 127u, off));EXPECT_EQ(off, (size_t)8191u);
+            std::vector<int> wc((size_t)N * row_b, 0);
+            for (uint32_t n = 0; n < N; ++n) {
+                for (uint32_t b = 0; b < row_b; ++b) {
+                    EXPECT_TRUE(ink::mg_prepack_e29_offset(N, K, n, b, off));
+                    EXPECT_TRUE(off < wc.size());
+                    wc[off]++;
+                }
+            }
+            for (int c : wc) EXPECT_EQ(c, 1);
+        }
+
+        // 2) Independent logical reader + patterns + shapes + roundtrips for E29/E30/E31
+        auto make_pat = [](std::vector<uint8_t>& v, int pat, uint32_t seed) {
+            uint32_t r = seed;
+            for (size_t i = 0; i < v.size(); ++i) {
+                switch (pat) {
+                    case 0: v[i] = 0x00u; break;
+                    case 1: v[i] = 0xFFu; break;
+                    case 2: v[i] = 0x0Fu; break;
+                    case 3: v[i] = 0xF0u; break;
+                    case 4: v[i] = (uint8_t)(i & 0xFFu); break;
+                    default: r = r * 1664525u + 1013904223u; v[i] = (uint8_t)(r >> 24); break;
+                }
+            }
+        };
+        for (uint32_t N : {32u, 64u, 96u}) {
+            for (uint32_t K : {64u, 128u, 256u, 512u}) {
+                const size_t wbytes = (size_t)N * (K / 2u);
+                for (int pat = 0; pat < 6; ++pat) {
+                    std::vector<uint8_t> wg(wbytes), wu(wbytes);
+                    make_pat(wg, pat, 111u + N * 17u + K);
+                    make_pat(wu, pat, 222u + N * 31u + K);
+                    const std::vector<uint8_t> wg_orig = wg, wu_orig = wu;
+                    // E29
+                    size_t nb = 0u;
+                    EXPECT_TRUE(ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, N, K, false, nb));
+                    std::vector<uint8_t> pk(nb, 0xCCu), rt(wbytes, 0xAAu);
+                    EXPECT_TRUE(ink::mg_pack_sg8_32x64(wg.data(), wbytes, pk.data(), nb, N, K, false));
+                    // Independent logical verification without unpack()
+                    for (uint32_t n = 0; n < N; ++n) {
+                        for (uint32_t b = 0; b < K / 2u; ++b) {
+                            const size_t tid = (size_t)(n / 32u) * (K / 64u) + (b / 32u);
+                            const size_t doff = tid * 1024u + (size_t)(n % 32u) * 32u + (b % 32u);
+                            EXPECT_EQ(pk[doff], wg[(size_t)n * (K / 2u) + b]);
+                        }
+                    }
+                    EXPECT_TRUE(ink::mg_unpack_sg8_32x64(pk.data(), nb, rt.data(), wbytes, N, K, false));
+                    EXPECT_TRUE(rt == wg_orig);
+                    EXPECT_TRUE(wg == wg_orig);
+                    // E30
+                    size_t nb_p = 0u;
+                    EXPECT_TRUE(ink::mg_prepack_compute_bytes(ink::MgPrepackMode::GateUpPair, N, K, false, nb_p));
+                    std::vector<uint8_t> pkp(nb_p, 0xCCu), rtg(wbytes, 0), rtu(wbytes, 0);
+                    EXPECT_TRUE(ink::mg_pack_gate_up_pair(wg.data(), wu.data(), wbytes, pkp.data(), nb_p, N, K, false));
+                    for (uint32_t n = 0; n < N; ++n) {
+                        for (uint32_t b = 0; b < K / 2u; ++b) {
+                            const size_t tid = (size_t)(n / 32u) * (K / 64u) + (b / 32u);
+                            EXPECT_EQ(pkp[tid * 2048u + (n % 32u) * 32u + (b % 32u)], wg[(size_t)n * (K / 2u) + b]);
+                            EXPECT_EQ(pkp[tid * 2048u + 1024u + (n % 32u) * 32u + (b % 32u)], wu[(size_t)n * (K / 2u) + b]);
+                        }
+                    }
+                    EXPECT_TRUE(ink::mg_unpack_gate_up_pair(pkp.data(), nb_p, rtg.data(), rtu.data(), wbytes, N, K, false));
+                    EXPECT_TRUE(rtg == wg_orig && rtu == wu_orig);
+                    // E31 (INT4 K%256==0)
+                    if ((K & 255u) == 0u) {
+                        const size_t sbytes = (size_t)N * (K / 256u) * 4u;
+                        std::vector<uint8_t> sc(sbytes);
+                        make_pat(sc, pat, 333u + N + K);
+                        const std::vector<uint8_t> sc_orig = sc;
+                        size_t nb_s = 0u;
+                        EXPECT_TRUE(ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64_Sc, N, K, true, nb_s));
+                        std::vector<uint8_t> pks(nb_s, 0xCCu), rtw(wbytes, 0), rts(sbytes, 0);
+                        EXPECT_TRUE(ink::mg_pack_sg8_32x64_sc_int4(wg.data(), wbytes, sc.data(), sbytes, pks.data(), nb_s, N, K));
+                        // Independent check of weights + half2 scale/offset
+                        for (uint32_t n = 0; n < N; ++n) {
+                            for (uint32_t kb = 0; kb < K / 256u; ++kb) {
+                                const size_t blk = ((size_t)(n / 32u) * (K / 256u) + kb) * 4224u;
+                                for (uint32_t j = 0; j < 4u; ++j) {
+                                    EXPECT_EQ(pks[blk + 4096u + (n % 32u) * 4u + j],
+                                              sc[((size_t)n * (K / 256u) + kb) * 4u + j]);
+                                }
+                                for (uint32_t sk = 0; sk < 4u; ++sk) {
+                                    for (uint32_t bb = 0; bb < 32u; ++bb) {
+                                        EXPECT_EQ(pks[blk + sk * 1024u + (n % 32u) * 32u + bb],
+                                                  wg[(size_t)n * (K / 2u) + kb * 128u + sk * 32u + bb]);
+                                    }
+                                }
+                            }
+                        }
+                        EXPECT_TRUE(ink::mg_unpack_sg8_32x64_sc_int4(pks.data(), nb_s, rtw.data(), wbytes, rts.data(), sbytes, N, K));
+                        EXPECT_TRUE(rtw == wg_orig && rts == sc_orig);
+                    }
+                }
+            }
+        }
+
+        // 3) Real Muse-Glimmer geometry byte checks + boundaries + overflow + env parsing
+        size_t nb = 0u;
+        EXPECT_TRUE(ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 17408u, 6656u, true, nb));
+        EXPECT_EQ(nb, (size_t)17408u * 3328u);
+        EXPECT_TRUE(ink::mg_prepack_compute_bytes(ink::MgPrepackMode::GateUpPair, 17408u, 6656u, false, nb));
+        EXPECT_EQ(nb, (size_t)2u * 17408u * 3328u);
+        EXPECT_TRUE(ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64_Sc, 17408u, 6656u, true, nb));
+        EXPECT_EQ(nb, (size_t)(17408u / 32u) * (6656u / 256u) * 4224u);
+        EXPECT_TRUE(ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 21504u, 6656u, false, nb));
+
+        EXPECT_TRUE(!ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 31u, 64u, false, nb));
+        EXPECT_TRUE(!ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 33u, 64u, false, nb));
+        EXPECT_TRUE(!ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 68u, 64u, false, nb));
+        EXPECT_TRUE(!ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 32u, 0u, false, nb));
+        EXPECT_TRUE(!ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 32u, 63u, false, nb));
+        EXPECT_TRUE(!ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 32u, 80u, false, nb));
+        EXPECT_TRUE(!ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 32u, 128u, true, nb));
+        EXPECT_TRUE(!ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64_Sc, 32u, 256u, false, nb));
+        EXPECT_TRUE(ink::mg_prepack_compute_bytes(ink::MgPrepackMode::Sg8_32x64, 0xFFFFFFE0u, 0xFFFFFFC0u, false, nb));
+        EXPECT_EQ(nb, (size_t)0xFFFFFFE0ull * (size_t)(0xFFFFFFC0ull / 2ull));
+        EXPECT_TRUE(!ink::mg_checked_mul(size_t{1} << 40, size_t{1} << 30, nb));
+        std::vector<uint8_t> small(16, 0), dst(16, 0);
+        EXPECT_TRUE(!ink::mg_pack_sg8_32x64(small.data(), small.size(), dst.data(), dst.size(), 32u, 64u, false));
+
+        EXPECT_EQ(ink::parse_mg_prepack_env(nullptr).mode, ink::MgPrepackMode::Off);
+        EXPECT_EQ(ink::parse_mg_prepack_env("sg8_32x64").mode, ink::MgPrepackMode::Sg8_32x64);
+        EXPECT_EQ(ink::parse_mg_prepack_env("gate_up_pair").mode, ink::MgPrepackMode::GateUpPair);
+        EXPECT_EQ(ink::parse_mg_prepack_env("sg8_32x64_sc").mode, ink::MgPrepackMode::Sg8_32x64_Sc);
+        EXPECT_EQ(ink::parse_mg_prepack_env("auto").mode, ink::MgPrepackMode::Auto);
+        EXPECT_EQ(ink::resolve_mg_prepack_mode(ink::MgPrepackMode::Auto), ink::MgPrepackMode::Off);
+        EXPECT_TRUE(!ink::parse_mg_prepack_env("bogus").valid);
+        EXPECT_EQ(ink::parse_mg_prepack_scope_env("layer0_gate_up").scope, ink::MgPrepackScope::Layer0GateUp);
+        EXPECT_EQ(ink::parse_mg_prepack_scope_env("all_sg8").scope, ink::MgPrepackScope::AllSg8);
+        EXPECT_TRUE(!ink::parse_mg_prepack_scope_env("bogus").valid);
+        EXPECT_EQ(ink::parse_mg_prepack_max_mib_env("2048", 16384u), (size_t)2048u);
+        EXPECT_EQ(ink::parse_mg_prepack_max_mib_env("bad", 16384u), (size_t)16384u);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
