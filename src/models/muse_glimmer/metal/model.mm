@@ -498,6 +498,7 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> p_gum[9] = {};
         id<MTLComputePipelineState> p_lm1 = nil;
         id<MTLComputePipelineState> p_lmm[9] = {};
+        id<MTLComputePipelineState> p_dequant_flat = nil;
         id<MTLComputePipelineState> p_dequant_bf16 = nil;
         id<MTLComputePipelineState> p_dequant_qkvg = nil;
         id<MTLComputePipelineState> p_gemm = nil;
@@ -770,6 +771,8 @@ struct MuseGlimmerModel::Impl {
     int sg8_mode = -1;
     MgGateUpSg8Mode gate_up_sg8_mode = MgGateUpSg8Mode::Auto;
     int prefill_gemm_mode = -1;
+    bool w9_flat = false;
+    uint64_t w9_flat_calls = 0;
     bool w9_sg4 = false;
     uint64_t w9_sg4_calls = 0;
     bool w9_direct = false;
@@ -1054,6 +1057,7 @@ struct MuseGlimmerModel::Impl {
         light_target_verify_calls = 0;
         w9_direct_calls = 0;
         w9_sg4_calls = 0;
+        w9_flat_calls = 0;
         light_qkvg_fused_reduce_calls = 0;
         light_qkvg_fused_reduce_decode_calls = 0;
         light_splitk_norm_fused_calls = 0;
@@ -1788,6 +1792,7 @@ struct MuseGlimmerModel::Impl {
             int4_psos.p_gum[m] = make_pso_u32_fc1("mg_nvfp4_gate_up_swiglu_multi_m", m, true);
             int4_psos.p_lmm[m] = make_pso_u32_fc1("mg_nvfp4_lm_head_softcap_multi_m", m, true);
         }
+        if (w9_flat) int4_psos.p_dequant_flat = make_pso_fc1("mg_dequant_int4_flat", true, true);
         int4_psos.p_dequant_bf16 = make_pso_fc1("mg_dequant_nvfp4_bf16", true, true);
         int4_psos.p_gemm = make_pso_fc1("mg_nvfp4_gemm_mpp", true);
         int4_psos.p_gemm16 = make_pso_fc1("mg_nvfp4_gemm_mpp16", true, true);
@@ -2650,6 +2655,10 @@ struct MuseGlimmerModel::Impl {
                     if (caller == LinearCaller::TargetMlpDn) dequant_ffn_calls++;
                     else dequant_other_calls++;
                 }
+                if (i4 && (W.K & 255u) == 0u && int4_psos.p_dequant_flat != nil) {
+                    l_dequant_bf16 = int4_psos.p_dequant_flat;
+                    w9_flat_calls += 1u;
+                }
                 record_pso_dispatch(l_dequant_bf16, caller);
                 ensure_w_deq_bytes(need_bytes);
                 const uint64_t nblks = (uint64_t)W.N * (uint64_t)(W.K >> 4u);
@@ -3174,6 +3183,10 @@ struct MuseGlimmerModel::Impl {
                     gate_up_deq_sg8_calls++;
                     dequant_calls += 2u;
                     dequant_ffn_calls += 2u;
+                }
+                if (i4 && (D & 255u) == 0u && int4_psos.p_dequant_flat != nil) {
+                    l_dequant_bf16 = int4_psos.p_dequant_flat;
+                    w9_flat_calls += 2u;
                 }
                 record_pso_dispatch(l_dequant_bf16, LinearCaller::Other);
                 record_pso_dispatch(l_dequant_bf16, LinearCaller::Other);
@@ -3922,6 +3935,8 @@ struct MuseGlimmerModel::Impl {
         d.light_prepack_weight_bytes = light_prepack_weight_bytes;
         d.light_df2_chained_calls = light_df2_chained_calls;
         d.light_target_verify_calls = light_target_verify_calls;
+        d.w9_flat = w9_flat;
+        d.w9_flat_calls = w9_flat_calls;
         d.w9_sg4 = w9_sg4;
         d.w9_sg4_calls = w9_sg4_calls;
         d.w9_direct = w9_direct;
@@ -5110,6 +5125,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
     }
     const char* w9_prefill = std::getenv("WARPGRID_MG_W9_PREFILL");
+    impl_->w9_flat = w9_prefill && std::strcmp(w9_prefill, "flat") == 0;
     impl_->w9_sg4 = w9_prefill && std::strcmp(w9_prefill, "sg4") == 0;
     impl_->w9_direct = w9_prefill && std::strcmp(w9_prefill, "direct") == 0;
     impl_->prefill_gemm_mode = -1;

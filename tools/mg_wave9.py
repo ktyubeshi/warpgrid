@@ -37,7 +37,7 @@ def run(args, case, variant, pair):
            "--bench-run-id", name, "--bench-case-id", case, "--bench-variant", variant,
            "--bench-pair-id", str(pair), "--bench-jsonl", str(path), "--bench-repeats",
            str(args.repeat), "--bench-warmup", str(args.warmup)]
-    if variant in ("direct", "sg4"):
+    if variant in ("direct", "sg4", "flat"):
         env["WARPGRID_MG_W9_PREFILL"] = variant
     elif variant != "plain":
         env["WARPGRID_MG_W8_ROUTE"] = variant
@@ -57,9 +57,9 @@ def run(args, case, variant, pair):
     trials = [r for r in rows if r["type"] == "trial"]
     if len(trials) != args.repeat:
         raise ValueError("incomplete trials")
-    if variant in ("direct", "sg4") and flags.get("w9_prefill") != variant:
+    if variant in ("direct", "sg4", "flat") and flags.get("w9_prefill") != variant:
         raise ValueError(f"{variant} prefill unavailable")
-    if not case.isdigit() and variant not in ("direct", "sg4", "plain") and flags.get("w8_route_eff") != variant:
+    if not case.isdigit() and variant not in ("direct", "sg4", "flat", "plain") and flags.get("w8_route_eff") != variant:
         raise ValueError("route unavailable")
     for t in trials:
         diag, = [r for r in rows if r["type"] == "diag" and r["trial_idx"] == t["trial_idx"]]
@@ -69,12 +69,15 @@ def run(args, case, variant, pair):
         sg4 = diag.get("w9_sg4_calls", 0)
         if (variant == "sg4") != (sg4 > 0):
             raise ValueError(f"{name} unexpected SG4 dispatch count {sg4}")
+        flat = diag.get("w9_flat_calls", 0)
+        if (variant == "flat") != (flat > 0):
+            raise ValueError(f"{name} unexpected flat dispatch count {flat}")
         rounds = [r for r in rows if r["type"] == "spec_round" and r["trial_idx"] == t["trial_idx"]]
         hist = collections.Counter(r["verify_m"] for r in rounds if r["source"] == "w8_suffix")
         if variant in ("adaptive", "cost", "suffix") and not case.isdigit():
             if sum(hist.values()) != diag.get("w8_suffix_rounds") or len(rounds) != sum(hist.values()) + diag.get("w8_df2_rounds", 0):
                 raise ValueError("round counters disagree")
-        yield dict(sg4=sg4, direct=direct, case=case, variant=variant, pair=pair, trial=t["trial_idx"], sha=t["output_sha256"],
+        yield dict(flat=flat, sg4=sg4, direct=direct, case=case, variant=variant, pair=pair, trial=t["trial_idx"], sha=t["output_sha256"],
                    prompt=t["prompt_sha256"], length=t["prompt_tokens"], emitted=t.get("emitted"),
                    stop=t.get("stop_reason"), ms=t.get("request_total_ms", t["wall_ms"]),
                    ttft=t.get("ttft_ms"), decode=t.get("decode_ms"), widths=hist, rounds=len(rounds))
@@ -86,7 +89,7 @@ def main():
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--assistant", type=Path)
     parser.add_argument("--cases", nargs="+", required=True)
-    parser.add_argument("--variants", nargs="+", required=True, choices=("plain", "off", "cost", "suffix", "adaptive", "direct", "sg4"))
+    parser.add_argument("--variants", nargs="+", required=True, choices=("plain", "off", "cost", "suffix", "adaptive", "direct", "sg4", "flat"))
     for key, default in (("chunk", 2048), ("tokens", 256), ("repeat", 1), ("pairs", 1), ("warmup", 0)):
         parser.add_argument("--" + key, type=int, default=default)
     args = parser.parse_args()

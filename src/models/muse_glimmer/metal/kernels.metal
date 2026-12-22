@@ -3976,6 +3976,27 @@ kernel void mg_nvfp4_lm_head_v2_sg16(
 }
 
 #if __METAL_VERSION__ >= 400
+// Each INT4 row has K/256 complete groups, so the scale for a
+// 16-element block is simply its global index divided by 16.
+kernel void mg_dequant_int4_flat(
+    device const uint2* weights   [[buffer(0)]],
+    device const half2* scales    [[buffer(1)]],
+    device bfloat4* out           [[buffer(2)]],
+    constant MgNvfp4GemvParams& p [[buffer(3)]],
+    uint gid                      [[thread_position_in_grid]])
+{
+    if (ulong(gid) >= ulong(p.N) * ulong(p.K >> 4u)) return;
+    const float2 so = float2(scales[gid >> 4u]);
+    const uint2 bw = weights[gid];
+    float4 f0, f1, f2, f3;
+    mg_unpack16_q_exact(bw.x, bw.y, so.x, so.y, f0, f1, f2, f3);
+    const ulong base = ulong(gid) * 4u;
+    out[base] = bfloat4(f0);
+    out[base + 1] = bfloat4(f1);
+    out[base + 2] = bfloat4(f2);
+    out[base + 3] = bfloat4(f3);
+}
+
 kernel void mg_dequant_nvfp4_bf16(
     device const uchar* w_fp4        [[buffer(0)]],
     device const uchar* w_sc         [[buffer(1)]],

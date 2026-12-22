@@ -23117,7 +23117,7 @@ int main(int argc, char** argv) {
                 base.load(mdir.string(), 1024, 512, 1);
                 std::vector<int32_t> seq(512);
                 for (int i = 0; i < 512; ++i) seq[i] = 2 + (i * 17) % 60;
-                for (const char* mode : {"direct", "sg4"}) {
+                for (const char* mode : {"direct", "sg4", "flat"}) {
                     EnvGuard flag("WARPGRID_MG_W9_PREFILL", mode);
                     ink::MuseGlimmerModel candidate;
                     candidate.enable_prefix_snapshots = false;
@@ -23132,6 +23132,8 @@ int main(int argc, char** argv) {
                         auto d = candidate.end_bench_trial();
                         EXPECT_TRUE((d.w9_direct_calls > 0) == (n > 384 && std::string_view(mode) == "direct"));
                         EXPECT_TRUE((d.w9_sg4_calls > 0) == (n > 384 && std::string_view(mode) == "sg4"));
+                        EXPECT_TRUE((d.w9_flat_calls > 0) == (n > 384 && std::string_view(mode) == "flat"));
+                        if (std::string_view(mode) == "flat") EXPECT_TRUE(ref == got);
                         EXPECT_TRUE(ref.size() == sV && got.size() == sV);
                         EXPECT_TRUE(std::max_element(ref.begin(), ref.end()) - ref.begin() ==
                                     std::max_element(got.begin(), got.end()) - got.begin());

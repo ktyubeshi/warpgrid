@@ -55,6 +55,8 @@ public:
         std::string sg8_verify;
         std::string gate_up_sg8;
         std::string prefill_gemm;
+        bool w9_flat = false;
+        uint64_t w9_flat_calls = 0;
         bool w9_sg4 = false;
         uint64_t w9_sg4_calls = 0;
         bool w9_direct = false;
