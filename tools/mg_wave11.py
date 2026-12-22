@@ -13,6 +13,10 @@ def digest(data):
 
 def source(lines, edit):
     target = lines * 7 // 10
+    return source_at(lines, target, edit)
+
+
+def source_at(lines, target, edit):
     return ("Read this C++ file.\n" +
             "".join(f"static const int item_{i:04d} = {i * 17 + (edit if i == target else 0)};\n"
                     for i in range(lines)) +
@@ -62,13 +66,17 @@ def stream(port, prompt):
 
 
 def validate(row, lines, edit, reference=None):
+    validate_at(row, lines * 7 // 10, edit, reference)
+
+
+def validate_at(row, target, edit, reference=None):
     name = row["case"]
     cached = row["cached"]
     if type(cached) is not int or not 0 <= cached < row["tokens"] or cached % 64:
         raise ValueError(f"{name} invalid cache length")
     if name == "cold" and cached:
         raise ValueError("restart the server before benchmarking")
-    expected = str((lines * 7 // 10) * 17 + edit)
+    expected = str(target * 17 + edit)
     if row["stop"] != "stop" or row["output_sha"] != digest(expected):
         raise ValueError(f"{name} did not return exactly the expected integer")
     keys = ("case", "prompt_sha", "output_sha", "tokens", "generated", "stop")
