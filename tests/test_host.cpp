@@ -28542,6 +28542,58 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::parse_mg_prepack_max_mib_env("2048", 16384u), (size_t)2048u);
         EXPECT_EQ(ink::parse_mg_prepack_max_mib_env("bad", 16384u), (size_t)16384u);
     });
+    run_test("muse_glimmer_wave6_env_and_profile_resolution", []() {
+        auto check_tri = [](auto fn) {
+            EXPECT_EQ(fn(nullptr).mode, -1);
+            EXPECT_TRUE(fn(nullptr).valid);
+            EXPECT_EQ(fn("").mode, -1);
+            EXPECT_EQ(fn("auto").mode, -1);
+            EXPECT_EQ(fn("0").mode, 0);
+            EXPECT_EQ(fn("off").mode, 0);
+            EXPECT_EQ(fn("false").mode, 0);
+            EXPECT_EQ(fn("1").mode, 1);
+            EXPECT_EQ(fn("on").mode, 1);
+            EXPECT_EQ(fn("true").mode, 1);
+            auto bad = fn("bogus");
+            EXPECT_EQ(bad.mode, -1);
+            EXPECT_TRUE(!bad.valid);
+        };
+        check_tri(ink::parse_mg_qkvg_fused_reduce_env);
+        check_tri(ink::parse_mg_splitk_norm_fusion_env);
+        check_tri(ink::parse_mg_nvfp4_fast_alu_env);
+
+        for (auto prof : {ink::MgOptProfile::Legacy, ink::MgOptProfile::M3Ultra, ink::MgOptProfile::M3UltraFast}) {
+            for (bool is_i4 : {false, true}) {
+                ink::MgExecProfileInput in;
+                in.profile_req = prof;
+                in.is_m3_ultra = true;
+                in.metal4_lib = true;
+                in.is_int4 = is_i4;
+                in.num_layers = 52u; in.D = 6656u; in.I = 19968u;
+                in.Hq = 32u; in.Hkv = 2u; in.HD = 128u;
+                auto p0 = ink::muse_glimmer_resolve_exec_profile(in);
+                EXPECT_TRUE(!p0.qkvg_fused_reduce_enabled);
+                EXPECT_TRUE(!p0.splitk_norm_fusion_enabled);
+                EXPECT_TRUE(!p0.nvfp4_fast_alu_enabled);
+
+                in.qkvg_fused_reduce_mode = 1;
+                in.splitk_norm_fusion_mode = 1;
+                in.nvfp4_fast_alu_mode = 1;
+                auto p1 = ink::muse_glimmer_resolve_exec_profile(in);
+                EXPECT_TRUE(p1.qkvg_fused_reduce_enabled);
+                EXPECT_TRUE(p1.splitk_norm_fusion_enabled);
+                EXPECT_TRUE(p1.nvfp4_fast_alu_enabled);
+
+                in.qkvg_fused_reduce_mode = 0;
+                in.splitk_norm_fusion_mode = 0;
+                in.nvfp4_fast_alu_mode = 0;
+                auto p2 = ink::muse_glimmer_resolve_exec_profile(in);
+                EXPECT_TRUE(!p2.qkvg_fused_reduce_enabled);
+                EXPECT_TRUE(!p2.splitk_norm_fusion_enabled);
+                EXPECT_TRUE(!p2.nvfp4_fast_alu_enabled);
+            }
+        }
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

@@ -69,6 +69,9 @@ public:
         std::string prepack_eff = "off";
         std::string prepack_scope = "off";
         std::string prepack_fallback_reason = "none";
+        std::string qkvg_fused_reduce = "off";
+        std::string splitk_norm_fusion = "off";
+        std::string nvfp4_fast_alu = "off";
         uint64_t prepack_bytes = 0;
         double prepack_ms = 0.0;
         std::string pso_summary;
@@ -114,6 +117,9 @@ public:
         uint64_t light_prepack_weight_bytes = 0;
         uint64_t light_df2_chained_calls = 0;
         uint64_t light_target_verify_calls = 0;
+        uint64_t light_qkvg_fused_reduce_calls = 0;
+        uint64_t light_splitk_norm_fused_calls = 0;
+        uint64_t light_nvfp4_fast_alu_calls = 0;
         uint32_t splits_req_min = 0;
         uint32_t splits_req_max = 0;
         uint32_t splits_act_min = 0;

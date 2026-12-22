@@ -1342,6 +1342,18 @@ inline bool resolve_mg_df2_fused_linear_enabled(int mode) {
     return mode == 1;
 }
 
+inline MgEnvParseResult parse_mg_qkvg_fused_reduce_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline MgEnvParseResult parse_mg_splitk_norm_fusion_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline MgEnvParseResult parse_mg_nvfp4_fast_alu_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
 inline MgEnvParseResult parse_mg_packed_unpack_env(const char* raw) {
     MgEnvParseResult r{-1, true, false};
     if (!raw || raw[0] == '\0' || std::strcmp(raw, "auto") == 0) {
@@ -1476,6 +1488,9 @@ struct MgExecProfileInput {
     int df2_fusion_mode = -1;
     int df2_fused_linear_mode = -1;
     int packed_unpack_mode = -1;
+    int qkvg_fused_reduce_mode = -1;
+    int splitk_norm_fusion_mode = -1;
+    int nvfp4_fast_alu_mode = -1;
 };
 
 struct MgExecProfilePlan {
@@ -1495,6 +1510,9 @@ struct MgExecProfilePlan {
     bool df2_fused_linear_enabled = false;
     bool packed_unpack_enabled = false;
     bool lm_head_bn64_enabled = false;
+    bool qkvg_fused_reduce_enabled = false;
+    bool splitk_norm_fusion_enabled = false;
+    bool nvfp4_fast_alu_enabled = false;
     bool prefers_fixed_spec_k = false;
 };
 
@@ -1538,6 +1556,9 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
         p.df2_fused_linear_enabled = true;
         p.packed_unpack_enabled = in.is_int4;
         p.lm_head_bn64_enabled = false;
+        p.qkvg_fused_reduce_enabled = false;
+        p.splitk_norm_fusion_enabled = false;
+        p.nvfp4_fast_alu_enabled = false;
         p.gqa_balanced_split_enabled = false;
         p.df2_attn_gqa_kind = 2;
         p.df2_attn_gqa_enabled = true;
@@ -1589,6 +1610,15 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
     if (in.packed_unpack_mode != -1) {
         p.packed_unpack_enabled = resolve_mg_packed_unpack_enabled(in.packed_unpack_mode);
         p.lm_head_bn64_enabled = resolve_mg_lm_bn64_enabled(in.packed_unpack_mode);
+    }
+    if (in.qkvg_fused_reduce_mode != -1) {
+        p.qkvg_fused_reduce_enabled = (in.qkvg_fused_reduce_mode == 1);
+    }
+    if (in.splitk_norm_fusion_mode != -1) {
+        p.splitk_norm_fusion_enabled = (in.splitk_norm_fusion_mode == 1);
+    }
+    if (in.nvfp4_fast_alu_mode != -1) {
+        p.nvfp4_fast_alu_enabled = (in.nvfp4_fast_alu_mode == 1);
     }
     return p;
 }

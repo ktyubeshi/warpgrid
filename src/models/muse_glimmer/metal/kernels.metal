@@ -18,6 +18,8 @@ constant bool kMgInt4Magic_fc [[function_constant(3)]];
 constant bool kMgInt4Magic = is_function_constant_defined(kMgInt4Magic_fc) ? kMgInt4Magic_fc : false;
 constant uint kMgWeightLayout_fc [[function_constant(4)]];
 constant uint kMgWeightLayout = is_function_constant_defined(kMgWeightLayout_fc) ? kMgWeightLayout_fc : 0u;
+constant bool kMgNvfp4FastAlu_fc [[function_constant(5)]];
+constant bool kMgNvfp4FastAlu = is_function_constant_defined(kMgNvfp4FastAlu_fc) ? kMgNvfp4FastAlu_fc : false;
 
 constant float kMgE4M3Lut[256] = {
     0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
@@ -202,7 +204,52 @@ inline float mg_tg_sum(float v, threadgroup float* smem, uint sg_id, uint lane, 
     return res;
 }
 
+inline float mg_decode_e4m3(uint b) {
+    if (!kMgNvfp4FastAlu) return kMgE4M3Lut[b & 0xFFu];
+    uint mag = b & 0x7Fu;
+    ushort h = ushort((mag << 7u) | ((b & 0x80u) << 8u));
+    return (mag == 0x7Fu) ? 0.0f : (float(as_type<half>(h)) * 256.0f);
+}
+
+inline float2 mg_decode_e4m3_pair(ushort sp) {
+    if (!kMgNvfp4FastAlu) {
+        return float2(kMgE4M3Lut[sp & 0xFFu], kMgE4M3Lut[sp >> 8u]);
+    }
+    uint p2 = uint(sp & 0x00FFu) | (uint(sp & 0xFF00u) << 8u);
+    uint mag2 = p2 & 0x007F007Fu;
+    uint h2 = (mag2 << 7u) | ((p2 & 0x00800080u) << 8u);
+    float2 v = float2(as_type<half2>(h2)) * 256.0f;
+    if ((sp & 0x7Fu) == 0x7Fu) v.x = 0.0f;
+    if (((sp >> 8u) & 0x7Fu) == 0x7Fu) v.y = 0.0f;
+    return v;
+}
+
+inline void mg_unpack16_e2m1_fast(uint w0, uint w1, float scale_mul,
+                                  thread float4& f0, thread float4& f1,
+                                  thread float4& f2, thread float4& f3) {
+    const float s = scale_mul * 16384.0f;
+    uint u0 = w0, u1 = w0 >> 4u, u2 = w0 >> 8u, u3 = w0 >> 12u;
+    float2 a0 = float2(as_type<half2>(((u0 & 0x00070007u) << 9u) | ((u0 & 0x00080008u) << 12u)));
+    float2 a1 = float2(as_type<half2>(((u1 & 0x00070007u) << 9u) | ((u1 & 0x00080008u) << 12u)));
+    float2 a2 = float2(as_type<half2>(((u2 & 0x00070007u) << 9u) | ((u2 & 0x00080008u) << 12u)));
+    float2 a3 = float2(as_type<half2>(((u3 & 0x00070007u) << 9u) | ((u3 & 0x00080008u) << 12u)));
+    uint v0 = w1, v1 = w1 >> 4u, v2 = w1 >> 8u, v3 = w1 >> 12u;
+    float2 b0 = float2(as_type<half2>(((v0 & 0x00070007u) << 9u) | ((v0 & 0x00080008u) << 12u)));
+    float2 b1 = float2(as_type<half2>(((v1 & 0x00070007u) << 9u) | ((v1 & 0x00080008u) << 12u)));
+    float2 b2 = float2(as_type<half2>(((v2 & 0x00070007u) << 9u) | ((v2 & 0x00080008u) << 12u)));
+    float2 b3 = float2(as_type<half2>(((v3 & 0x00070007u) << 9u) | ((v3 & 0x00080008u) << 12u)));
+    f0 = float4(a0.x, a1.x, a2.x, a3.x) * s;
+    f1 = float4(a0.y, a1.y, a2.y, a3.y) * s;
+    f2 = float4(b0.x, b1.x, b2.x, b3.x) * s;
+    f3 = float4(b0.y, b1.y, b2.y, b3.y) * s;
+}
+
 inline float mg_dot16(uint w0, uint w1, float4 x0, float4 x1, float4 x2, float4 x3) {
+    if (kMgNvfp4FastAlu) {
+        float4 f0, f1, f2, f3;
+        mg_unpack16_e2m1_fast(w0, w1, 1.0f, f0, f1, f2, f3);
+        return dot(f0, x0) + dot(f1, x1) + dot(f2, x2) + dot(f3, x3);
+    }
     float4 f0 = float4(kMgE2M1Lut[w0 & 0xFu],         kMgE2M1Lut[(w0 >> 4u) & 0xFu],
                        kMgE2M1Lut[(w0 >> 8u) & 0xFu],  kMgE2M1Lut[(w0 >> 12u) & 0xFu]);
     float4 f1 = float4(kMgE2M1Lut[(w0 >> 16u) & 0xFu], kMgE2M1Lut[(w0 >> 20u) & 0xFu],
@@ -217,6 +264,10 @@ inline float mg_dot16(uint w0, uint w1, float4 x0, float4 x1, float4 x2, float4 
 inline void mg_unpack16_scaled(uint w0, uint w1, float sc,
                                thread float4& f0, thread float4& f1,
                                thread float4& f2, thread float4& f3) {
+    if (kMgNvfp4FastAlu) {
+        mg_unpack16_e2m1_fast(w0, w1, sc, f0, f1, f2, f3);
+        return;
+    }
     f0 = float4(kMgE2M1Lut[w0 & 0xFu],         kMgE2M1Lut[(w0 >> 4u) & 0xFu],
                 kMgE2M1Lut[(w0 >> 8u) & 0xFu],  kMgE2M1Lut[(w0 >> 12u) & 0xFu]) * sc;
     f1 = float4(kMgE2M1Lut[(w0 >> 16u) & 0xFu], kMgE2M1Lut[(w0 >> 20u) & 0xFu],
@@ -234,7 +285,7 @@ inline void mg_read_sc_off_b16(device const uchar* w_sc, ulong row, uint K, uint
         sc = float(so.x);
         off = float(so.y);
     } else {
-        sc = kMgE4M3Lut[w_sc[row * ulong(K >> 4u) + ulong(g16)]] * gscale;
+        sc = mg_decode_e4m3(w_sc[row * ulong(K >> 4u) + ulong(g16)]) * gscale;
         off = 0.0f;
     }
 }
@@ -433,7 +484,7 @@ kernel void mg_embed_norm_nvfp4(
         if (kMgIsInt4) {
             mg_read_sc_off_b16(w_sc, ulong(tok), p.D, b, p.gscale, sc, off);
         } else {
-            sc = kMgE4M3Lut[row_sc[b]] * p.gscale;
+            sc = mg_decode_e4m3(row_sc[b]) * p.gscale;
         }
         uint2 bw = row_fp4[b];
         float4 f0, f1, f2, f3;
@@ -580,6 +631,136 @@ kernel void mg_post_norm_res_pre_norm(
     }
 }
 
+struct MgSplitKPostNormParams {
+    uint32_t rows;
+    uint32_t D;
+    uint32_t num_splits;
+    uint32_t split_stride;
+    float post_eps;
+    float next_eps;
+    uint32_t next_centered;
+    uint32_t do_pre_norm;
+    uint32_t has_tap;
+    uint32_t pad0;
+};
+
+[[max_total_threads_per_threadgroup(256)]]
+kernel void mg_splitk_post_norm_res_pre_norm(
+    device const float* partial       [[buffer(0)]],
+    device const bfloat* sub_out      [[buffer(1)]],
+    device const bfloat* post_w       [[buffer(2)]],
+    device bfloat* residual           [[buffer(3)]],
+    device const bfloat* next_w       [[buffer(4)]],
+    device bfloat* next_norm_out      [[buffer(5)]],
+    device bfloat* tap_out            [[buffer(6)]],
+    constant MgSplitKPostNormParams& p [[buffer(7)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg_id                        [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    constexpr uint kTpg = 256u;
+    constexpr uint kMaxVec = 8u;
+    if (tgid >= p.rows) return;
+    const uint n4 = p.D >> 2u;
+    if (n4 > kTpg * kMaxVec) return;
+
+    const ulong row_vec_off = ulong(tgid) * ulong(n4);
+    const ulong stride4 = ulong(p.split_stride >> 2u);
+    device const float4* partial4 = reinterpret_cast<device const float4*>(partial);
+    device const bfloat4* s4 = reinterpret_cast<device const bfloat4*>(sub_out) + row_vec_off;
+    device const bfloat4* pw4 = reinterpret_cast<device const bfloat4*>(post_w);
+    device bfloat4* r4 = reinterpret_cast<device bfloat4*>(residual) + row_vec_off;
+    device const bfloat4* nw4 = reinterpret_cast<device const bfloat4*>(next_w);
+    device bfloat4* n4_out = reinterpret_cast<device bfloat4*>(next_norm_out) + row_vec_off;
+    device bfloat4* tap4 = reinterpret_cast<device bfloat4*>(tap_out) + row_vec_off;
+
+    bfloat4 reg_v[kMaxVec];
+    float ss1 = 0.0f;
+    #pragma unroll
+    for (uint k = 0u; k < kMaxVec; ++k) {
+        uint i = tid + k * kTpg;
+        if (i < n4) {
+            bfloat4 sb;
+            if (p.num_splits > 1u) {
+                float4 sum = float4(0.0f);
+                for (uint s = 0u; s < p.num_splits; ++s) {
+                    sum += partial4[ulong(s) * stride4 + row_vec_off + ulong(i)];
+                }
+                // Round to bfloat4 first to stay bit-identical to mg_splitk_reduce_bf16.
+                sb = bfloat4(sum);
+            } else {
+                sb = s4[i];
+            }
+            reg_v[k] = sb;
+            float4 sf = float4(sb);
+            ss1 += dot(sf, sf);
+        }
+    }
+
+    threadgroup float smem[32];
+    float total_ss1 = mg_tg_sum(ss1, smem, sg_id, lane, kTpg >> 5u);
+    float inv_rms1 = rsqrt(total_ss1 / float(p.D) + p.post_eps);
+
+    float ss2 = 0.0f;
+    #pragma unroll
+    for (uint k = 0u; k < kMaxVec; ++k) {
+        uint i = tid + k * kTpg;
+        if (i < n4) {
+            float4 sv = float4(reg_v[k]);
+            float4 pw = float4(pw4[i]) + 1.0f;
+            float4 rv = float4(r4[i]);
+            bfloat4 updated = bfloat4(rv + sv * inv_rms1 * pw);
+            r4[i] = updated;
+            if (p.has_tap != 0u) tap4[i] = updated;
+            reg_v[k] = updated;
+            if (p.do_pre_norm != 0u) {
+                float4 uf = float4(updated);
+                ss2 += dot(uf, uf);
+            }
+        }
+    }
+    if (p.do_pre_norm == 0u) return;
+
+    float total_ss2 = mg_tg_sum(ss2, smem, sg_id, lane, kTpg >> 5u);
+    float inv_rms2 = rsqrt(total_ss2 / float(p.D) + p.next_eps);
+    float bias = (p.next_centered != 0u) ? 1.0f : 0.0f;
+
+    #pragma unroll
+    for (uint k = 0u; k < kMaxVec; ++k) {
+        uint i = tid + k * kTpg;
+        if (i < n4) {
+            float4 uf = float4(reg_v[k]);
+            float4 nw = float4(nw4[i]) + bias;
+            n4_out[i] = bfloat4(uf * inv_rms2 * nw);
+        }
+    }
+}
+
+kernel void mg_test_nvfp4_fast_alu_lut_parity(
+    device float* out_e2m1 [[buffer(0)]],
+    device float* out_e4m3 [[buffer(1)]],
+    uint gid               [[thread_position_in_grid]])
+{
+    if (gid == 0u) {
+        float4 f0, f1, f2, f3;
+        uint w0 = 0x76543210u;
+        uint w1 = 0xFEDCBA98u;
+        if (kMgNvfp4FastAlu) {
+            mg_unpack16_e2m1_fast(w0, w1, 1.0f, f0, f1, f2, f3);
+        } else {
+            mg_unpack16_scaled(w0, w1, 1.0f, f0, f1, f2, f3);
+        }
+        reinterpret_cast<device float4*>(out_e2m1)[0] = f0;
+        reinterpret_cast<device float4*>(out_e2m1)[1] = f1;
+        reinterpret_cast<device float4*>(out_e2m1)[2] = f2;
+        reinterpret_cast<device float4*>(out_e2m1)[3] = f3;
+    }
+    if (gid < 256u) {
+        out_e4m3[gid] = mg_decode_e4m3(gid);
+    }
+}
+
 kernel void mg_nvfp4_gemv_t1(
     device const bfloat* x           [[buffer(0)]],
     device const uchar* w_fp4        [[buffer(1)]],
@@ -625,19 +806,21 @@ kernel void mg_nvfp4_gemv_t1(
         } else {
             ushort sc0 = s0[pr];
             ushort sc1 = ok1 ? s1[pr] : 0u;
+            float2 dsc0 = mg_decode_e4m3_pair(sc0);
+            float2 dsc1 = ok1 ? mg_decode_e4m3_pair(sc1) : float2(0.0f);
             float4 xv0 = float4(x4[xb + 0u]);
             float4 xv1 = float4(x4[xb + 1u]);
             float4 xv2 = float4(x4[xb + 2u]);
             float4 xv3 = float4(x4[xb + 3u]);
-            sum0 = fma(mg_dot16(q0.x, q0.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc0 & 0xFFu], sum0);
-            if (ok1) sum1 = fma(mg_dot16(q1.x, q1.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc1 & 0xFFu], sum1);
+            sum0 = fma(mg_dot16(q0.x, q0.y, xv0, xv1, xv2, xv3), dsc0.x, sum0);
+            if (ok1) sum1 = fma(mg_dot16(q1.x, q1.y, xv0, xv1, xv2, xv3), dsc1.x, sum1);
 
             xv0 = float4(x4[xb + 4u]);
             xv1 = float4(x4[xb + 5u]);
             xv2 = float4(x4[xb + 6u]);
             xv3 = float4(x4[xb + 7u]);
-            sum0 = fma(mg_dot16(q0.z, q0.w, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc0 >> 8u], sum0);
-            if (ok1) sum1 = fma(mg_dot16(q1.z, q1.w, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc1 >> 8u], sum1);
+            sum0 = fma(mg_dot16(q0.z, q0.w, xv0, xv1, xv2, xv3), dsc0.y, sum0);
+            if (ok1) sum1 = fma(mg_dot16(q1.z, q1.w, xv0, xv1, xv2, xv3), dsc1.y, sum1);
         }
     }
 
@@ -652,6 +835,13 @@ kernel void mg_nvfp4_gemv_t1(
 constant uint kMgMultiM [[function_constant(0)]];
 
 inline float4 mg_unpack4(uint w16, float sc) {
+    if (kMgNvfp4FastAlu) {
+        uint p02 = (w16 & 0x000Fu) | ((w16 & 0x0F00u) << 8u);
+        uint p13 = ((w16 >> 4u) & 0x000Fu) | ((w16 & 0xF000u) << 4u);
+        float2 a = float2(as_type<half2>(((p02 & 0x00070007u) << 9u) | ((p02 & 0x00080008u) << 12u)));
+        float2 b = float2(as_type<half2>(((p13 & 0x00070007u) << 9u) | ((p13 & 0x00080008u) << 12u)));
+        return float4(a.x, b.x, a.y, b.y) * (sc * 16384.0f);
+    }
     return float4(kMgE2M1Lut[w16 & 0xFu],         kMgE2M1Lut[(w16 >> 4u) & 0xFu],
                   kMgE2M1Lut[(w16 >> 8u) & 0xFu], kMgE2M1Lut[(w16 >> 12u) & 0xFu]) * sc;
 }
@@ -749,9 +939,9 @@ kernel void mg_nvfp4_gemv_multi_m(
             mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
             mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
         } else {
-            ushort sp = sr[pr];
-            mg_dot16_multi_m(qw.x, qw.y, kMgE4M3Lut[sp & 0xFFu], x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-            mg_dot16_multi_m(qw.z, qw.w, kMgE4M3Lut[sp >> 8u], x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
+            float2 dsp = mg_decode_e4m3_pair(sr[pr]);
+            mg_dot16_multi_m(qw.x, qw.y, dsp.x, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+            mg_dot16_multi_m(qw.z, qw.w, dsp.y, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
         }
     }
 
@@ -853,15 +1043,15 @@ kernel void mg_nvfp4_gemv_qkvg_t1(
                 sum1 += mg_dot16_q(q1.z, q1.w, sc1, off1, xv4, xv5, xv6, xv7);
             }
         } else {
-            ushort sc0 = s0[pr];
-            sum0 = fma(mg_dot16(q0.x, q0.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc0 & 0xFFu], sum0);
-            sum0 = fma(mg_dot16(q0.z, q0.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc0 >> 8u], sum0);
+            float2 dsc0 = mg_decode_e4m3_pair(s0[pr]);
+            sum0 = fma(mg_dot16(q0.x, q0.y, xv0, xv1, xv2, xv3), dsc0.x, sum0);
+            sum0 = fma(mg_dot16(q0.z, q0.w, xv4, xv5, xv6, xv7), dsc0.y, sum0);
 
             if (ok1) {
                 uint4 q1 = w1[pr];
-                ushort sc1 = s1[pr];
-                sum1 = fma(mg_dot16(q1.x, q1.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc1 & 0xFFu], sum1);
-                sum1 = fma(mg_dot16(q1.z, q1.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc1 >> 8u], sum1);
+                float2 dsc1 = mg_decode_e4m3_pair(s1[pr]);
+                sum1 = fma(mg_dot16(q1.x, q1.y, xv0, xv1, xv2, xv3), dsc1.x, sum1);
+                sum1 = fma(mg_dot16(q1.z, q1.w, xv4, xv5, xv6, xv7), dsc1.y, sum1);
             }
         }
     }
@@ -928,9 +1118,9 @@ kernel void mg_nvfp4_gemv_qkvg_multi_m(
             mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
             mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
         } else {
-            ushort sp = sr[pr];
-            mg_dot16_multi_m(qw.x, qw.y, kMgE4M3Lut[sp & 0xFFu], x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-            mg_dot16_multi_m(qw.z, qw.w, kMgE4M3Lut[sp >> 8u], x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
+            float2 dsp = mg_decode_e4m3_pair(sr[pr]);
+            mg_dot16_multi_m(qw.x, qw.y, dsp.x, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+            mg_dot16_multi_m(qw.z, qw.w, dsp.y, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
         }
     }
 
@@ -988,21 +1178,21 @@ kernel void mg_nvfp4_gate_up_swiglu_t1(
             g_sum += mg_dot16_q(qg.z, qg.w, scg, offg, xv0, xv1, xv2, xv3);
             u_sum += mg_dot16_q(qu.z, qu.w, scu, offu, xv0, xv1, xv2, xv3);
         } else {
-            ushort sg = sgr[pr];
-            ushort su = sur[pr];
+            float2 dsg = mg_decode_e4m3_pair(sgr[pr]);
+            float2 dsu = mg_decode_e4m3_pair(sur[pr]);
             float4 xv0 = float4(x4[xb + 0u]);
             float4 xv1 = float4(x4[xb + 1u]);
             float4 xv2 = float4(x4[xb + 2u]);
             float4 xv3 = float4(x4[xb + 3u]);
-            g_sum = fma(mg_dot16(qg.x, qg.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sg & 0xFFu], g_sum);
-            u_sum = fma(mg_dot16(qu.x, qu.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[su & 0xFFu], u_sum);
+            g_sum = fma(mg_dot16(qg.x, qg.y, xv0, xv1, xv2, xv3), dsg.x, g_sum);
+            u_sum = fma(mg_dot16(qu.x, qu.y, xv0, xv1, xv2, xv3), dsu.x, u_sum);
 
             xv0 = float4(x4[xb + 4u]);
             xv1 = float4(x4[xb + 5u]);
             xv2 = float4(x4[xb + 6u]);
             xv3 = float4(x4[xb + 7u]);
-            g_sum = fma(mg_dot16(qg.z, qg.w, xv0, xv1, xv2, xv3), kMgE4M3Lut[sg >> 8u], g_sum);
-            u_sum = fma(mg_dot16(qu.z, qu.w, xv0, xv1, xv2, xv3), kMgE4M3Lut[su >> 8u], u_sum);
+            g_sum = fma(mg_dot16(qg.z, qg.w, xv0, xv1, xv2, xv3), dsg.y, g_sum);
+            u_sum = fma(mg_dot16(qu.z, qu.w, xv0, xv1, xv2, xv3), dsu.y, u_sum);
         }
     }
 
@@ -1055,12 +1245,12 @@ kernel void mg_nvfp4_gate_up_swiglu_multi_m(
             mg_dot16_multi_m_q(qg.z, qg.w, scg, offg, x, K_u, off0 + 16u, g0, g1, g2, g3, g4, g5, g6, g7);
             mg_dot16_multi_m_q(qu.z, qu.w, scu, offu, x, K_u, off0 + 16u, u0, u1, u2, u3, u4, u5, u6, u7);
         } else {
-            ushort sg = sgr[pr];
-            ushort su = sur[pr];
-            mg_dot16_multi_m(qg.x, qg.y, kMgE4M3Lut[sg & 0xFFu], x, K_u, off0, g0, g1, g2, g3, g4, g5, g6, g7);
-            mg_dot16_multi_m(qu.x, qu.y, kMgE4M3Lut[su & 0xFFu], x, K_u, off0, u0, u1, u2, u3, u4, u5, u6, u7);
-            mg_dot16_multi_m(qg.z, qg.w, kMgE4M3Lut[sg >> 8u], x, K_u, off0 + 16u, g0, g1, g2, g3, g4, g5, g6, g7);
-            mg_dot16_multi_m(qu.z, qu.w, kMgE4M3Lut[su >> 8u], x, K_u, off0 + 16u, u0, u1, u2, u3, u4, u5, u6, u7);
+            float2 dsg = mg_decode_e4m3_pair(sgr[pr]);
+            float2 dsu = mg_decode_e4m3_pair(sur[pr]);
+            mg_dot16_multi_m(qg.x, qg.y, dsg.x, x, K_u, off0, g0, g1, g2, g3, g4, g5, g6, g7);
+            mg_dot16_multi_m(qu.x, qu.y, dsu.x, x, K_u, off0, u0, u1, u2, u3, u4, u5, u6, u7);
+            mg_dot16_multi_m(qg.z, qg.w, dsg.y, x, K_u, off0 + 16u, g0, g1, g2, g3, g4, g5, g6, g7);
+            mg_dot16_multi_m(qu.z, qu.w, dsu.y, x, K_u, off0 + 16u, u0, u1, u2, u3, u4, u5, u6, u7);
         }
     }
 
@@ -3511,7 +3701,7 @@ kernel void mg_dequant_nvfp4_bf16(
         uint g16 = uint(ulong(gid) - row * k_blks);
         mg_read_sc_off_b16(w_sc, row, p.K, g16, p.gscale, sc, off);
     } else {
-        sc = kMgE4M3Lut[w_sc[gid]] * p.gscale;
+        sc = mg_decode_e4m3(w_sc[gid]) * p.gscale;
     }
     uint2 bw = reinterpret_cast<device const uint2*>(w_fp4)[gid];
     float4 f0, f1, f2, f3;
@@ -4126,7 +4316,7 @@ kernel void mg_dequant_qkvg_nvfp4_bf16(
         uint g16 = uint(local_blk - row * k_blks);
         mg_read_sc_off_b16(sc_buf, row, p.K, g16, gs, sc, off);
     } else {
-        sc = kMgE4M3Lut[sc_buf[local_blk]] * gs;
+        sc = mg_decode_e4m3(sc_buf[local_blk]) * gs;
     }
     uint2 bw = reinterpret_cast<device const uint2*>(fp4)[local_blk];
     float4 f0, f1, f2, f3;
@@ -4936,11 +5126,11 @@ kernel void mg_nvfp4_gemm_mpp(
                     acc += mg_dot16_q(qw.x, qw.y, sc, off_q, float4(x4[xb]), float4(x4[xb+1]), float4(x4[xb+2]), float4(x4[xb+3]));
                     acc += mg_dot16_q(qw.z, qw.w, sc, off_q, float4(x4[xb+4]), float4(x4[xb+5]), float4(x4[xb+6]), float4(x4[xb+7]));
                 } else {
-                    ushort sp = sr[pr];
+                    float2 dsp = mg_decode_e4m3_pair(sr[pr]);
                     acc = fma(mg_dot16(qw.x, qw.y, float4(x4[xb]), float4(x4[xb+1]), float4(x4[xb+2]), float4(x4[xb+3])),
-                              kMgE4M3Lut[sp & 0xFFu], acc);
+                              dsp.x, acc);
                     acc = fma(mg_dot16(qw.z, qw.w, float4(x4[xb+4]), float4(x4[xb+5]), float4(x4[xb+6]), float4(x4[xb+7])),
-                              kMgE4M3Lut[sp >> 8u], acc);
+                              dsp.y, acc);
                 }
             }
             acc = simd_sum(acc) * p.gscale;
@@ -4983,11 +5173,11 @@ kernel void mg_nvfp4_gemm_mpp32(
                     acc += mg_dot16_q(qw.x, qw.y, sc, off_q, float4(x4[xb]), float4(x4[xb+1]), float4(x4[xb+2]), float4(x4[xb+3]));
                     acc += mg_dot16_q(qw.z, qw.w, sc, off_q, float4(x4[xb+4]), float4(x4[xb+5]), float4(x4[xb+6]), float4(x4[xb+7]));
                 } else {
-                    ushort sp = sr[pr];
+                    float2 dsp = mg_decode_e4m3_pair(sr[pr]);
                     acc = fma(mg_dot16(qw.x, qw.y, float4(x4[xb]), float4(x4[xb+1]), float4(x4[xb+2]), float4(x4[xb+3])),
-                              kMgE4M3Lut[sp & 0xFFu], acc);
+                              dsp.x, acc);
                     acc = fma(mg_dot16(qw.z, qw.w, float4(x4[xb+4]), float4(x4[xb+5]), float4(x4[xb+6]), float4(x4[xb+7])),
-                              kMgE4M3Lut[sp >> 8u], acc);
+                              dsp.y, acc);
                 }
             }
             acc = simd_sum(acc) * p.gscale;
@@ -6451,24 +6641,24 @@ kernel void mg_nvfp4_lm_head_softcap_t1(
                 sum3 += mg_dot16_q(q3.z, q3.w, sc3, off3, xv4, xv5, xv6, xv7);
             }
         } else {
-            ushort sc0 = s0[pr];
-            sum0 = fma(mg_dot16(q0.x, q0.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc0 & 0xFFu], sum0);
-            sum0 = fma(mg_dot16(q0.z, q0.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc0 >> 8u], sum0);
+            float2 dsc0 = mg_decode_e4m3_pair(s0[pr]);
+            sum0 = fma(mg_dot16(q0.x, q0.y, xv0, xv1, xv2, xv3), dsc0.x, sum0);
+            sum0 = fma(mg_dot16(q0.z, q0.w, xv4, xv5, xv6, xv7), dsc0.y, sum0);
 
             if (ok1) {
-                uint4 q1 = w1[pr]; ushort sc1 = s1[pr];
-                sum1 = fma(mg_dot16(q1.x, q1.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc1 & 0xFFu], sum1);
-                sum1 = fma(mg_dot16(q1.z, q1.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc1 >> 8u], sum1);
+                uint4 q1 = w1[pr]; float2 dsc1 = mg_decode_e4m3_pair(s1[pr]);
+                sum1 = fma(mg_dot16(q1.x, q1.y, xv0, xv1, xv2, xv3), dsc1.x, sum1);
+                sum1 = fma(mg_dot16(q1.z, q1.w, xv4, xv5, xv6, xv7), dsc1.y, sum1);
             }
             if (ok2) {
-                uint4 q2 = w2[pr]; ushort sc2 = s2[pr];
-                sum2 = fma(mg_dot16(q2.x, q2.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc2 & 0xFFu], sum2);
-                sum2 = fma(mg_dot16(q2.z, q2.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc2 >> 8u], sum2);
+                uint4 q2 = w2[pr]; float2 dsc2 = mg_decode_e4m3_pair(s2[pr]);
+                sum2 = fma(mg_dot16(q2.x, q2.y, xv0, xv1, xv2, xv3), dsc2.x, sum2);
+                sum2 = fma(mg_dot16(q2.z, q2.w, xv4, xv5, xv6, xv7), dsc2.y, sum2);
             }
             if (ok3) {
-                uint4 q3 = w3[pr]; ushort sc3 = s3[pr];
-                sum3 = fma(mg_dot16(q3.x, q3.y, xv0, xv1, xv2, xv3), kMgE4M3Lut[sc3 & 0xFFu], sum3);
-                sum3 = fma(mg_dot16(q3.z, q3.w, xv4, xv5, xv6, xv7), kMgE4M3Lut[sc3 >> 8u], sum3);
+                uint4 q3 = w3[pr]; float2 dsc3 = mg_decode_e4m3_pair(s3[pr]);
+                sum3 = fma(mg_dot16(q3.x, q3.y, xv0, xv1, xv2, xv3), dsc3.x, sum3);
+                sum3 = fma(mg_dot16(q3.z, q3.w, xv4, xv5, xv6, xv7), dsc3.y, sum3);
             }
         }
     }
@@ -6530,9 +6720,9 @@ kernel void mg_nvfp4_lm_head_softcap_multi_m(
             mg_dot16_multi_m_q(qw.x, qw.y, sc, off_q, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
             mg_dot16_multi_m_q(qw.z, qw.w, sc, off_q, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
         } else {
-            ushort sp = sr[pr];
-            mg_dot16_multi_m(qw.x, qw.y, kMgE4M3Lut[sp & 0xFFu], x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
-            mg_dot16_multi_m(qw.z, qw.w, kMgE4M3Lut[sp >> 8u], x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
+            float2 dsp = mg_decode_e4m3_pair(sr[pr]);
+            mg_dot16_multi_m(qw.x, qw.y, dsp.x, x, K_u, off0, s0, s1, s2, s3, s4, s5, s6, s7);
+            mg_dot16_multi_m(qw.z, qw.w, dsp.y, x, K_u, off0 + 16u, s0, s1, s2, s3, s4, s5, s6, s7);
         }
     }
 
@@ -6662,11 +6852,11 @@ kernel void mg_nvfp4_lm_head_mpp32(
                     acc += mg_dot16_q(qw.x, qw.y, sc, off_q, float4(x4[xb]), float4(x4[xb+1]), float4(x4[xb+2]), float4(x4[xb+3]));
                     acc += mg_dot16_q(qw.z, qw.w, sc, off_q, float4(x4[xb+4]), float4(x4[xb+5]), float4(x4[xb+6]), float4(x4[xb+7]));
                 } else {
-                    ushort sp = sr[pr];
+                    float2 dsp = mg_decode_e4m3_pair(sr[pr]);
                     acc = fma(mg_dot16(qw.x, qw.y, float4(x4[xb]), float4(x4[xb+1]), float4(x4[xb+2]), float4(x4[xb+3])),
-                              kMgE4M3Lut[sp & 0xFFu], acc);
+                              dsp.x, acc);
                     acc = fma(mg_dot16(qw.z, qw.w, float4(x4[xb+4]), float4(x4[xb+5]), float4(x4[xb+6]), float4(x4[xb+7])),
-                              kMgE4M3Lut[sp >> 8u], acc);
+                              dsp.y, acc);
                 }
             }
             acc = simd_sum(acc) * p.gscale;

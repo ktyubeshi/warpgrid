@@ -193,6 +193,9 @@ void run_prepack_gate_up_probe(MuseGlimmerModel& m, uint32_t M, uint32_t I, uint
                                const uint8_t* h_g_fp4, const uint8_t* h_g_sc, float gsg,
                                const uint8_t* h_u_fp4, const uint8_t* h_u_sc, float gsu,
                                uint16_t* h_y, uint32_t guard_elems, uint16_t canary);
+void run_nvfp4_fast_alu_lut_probe(MuseGlimmerModel& m, bool fast_alu,
+                                   uint32_t out_e2m1_bits[16], uint32_t out_e4m3_bits[256]);
+bool read_df2_aux_taps_snapshot(const MuseGlimmerModel& m, std::vector<uint16_t>& out);
 } // namespace mg_test_internal
 } // namespace ink
 
@@ -21636,6 +21639,289 @@ int main(int argc, char** argv) {
                     auto ps = ink::mg_test_internal::inspect_prepack_state(m);
                     EXPECT_TRUE(ps.eff == (int)ink::MgPrepackMode::Off);
                     EXPECT_TRUE(std::string(ps.fallback_reason) == "sc_coloc_int4_only");
+                }
+            }
+        });
+        run_test("muse_glimmer_wave6_e35_e36_e37_parity", []() {
+            namespace fs = std::filesystem;
+            struct TmpDirGuard {
+                fs::path p;
+                ~TmpDirGuard() { std::error_code ec; fs::remove_all(p, ec); }
+            };
+            struct EnvGuard {
+                const char* key; bool had_old = false; std::string old_val;
+                EnvGuard(const char* k, const char* v) : key(k) {
+                    if (const char* cur = getenv(k)) { had_old = true; old_val = cur; }
+                    if (v) setenv(k, v, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had_old) setenv(key, old_val.c_str(), 1); else unsetenv(key); }
+            };
+            auto f32_to_bf16 = [](float x) -> uint16_t {
+                uint32_t u; std::memcpy(&u, &x, 4); return (uint16_t)(u >> 16);
+            };
+            auto f32_to_f16 = [](float x) -> uint16_t {
+                _Float16 h = (_Float16)x;
+                uint16_t u; std::memcpy(&u, &h, 2); return u;
+            };
+            auto fill_w = [&](std::vector<uint8_t>& w, std::vector<uint8_t>& sc,
+                              uint32_t N, uint32_t K, bool is_int4, uint32_t seed) {
+                uint32_t r = seed;
+                w.resize((size_t)N * (K / 2u));
+                for (auto& b : w) { r = r * 1664525u + 1013904223u; b = (uint8_t)(r >> 24); }
+                if (is_int4) {
+                    const size_t ng = (size_t)N * (K / 256u);
+                    sc.resize(ng * 4u);
+                    uint16_t* hp = reinterpret_cast<uint16_t*>(sc.data());
+                    for (size_t i = 0; i < ng; ++i) {
+                        float s = 0.02f + 0.005f * (float)(i % 13u);
+                        float o = -7.5f + 0.5f * (float)(i % 9u);
+                        hp[i * 2u + 0u] = f32_to_f16(s);
+                        hp[i * 2u + 1u] = f32_to_f16(o);
+                    }
+                } else {
+                    const size_t ng = (size_t)N * (K / 16u);
+                    sc.resize(ng);
+                    for (size_t i = 0; i < ng; ++i) sc[i] = (uint8_t)(0x20u + (i * 7u) % 36u);
+                }
+            };
+
+            const uint32_t sV = 256u, sD = 512u, sI = 1024u, sHq = 32u, sHkv = 2u, sHD = 128u;
+            for (int fmt = 0; fmt < 2; ++fmt) {
+                const bool is_i4 = (fmt == 1);
+                fs::path root = fs::temp_directory_path() /
+                    ("wg_w6_" + std::string(is_i4 ? "i4_" : "nv_") + std::to_string(getpid()));
+                TmpDirGuard guard{root};
+                fs::path base = root / "base";
+                fs::path df2d = root / "df2";
+                fs::create_directories(base);
+                fs::create_directories(df2d);
+
+                std::mt19937 rng(is_i4 ? 0x6014u : 0x6044u);
+                auto write_st = [&](const fs::path& dir, const char* cfg_json, auto&& pop) {
+                    { std::ofstream cf(dir / "config.json"); cf << cfg_json; }
+                    std::string hdr = "{";
+                    std::vector<uint8_t> pay;
+                    bool first = true;
+                    auto put = [&](const std::string& name, const char* dt, std::vector<uint64_t> sh,
+                                   const void* src, size_t nbytes) {
+                        while (pay.size() & 7u) pay.push_back(0u);
+                        size_t b0 = pay.size();
+                        pay.insert(pay.end(), (const uint8_t*)src, (const uint8_t*)src + nbytes);
+                        if (!first) hdr += ",";
+                        first = false;
+                        hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                        for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ","; hdr += std::to_string(sh[i]); }
+                        hdr += "],\"data_offsets\":[" + std::to_string(b0) + "," + std::to_string(pay.size()) + "]}";
+                    };
+                    auto ab = [&](const std::string& n, uint32_t cnt, float val) {
+                        std::vector<uint16_t> b(cnt, f32_to_bf16(val));
+                        put(n, "BF16", {cnt}, b.data(), b.size() * 2u);
+                    };
+                    auto abs = [&](const std::string& n, std::vector<uint64_t> sh) {
+                        size_t cnt = 1; for (auto v : sh) cnt *= (size_t)v;
+                        std::vector<uint16_t> b(cnt);
+                        for (auto& e : b) e = f32_to_bf16(((float)((int)(rng() & 255) - 128)) / 1024.0f);
+                        put(n, "BF16", sh, b.data(), b.size() * 2u);
+                    };
+                    auto aq = [&](const std::string& p, uint32_t N, uint32_t K) {
+                        std::vector<uint8_t> w, sc;
+                        fill_w(w, sc, N, K, is_i4, (uint32_t)rng());
+                        if (is_i4) {
+                            put(p + ".weight_packed", "U8", {N, K / 2u}, w.data(), w.size());
+                            const size_t ng = (size_t)N * (K / 256u);
+                            std::vector<uint16_t> sf(ng), zf(ng);
+                            const uint16_t* hp = reinterpret_cast<const uint16_t*>(sc.data());
+                            for (size_t i = 0; i < ng; ++i) {
+                                sf[i] = hp[i * 2u + 0u];
+                                zf[i] = hp[i * 2u + 1u];
+                            }
+                            put(p + ".weight_scale", "F16", {N, K / 256u}, sf.data(), sf.size() * 2u);
+                            put(p + ".weight_offset", "F16", {N, K / 256u}, zf.data(), zf.size() * 2u);
+                        } else {
+                            put(p + ".weight", "U8", {N, K / 2u}, w.data(), w.size());
+                            put(p + ".weight_scale", "F8_E4M3", {N, K / 16u}, sc.data(), sc.size());
+                            float gs = 0.75f;
+                            put(p + ".weight_scale_2", "F32", {1}, &gs, 4);
+                        }
+                    };
+                    pop(ab, abs, aq);
+                    hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                    uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+                };
+                write_st(base,
+                    R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":512,"intermediate_size":1024,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})",
+                    [&](auto& ab, auto&, auto& aq) {
+                        aq("model.language_model.embed_tokens", sV, sD); aq("lm_head", sV, sD); ab("model.language_model.norm.weight", sD, 1.0f);
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "model.language_model.layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 0.0f);
+                            ab(lp + ".pre_feedforward_layernorm.weight", sD, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", sD, 0.0f);
+                            aq(lp + ".self_attn.q_proj", sHq * sHD, sD); aq(lp + ".self_attn.k_proj", sHkv * sHD, sD);
+                            aq(lp + ".self_attn.v_proj", sHkv * sHD, sD); aq(lp + ".self_attn.gate_proj", sHq * sHD, sD);
+                            aq(lp + ".self_attn.o_proj", sD, sHq * sHD);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+                write_st(df2d,
+                    R"({"num_hidden_layers":2,"hidden_size":512,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128,"intermediate_size":1024,"rms_norm_eps":1e-5,"sliding_window":256,"rope_theta":500000.0,"dflash_config":{"block_size":16,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1,2]}})",
+                    [&](auto& ab, auto& abs, auto& aq) {
+                        aq("fc", sD, 2u * sD); ab("hidden_norm.weight", sD, 1.0f); ab("norm.weight", sD, 1.0f);
+                        abs("candidate_selector.hidden_projection.weight", {16, sD});
+                        abs("candidate_selector.predecessor_codebook", {sV, 16});
+                        abs("candidate_selector.successor_codebook", {sV, 16});
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 1.0f);
+                            ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                            abs(lp + ".attention_conv.base_kernel", {sD, 4});
+                            abs(lp + ".attention_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            abs(lp + ".mlp_conv.base_kernel", {sD, 4});
+                            abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            aq(lp + ".self_attn.q_proj", 1024, sD); aq(lp + ".self_attn.k_proj", 256, sD);
+                            aq(lp + ".self_attn.v_proj", 256, sD); aq(lp + ".self_attn.o_proj", sD, 1024);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+
+                EnvGuard eg_prof("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                EnvGuard eg_q0("WARPGRID_MG_QKVG_FUSED_REDUCE", "off");
+                EnvGuard eg_s0("WARPGRID_MG_SPLITK_NORM_FUSION", "off");
+                EnvGuard eg_f0("WARPGRID_MG_NVFP4_FAST_ALU", "off");
+
+                auto run_all = [&](const char* qv, const char* sv, const char* fv,
+                                   std::vector<float>& logits_m1, std::vector<float>& logits_m4, std::vector<float>& logits_m8,
+                                   int32_t& tok_m4_last, std::vector<int32_t>& ver_m4, std::vector<int32_t>& ver_m8,
+                                   std::vector<float>& batch_b4, std::vector<uint16_t>& taps_m8,
+                                   std::vector<uint16_t>& taps_kvonly_m8,
+                                   ink::MuseGlimmerModel::BenchDiagnostics& d_m1,
+                                   ink::MuseGlimmerModel::BenchDiagnostics& d_m4,
+                                   ink::MuseGlimmerModel::BenchDiagnostics& d_m8,
+                                   bool check_lut) {
+                    EnvGuard eq("WARPGRID_MG_QKVG_FUSED_REDUCE", qv);
+                    EnvGuard es("WARPGRID_MG_SPLITK_NORM_FUSION", sv);
+                    EnvGuard ef("WARPGRID_MG_NVFP4_FAST_ALU", fv);
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d.string();
+                    m.draft_k = 7;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 4);
+
+                    if (check_lut) {
+                        uint32_t ref_e2[16] = {}, ref_e4[256] = {};
+                        uint32_t got_e2[16] = {}, got_e4[256] = {};
+                        ink::mg_test_internal::run_nvfp4_fast_alu_lut_probe(m, false, ref_e2, ref_e4);
+                        ink::mg_test_internal::run_nvfp4_fast_alu_lut_probe(m, true, got_e2, got_e4);
+                        EXPECT_TRUE(ref_e2[0] == 0x00000000u && ref_e2[8] == 0x80000000u);
+                        EXPECT_TRUE(ref_e4[127] == 0x00000000u && ref_e4[128] == 0x80000000u && ref_e4[255] == 0x00000000u);
+                        EXPECT_TRUE(std::memcmp(ref_e2, got_e2, sizeof(ref_e2)) == 0);
+                        EXPECT_TRUE(std::memcmp(ref_e4, got_e4, sizeof(ref_e4)) == 0);
+                    }
+
+                    const int32_t t8[8] = {3, 7, 11, 15, 19, 23, 27, 31};
+                    m.reset_cache(0);
+                    m.begin_bench_trial(false);
+                    m.forward_logits(t8, 1, 0, logits_m1, 0);
+                    d_m1 = m.end_bench_trial();
+
+                    m.reset_cache(0);
+                    m.begin_bench_trial(false);
+                    m.forward_logits(t8, 4, 0, logits_m4, 0);
+                    d_m4 = m.end_bench_trial();
+
+                    m.reset_cache(0);
+                    tok_m4_last = m.forward_and_greedy(t8, 4, 0, 0);
+
+                    m.reset_cache(0);
+                    ver_m4.assign(4, 0);
+                    m.forward_verify_greedy(t8, 4, 0, ver_m4.data(), 0);
+
+                    m.reset_cache(0);
+                    m.begin_bench_trial(false);
+                    m.forward_logits(t8, 8, 0, logits_m8, 0);
+                    d_m8 = m.end_bench_trial();
+                    EXPECT_TRUE(ink::mg_test_internal::read_df2_aux_taps_snapshot(m, taps_m8));
+
+                    m.reset_cache(0);
+                    ver_m8.assign(8, 0);
+                    m.forward_verify_greedy(t8, 8, 0, ver_m8.data(), 0);
+
+                    m.reset_cache(0);
+                    m.forward_kv_only(t8, 8, 0, 0);
+                    EXPECT_TRUE(ink::mg_test_internal::read_df2_aux_taps_snapshot(m, taps_kvonly_m8));
+
+                    const int32_t btoks[4] = {5, 9, 13, 17};
+                    const int32_t bslots[4] = {0, 1, 2, 3};
+                    const int32_t bpos[4] = {0, 0, 0, 0};
+                    for (int s = 0; s < 4; ++s) m.reset_cache(s);
+                    m.forward_batch_decode_logits(btoks, bslots, bpos, 4, batch_b4);
+                };
+
+                std::vector<float> rl1, rl4, rl8, rb4; int32_t rt4 = -1;
+                std::vector<int32_t> rv4, rv8; std::vector<uint16_t> rtaps8, rtaps_kv8;
+                ink::MuseGlimmerModel::BenchDiagnostics rd1, rd4, rd8;
+                run_all("off", "off", "off", rl1, rl4, rl8, rt4, rv4, rv8, rb4, rtaps8, rtaps_kv8, rd1, rd4, rd8, !is_i4);
+                EXPECT_TRUE(rd4.light_qkvg_fused_reduce_calls == 0u && rd8.light_qkvg_fused_reduce_calls == 0u);
+                EXPECT_TRUE(rd4.light_splitk_norm_fused_calls == 0u && rd8.light_splitk_norm_fused_calls == 0u);
+                EXPECT_TRUE(rd1.light_nvfp4_fast_alu_calls == 0u && rd8.light_nvfp4_fast_alu_calls == 0u);
+
+                if (is_i4) {
+                    // E35: QKVG fused 1-dispatch reduce on INT4
+                    std::vector<float> l1, l4, l8, b4; int32_t t4 = -1;
+                    std::vector<int32_t> v4, v8; std::vector<uint16_t> tp8, tkv8;
+                    ink::MuseGlimmerModel::BenchDiagnostics d1, d4, d8;
+                    run_all("on", "off", "off", l1, l4, l8, t4, v4, v8, b4, tp8, tkv8, d1, d4, d8, false);
+                    EXPECT_TRUE(d4.light_qkvg_fused_reduce_calls > 0u && d8.light_qkvg_fused_reduce_calls > 0u);
+                    EXPECT_TRUE(std::memcmp(rl4.data(), l4.data(), rl4.size() * 4u) == 0);
+                    EXPECT_TRUE(std::memcmp(rl8.data(), l8.data(), rl8.size() * 4u) == 0);
+                    EXPECT_TRUE(rv4 == v4 && rv8 == v8 && rt4 == t4);
+                }
+                {
+                    // E36: Split-K Reduce + PostNorm + Residual + PreNorm + DF2 tap write
+                    std::vector<float> l1, l4, l8, b4; int32_t t4 = -1;
+                    std::vector<int32_t> v4, v8; std::vector<uint16_t> tp8, tkv8;
+                    ink::MuseGlimmerModel::BenchDiagnostics d1, d4, d8;
+                    run_all("off", "on", "off", l1, l4, l8, t4, v4, v8, b4, tp8, tkv8, d1, d4, d8, false);
+                    EXPECT_TRUE(d4.light_splitk_norm_fused_calls > 0u && d8.light_splitk_norm_fused_calls > 0u);
+                    EXPECT_TRUE(std::memcmp(rl1.data(), l1.data(), rl1.size() * 4u) == 0);
+                    EXPECT_TRUE(std::memcmp(rl4.data(), l4.data(), rl4.size() * 4u) == 0);
+                    EXPECT_TRUE(std::memcmp(rl8.data(), l8.data(), rl8.size() * 4u) == 0);
+                    EXPECT_TRUE(std::memcmp(rb4.data(), b4.data(), rb4.size() * 4u) == 0);
+                    EXPECT_TRUE(std::memcmp(rtaps8.data(), tp8.data(), rtaps8.size() * 2u) == 0);
+                    EXPECT_TRUE(std::memcmp(rtaps_kv8.data(), tkv8.data(), rtaps_kv8.size() * 2u) == 0);
+                    EXPECT_TRUE(rv4 == v4 && rv8 == v8 && rt4 == t4);
+                }
+                if (!is_i4) {
+                    // E37: NVFP4 LUT-free fast ALU decode (M=1,2,3,4,8)
+                    std::vector<float> l1, l4, l8, b4; int32_t t4 = -1;
+                    std::vector<int32_t> v4, v8; std::vector<uint16_t> tp8, tkv8;
+                    ink::MuseGlimmerModel::BenchDiagnostics d1, d4, d8;
+                    run_all("off", "off", "on", l1, l4, l8, t4, v4, v8, b4, tp8, tkv8, d1, d4, d8, false);
+                    EXPECT_TRUE(d1.light_nvfp4_fast_alu_calls > 0u && d4.light_nvfp4_fast_alu_calls > 0u &&
+                                d8.light_nvfp4_fast_alu_calls > 0u);
+                    EXPECT_TRUE(std::memcmp(rl1.data(), l1.data(), rl1.size() * 4u) == 0);
+                    EXPECT_TRUE(std::memcmp(rl4.data(), l4.data(), rl4.size() * 4u) == 0);
+                    EXPECT_TRUE(std::memcmp(rl8.data(), l8.data(), rl8.size() * 4u) == 0);
+                    EXPECT_TRUE(std::memcmp(rb4.data(), b4.data(), rb4.size() * 4u) == 0);
+                    EXPECT_TRUE(rv4 == v4 && rv8 == v8 && rt4 == t4);
+
+                    // Also check M=2, M=3 Multi-M kernels bit-exact
+                    EnvGuard ef_on("WARPGRID_MG_NVFP4_FAST_ALU", "on");
+                    ink::MuseGlimmerModel m_on, m_off;
+                    m_on.enable_prefix_snapshots = false;
+                    m_on.load(base.string(), 1024, 512, 1);
+                    {
+                        EnvGuard ef_off("WARPGRID_MG_NVFP4_FAST_ALU", "off");
+                        m_off.enable_prefix_snapshots = false;
+                        m_off.load(base.string(), 1024, 512, 1);
+                    }
+                    const int32_t t3[3] = {4, 8, 12};
+                    for (int M : {2, 3}) {
+                        std::vector<float> a, b;
+                        m_off.reset_cache(0); m_off.forward_logits(t3, M, 0, a, 0);
+                        m_on.reset_cache(0); m_on.forward_logits(t3, M, 0, b, 0);
+                        EXPECT_TRUE(std::memcmp(a.data(), b.data(), a.size() * 4u) == 0);
+                    }
                 }
             }
         });

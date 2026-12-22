@@ -3170,6 +3170,9 @@ int main(int argc, char** argv) {
                    << ",\"prepack_eff\":\"" << wg_json_escape(sd.prepack_eff) << "\""
                    << ",\"prepack_scope\":\"" << wg_json_escape(sd.prepack_scope) << "\""
                    << ",\"prepack_fallback_reason\":\"" << wg_json_escape(sd.prepack_fallback_reason) << "\""
+                   << ",\"qkvg_fused_reduce\":\"" << wg_json_escape(sd.qkvg_fused_reduce) << "\""
+                   << ",\"splitk_norm_fusion\":\"" << wg_json_escape(sd.splitk_norm_fusion) << "\""
+                   << ",\"nvfp4_fast_alu\":\"" << wg_json_escape(sd.nvfp4_fast_alu) << "\""
                    << ",\"prepack_bytes\":" << sd.prepack_bytes
                    << ",\"prepack_ms\":" << sd.prepack_ms
                    << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
@@ -3258,6 +3261,9 @@ int main(int argc, char** argv) {
                    << ",\"light_prepack_weight_bytes\":" << d.light_prepack_weight_bytes
                    << ",\"light_df2_chained_calls\":" << d.light_df2_chained_calls
                    << ",\"light_target_verify_calls\":" << d.light_target_verify_calls
+                   << ",\"light_qkvg_fused_reduce_calls\":" << d.light_qkvg_fused_reduce_calls
+                   << ",\"light_splitk_norm_fused_calls\":" << d.light_splitk_norm_fused_calls
+                   << ",\"light_nvfp4_fast_alu_calls\":" << d.light_nvfp4_fast_alu_calls
                    << ",\"fallback_reason\":\"" << wg_json_escape(d.attn_fallback_summary) << "\""
                    << ",\"current_allocated_bytes\":" << d.current_allocated_bytes
                    << ",\"rss_max_bytes\":" << rss_bytes
