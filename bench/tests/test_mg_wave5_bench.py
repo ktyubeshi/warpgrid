@@ -132,6 +132,30 @@ class TestMgWave5Bench(unittest.TestCase):
         self.assertAlmostEqual(summary["pooled_by_quant"]["int4"]["decode"]["point"], 0.25, places=6)
         self.assertAlmostEqual(summary["pooled_by_quant"]["nvfp4"]["decode"]["point"], 100.0 / 90.0 - 1.0, places=6)
 
+    def test_wave7_auto_flag_counter_and_fingerprint_checks(self):
+        # A1: toggled qkvg_fused_reduce with zero counter must be rejected even with no explicit CLI guard.
+        invs, rows = _make_pair(quant="nvfp4", b_counter=0)
+        for j, val in ((0, "off"), (3, "on")):
+            rows[j]["flags"].update(qkvg_fused_reduce=val, verify_v2="on")
+            rows[j + 2].update({"light_qkvg_fused_reduce_calls": 0})
+        summary, verdicts = wb.evaluate_ab_run(
+            mode="off", cases_meta=[{"case_id": "c1", "bench_tokens": 256}],
+            invocations=invs, rows=rows, bootstrap_iters=100,
+        )
+        self.assertFalse(summary["eligible"])
+        self.assertTrue(any("auto_required_counter_zero" in r for r in verdicts[0]["reasons"]))
+
+        # A4: differing model_fingerprint shards must be rejected.
+        invs2, rows2 = _make_pair(quant="int4", b_counter=52)
+        rows2[0]["model_fingerprint"] = {"config_sha256": "c" * 64, "shards": [{"name": "a.safetensors", "bytes": 100, "head_sha256": "1" * 64}]}
+        rows2[3]["model_fingerprint"] = {"config_sha256": "c" * 64, "shards": [{"name": "a.safetensors", "bytes": 100, "head_sha256": "2" * 64}]}
+        s2, v2 = wb.evaluate_ab_run(
+            mode="off", cases_meta=[{"case_id": "c1", "bench_tokens": 256}],
+            invocations=invs2, rows=rows2, bootstrap_iters=100,
+        )
+        self.assertFalse(s2["eligible"])
+        self.assertTrue(any("model_fingerprint" in r for r in v2[0]["reasons"]))
+
 
 if __name__ == "__main__":
     unittest.main()

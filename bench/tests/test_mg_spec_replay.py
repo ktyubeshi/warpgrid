@@ -130,6 +130,72 @@ class TestMgSpecReplay(unittest.TestCase):
         self.assertEqual(ev["status"], "evaluated")
         self.assertEqual(ev["num_groups"], 4)
 
+    def test_wave7_3group_split_and_stratified_int_keys(self):
+        st3 = sr.StrategyStats("s3", False, 7)
+        for g in ("g0", "g1", "g2"):
+            st3.add_round(g, 500, sr.Proposal(hit=True, source="dynamic_engram", matched_n=8, len=5, support=2,
+                                              origin="prompt", tokens=[1, 2, 3, 4, 5]),
+                          [1, 2, 3, 4, 5], 2, 46.0, 0.1, None, False)
+        ev3 = sr.eval_group_split_thresholds(st3.records)
+        self.assertEqual(ev3["status"], "evaluated")
+        self.assertEqual(ev3["train"]["rounds"], 1)
+        self.assertEqual(ev3["val"]["rounds"], 1)
+        self.assertEqual(ev3["test"]["rounds"], 1)
+
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "cost.json")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump({"stratified": {"default|default|<1k": {"2": 25, "4": 30}}}, f)
+            tbl = sr.parse_cost_table(p)
+            self.assertEqual(sr.lookup_verify_ms(tbl, 1, quant="int4", layout="row_major", kv_len=100), (25.0, True))
+            self.assertEqual(sr.lookup_verify_ms(tbl, 2, quant="int4", layout="row_major", kv_len=100), (27.5, False))
+
+    def test_wave7_tail_truncation_lookup_sep_and_incomplete_shadow(self):
+        if not _has_helper():
+            self.skipTest("tools/mg_lookup_replay not built yet")
+        prompt = list(range(1, 12)) + [1, 2, 3]
+        drafts = list(range(5, 12))
+        rr = {
+            "request_id": "r0", "round_id": 0, "pos": len(prompt), "anchor_id": 4, "requested_k": 7,
+            "draft_ids": drafts, "accepted_prefix": 7, "committed_kv": 8, "rem_out": 1,
+            "emitted_new": 1, "verify_k": 7, "verify_out_ids": drafts + [12],
+            "chained_ns": 10_000_000, "commit_host_ns": 0,
+            "lookup_ns": 1_000_000, "ngram_full_ns": 300_000, "ngram_4x4_ns": 300_000,
+            "prompt_only_ns": 300_000, "engram_lookup_ns": 100_000, "index_update_ns": 40_000,
+        }
+        with tempfile.TemporaryDirectory() as d:
+            self._build_synthetic_trace(d, [4, 5], prompt, [rr])
+            res = sr.replay_trace_dir(d, check_cpp_shadow=False, cost_table={8: 10.0})
+            en = res["overall"]["e24_primary_top1_nocd"]
+            self.assertEqual(en["censored_hits"], 1)
+            self.assertAlmostEqual(en["mean_lookup_ms"], 0.1, places=6)
+            self.assertAlmostEqual(res["overall"]["e23b_ngram_full_uncond"]["mean_lookup_ms"], 0.3, places=6)
+            gain = en["offline_estimate_uncond_on_hit"]["est_gain_vs_df2"]
+            # Update overhead (0.04ms) applies identically to both or only Engram (10ms vs 10.14ms <= 0).
+            self.assertLessEqual(gain, 0.0)
+
+        # Incomplete shadow (1 of 2 rounds missing shadow) must NOT be verified
+        no_hit = {"ngram_full": {"hit": False}, "ngram_4x4": {"hit": False}, "prompt_only": {"hit": False}, "engram_top3": []}
+        a = {"request_id": "r0", "round_id": 0, "pos": 3, "anchor_id": 4, "requested_k": 7, "draft_ids": [90],
+             "accepted_prefix": 0, "committed_kv": 1, "rem_out": 2, "emitted_new": 1, "verify_k": 1,
+             "verify_out_ids": [5, 91], "chained_ns": 10_000_000, "commit_host_ns": 0, "lookup_ns": 0, "shadow": no_hit}
+        b = {"request_id": "r0", "round_id": 1, "pos": 4, "anchor_id": 5, "requested_k": 7, "draft_ids": [92],
+             "accepted_prefix": 0, "committed_kv": 1, "rem_out": 1, "emitted_new": 1, "verify_k": 1,
+             "verify_out_ids": [6, 93], "chained_ns": 10_000_000, "commit_host_ns": 0, "lookup_ns": 0}
+        with tempfile.TemporaryDirectory() as d:
+            self._build_synthetic_trace(d, [4, 5, 6], [1, 2, 3], [a, b])
+            res_inc = sr.replay_trace_dir(d, check_cpp_shadow=True)
+            self.assertEqual(res_inc["cpp_shadow_crosscheck"]["status"], "incomplete")
+
+        # Output vs accepted draft mismatch must raise ValueError
+        bad = {"request_id": "r0", "round_id": 0, "pos": 3, "anchor_id": 4, "requested_k": 7, "draft_ids": [90, 91],
+               "accepted_prefix": 2, "committed_kv": 3, "rem_out": 2, "emitted_new": 2, "verify_k": 2,
+               "verify_out_ids": [90, 91, 92], "chained_ns": 10_000_000, "commit_host_ns": 0, "lookup_ns": 0, "shadow": no_hit}
+        with tempfile.TemporaryDirectory() as d:
+            self._build_synthetic_trace(d, [4, 5, 6], [1, 2, 3], [bad])
+            with self.assertRaises(ValueError):
+                sr.replay_trace_dir(d, check_cpp_shadow=True)
+
 
 if __name__ == "__main__":
     unittest.main()

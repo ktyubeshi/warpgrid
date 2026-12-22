@@ -194,8 +194,13 @@ void run_prepack_gate_up_probe(MuseGlimmerModel& m, uint32_t M, uint32_t I, uint
                                const uint8_t* h_u_fp4, const uint8_t* h_u_sc, float gsu,
                                uint16_t* h_y, uint32_t guard_elems, uint16_t canary);
 void run_nvfp4_fast_alu_lut_probe(MuseGlimmerModel& m, bool fast_alu,
-                                   uint32_t out_e2m1_bits[16], uint32_t out_e4m3_bits[256]);
+                                   uint32_t out_e2m1_bits[16], uint32_t out_e4m3_bits[256],
+                                   bool alu_v2 = false);
+void run_nvfp4_fast_alu_v2_lut_probe(MuseGlimmerModel& m,
+                                     uint32_t out_e2m1_bits[16], uint32_t out_e4m3_bits[256]);
 bool read_df2_aux_taps_snapshot(const MuseGlimmerModel& m, std::vector<uint16_t>& out);
+bool fill_df2_aux_taps_sentinel(MuseGlimmerModel& m, uint16_t bf16_val);
+uint32_t get_df2_aux_stride_test(const MuseGlimmerModel& m);
 } // namespace mg_test_internal
 } // namespace ink
 
@@ -290,15 +295,22 @@ struct MetalCtx {
         }
         NSError* err = nil;
         if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
-            bool has_fc1 = false;
+            bool has_fc = false;
             for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                if (c.index == 1 || c.index == 2) { has_fc1 = true; break; }
+                if ((c.index == 1 || c.index == 2 || c.index == 3 ||
+                     c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                    c.type == MTLDataTypeBool) {
+                    has_fc = true;
+                    break;
+                }
             }
-            if (has_fc1) {
+            if (has_fc) {
                 MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
                 bool b_false = false;
                 for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                    if (c.index == 1 || c.index == 2) {
+                    if ((c.index == 1 || c.index == 2 || c.index == 3 ||
+                         c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                        c.type == MTLDataTypeBool) {
                         [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
                     }
                 }
@@ -329,7 +341,9 @@ struct MetalCtx {
         if (fn_base.functionConstantsDictionary != nil) {
             bool b_false = false;
             for (MTLFunctionConstant* c in fn_base.functionConstantsDictionary.allValues) {
-                if (c.index == 1 || c.index == 2) {
+                if ((c.index == 1 || c.index == 2 || c.index == 3 ||
+                     c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                    c.type == MTLDataTypeBool) {
                     [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
                 }
             }
@@ -15173,13 +15187,17 @@ int main(int argc, char** argv) {
                         if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
                             bool has_fc = false;
                             for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                                if (c.index == 1 || c.index == 2) { has_fc = true; break; }
+                                if ((c.index == 1 || c.index == 2 || c.index == 3 ||
+                                     c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                                    c.type == MTLDataTypeBool) { has_fc = true; break; }
                             }
                             if (has_fc) {
                                 MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
                                 bool b_false = false;
                                 for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                                    if (c.index == 1 || c.index == 2) {
+                                    if ((c.index == 1 || c.index == 2 || c.index == 3 ||
+                                         c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                                        c.type == MTLDataTypeBool) {
                                         [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
                                     }
                                 }
@@ -15899,13 +15917,17 @@ int main(int argc, char** argv) {
                         if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
                             bool has_fc = false;
                             for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                                if (c.index == 1 || c.index == 2) { has_fc = true; break; }
+                                if ((c.index == 1 || c.index == 2 || c.index == 3 ||
+                                     c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                                    c.type == MTLDataTypeBool) { has_fc = true; break; }
                             }
                             if (has_fc) {
                                 MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
                                 bool b_false = false;
                                 for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                                    if (c.index == 1 || c.index == 2) {
+                                    if ((c.index == 1 || c.index == 2 || c.index == 3 ||
+                                         c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                                        c.type == MTLDataTypeBool) {
                                         [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
                                     }
                                 }
@@ -19476,6 +19498,12 @@ int main(int argc, char** argv) {
                     for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
                         if (c.index == 1) { [cv setConstantValue:&is_int4 type:MTLDataTypeBool atIndex:1]; spec = true; }
                         else if (c.index == 2) { [cv setConstantValue:&i4_fast type:MTLDataTypeBool atIndex:2]; spec = true; }
+                        else if ((c.index == 3 || c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                                 c.type == MTLDataTypeBool) {
+                            bool bf = false;
+                            [cv setConstantValue:&bf type:MTLDataTypeBool atIndex:c.index];
+                            spec = true;
+                        }
                     }
                     if (spec) fn = [g_ctx.lib newFunctionWithName:ns constantValues:cv error:&err];
                 }
@@ -20660,7 +20688,9 @@ int main(int argc, char** argv) {
                     MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
                     bool bf = false;
                     for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                        if (c.index == 1 || c.index == 2 || c.index == 3)
+                        if ((c.index == 1 || c.index == 2 || c.index == 3 ||
+                             c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                            c.type == MTLDataTypeBool)
                             [cv setConstantValue:&bf type:MTLDataTypeBool atIndex:c.index];
                     }
                     fn = [g_ctx.lib newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:cv error:&err];
@@ -20732,10 +20762,16 @@ int main(int argc, char** argv) {
                     if (!fn) return nil;
                     NSError* err = nil;
                     MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-                    bool bt = true, bm = magic;
+                    bool bt = true, bm = magic, bf = false;
                     [cv setConstantValue:&bt type:MTLDataTypeBool atIndex:1];
                     [cv setConstantValue:&bt type:MTLDataTypeBool atIndex:2];
                     [cv setConstantValue:&bm type:MTLDataTypeBool atIndex:3];
+                    for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
+                        if ((c.index == 5 || c.index == 6 || c.index == 7 || c.index == 8) &&
+                            c.type == MTLDataTypeBool) {
+                            [cv setConstantValue:&bf type:MTLDataTypeBool atIndex:c.index];
+                        }
+                    }
                     fn = [g_ctx.lib newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:cv error:&err];
                     if (!fn) return nil;
                     return [g_ctx.dev newComputePipelineStateWithFunction:fn error:&err];
@@ -21921,6 +21957,298 @@ int main(int argc, char** argv) {
                         m_off.reset_cache(0); m_off.forward_logits(t3, M, 0, a, 0);
                         m_on.reset_cache(0); m_on.forward_logits(t3, M, 0, b, 0);
                         EXPECT_TRUE(std::memcmp(a.data(), b.data(), a.size() * 4u) == 0);
+                    }
+                }
+            }
+        });
+        run_test("muse_glimmer_wave7", []() {
+            namespace fs = std::filesystem;
+            struct TmpDirGuard {
+                fs::path p;
+                ~TmpDirGuard() { std::error_code ec; fs::remove_all(p, ec); }
+            };
+            struct EnvGuard {
+                const char* k; bool had = false; std::string prev;
+                EnvGuard(const char* key, const char* val) : k(key) {
+                    if (const char* old = std::getenv(k)) { had = true; prev = old; }
+                    if (val) setenv(k, val, 1); else unsetenv(k);
+                }
+                ~EnvGuard() { if (had) setenv(k, prev.c_str(), 1); else unsetenv(k); }
+            };
+            auto f32_to_bf16 = [](float f) -> uint16_t { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t)(u >> 16); };
+            auto f32_to_f16 = [](float f) -> uint16_t { __fp16 h = (__fp16)f; uint16_t u; std::memcpy(&u, &h, 2); return u; };
+            auto fill_w = [&](std::vector<uint8_t>& w, std::vector<uint8_t>& sc, uint32_t N, uint32_t K, bool is_i4, uint32_t seed) {
+                std::mt19937 rng(seed);
+                w.resize((size_t)N * (K / 2u));
+                for (auto& b : w) b = (uint8_t)(rng() & 0xFFu);
+                if (is_i4) {
+                    const size_t ng = (size_t)N * (K / 256u);
+                    sc.resize(ng * 4u);
+                    uint16_t* hp = reinterpret_cast<uint16_t*>(sc.data());
+                    for (size_t i = 0; i < ng; ++i) {
+                        hp[i * 2u + 0u] = f32_to_f16(0.02f + (float)(i % 5) * 0.004f);
+                        hp[i * 2u + 1u] = f32_to_f16(-7.0f - (float)(i % 3) * 0.5f);
+                    }
+                } else {
+                    const size_t ng = (size_t)N * (K / 16u);
+                    sc.resize(ng);
+                    for (size_t i = 0; i < ng; ++i) sc[i] = (uint8_t)(0x20u + (i * 7u) % 36u);
+                }
+            };
+
+            const uint32_t sV = 256u, sD = 512u, sI = 1024u, sHq = 32u, sHkv = 2u, sHD = 128u;
+            for (int fmt = 0; fmt < 2; ++fmt) {
+                const bool is_i4 = (fmt == 1);
+                fs::path root = fs::temp_directory_path() /
+                    ("wg_w7_" + std::string(is_i4 ? "i4_" : "nv_") + std::to_string(getpid()));
+                TmpDirGuard guard{root};
+                fs::path base = root / "base";
+                fs::path df2d = root / "df2";
+                fs::create_directories(base);
+                fs::create_directories(df2d);
+                std::mt19937 rng(is_i4 ? 0x7014u : 0x7044u);
+                auto write_st = [&](const fs::path& dir, const char* cfg_json, auto&& pop) {
+                    { std::ofstream cf(dir / "config.json"); cf << cfg_json; }
+                    std::string hdr = "{";
+                    std::vector<uint8_t> pay;
+                    bool first = true;
+                    auto put = [&](const std::string& name, const char* dt, std::vector<uint64_t> sh,
+                                   const void* src, size_t nbytes) {
+                        while (pay.size() & 7u) pay.push_back(0u);
+                        size_t b0 = pay.size();
+                        pay.insert(pay.end(), (const uint8_t*)src, (const uint8_t*)src + nbytes);
+                        if (!first) hdr += ",";
+                        first = false;
+                        hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                        for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ","; hdr += std::to_string(sh[i]); }
+                        hdr += "],\"data_offsets\":[" + std::to_string(b0) + "," + std::to_string(pay.size()) + "]}";
+                    };
+                    auto ab = [&](const std::string& n, uint32_t cnt, float val) {
+                        std::vector<uint16_t> b(cnt, f32_to_bf16(val));
+                        put(n, "BF16", {cnt}, b.data(), b.size() * 2u);
+                    };
+                    auto abs = [&](const std::string& n, std::vector<uint64_t> sh) {
+                        size_t cnt = 1; for (auto v : sh) cnt *= (size_t)v;
+                        std::vector<uint16_t> b(cnt);
+                        for (auto& e : b) e = f32_to_bf16(((float)((int)(rng() & 255) - 128)) / 1024.0f);
+                        put(n, "BF16", sh, b.data(), b.size() * 2u);
+                    };
+                    auto aq = [&](const std::string& p, uint32_t N, uint32_t K) {
+                        std::vector<uint8_t> w, sc;
+                        fill_w(w, sc, N, K, is_i4, (uint32_t)rng());
+                        if (is_i4) {
+                            put(p + ".weight_packed", "U8", {N, K / 2u}, w.data(), w.size());
+                            const size_t ng = (size_t)N * (K / 256u);
+                            std::vector<uint16_t> sf(ng), zf(ng);
+                            const uint16_t* hp = reinterpret_cast<const uint16_t*>(sc.data());
+                            for (size_t i = 0; i < ng; ++i) { sf[i] = hp[i * 2u + 0u]; zf[i] = hp[i * 2u + 1u]; }
+                            put(p + ".weight_scale", "F16", {N, K / 256u}, sf.data(), sf.size() * 2u);
+                            put(p + ".weight_offset", "F16", {N, K / 256u}, zf.data(), zf.size() * 2u);
+                        } else {
+                            put(p + ".weight", "U8", {N, K / 2u}, w.data(), w.size());
+                            put(p + ".weight_scale", "F8_E4M3", {N, K / 16u}, sc.data(), sc.size());
+                            float gs = 0.75f;
+                            put(p + ".weight_scale_2", "F32", {1}, &gs, 4);
+                        }
+                    };
+                    pop(ab, abs, aq);
+                    hdr += "}"; while (hdr.size() & 7u) hdr.push_back(' ');
+                    std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                    uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8); sf.write(hdr.data(), hl); sf.write((const char*)pay.data(), pay.size());
+                };
+                write_st(base,
+                    R"({"model_type":"muse_glimmer_text","vocab_size":256,"hidden_size":512,"intermediate_size":1024,"num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"qk_scale_factor":3.87,"output_multiplier":0.196,"final_logit_softcapping":20.0,"rope_theta":500000.0,"layer_types":["sliding_attention","full_attention"]})",
+                    [&](auto& ab, auto&, auto& aq) {
+                        aq("model.language_model.embed_tokens", sV, sD); aq("lm_head", sV, sD); ab("model.language_model.norm.weight", sD, 1.0f);
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "model.language_model.layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 0.0f);
+                            ab(lp + ".pre_feedforward_layernorm.weight", sD, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", sD, 0.0f);
+                            aq(lp + ".self_attn.q_proj", sHq * sHD, sD); aq(lp + ".self_attn.k_proj", sHkv * sHD, sD);
+                            aq(lp + ".self_attn.v_proj", sHkv * sHD, sD); aq(lp + ".self_attn.gate_proj", sHq * sHD, sD);
+                            aq(lp + ".self_attn.o_proj", sD, sHq * sHD);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+                write_st(df2d,
+                    R"({"num_hidden_layers":2,"hidden_size":512,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128,"intermediate_size":1024,"rms_norm_eps":1e-5,"sliding_window":256,"rope_theta":500000.0,"dflash_config":{"block_size":16,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1,2]}})",
+                    [&](auto& ab, auto& abs, auto& aq) {
+                        aq("fc", sD, 2u * sD); ab("hidden_norm.weight", sD, 1.0f); ab("norm.weight", sD, 1.0f);
+                        abs("candidate_selector.hidden_projection.weight", {16, sD});
+                        abs("candidate_selector.predecessor_codebook", {sV, 16});
+                        abs("candidate_selector.successor_codebook", {sV, 16});
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 1.0f);
+                            ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                            abs(lp + ".attention_conv.base_kernel", {sD, 4});
+                            abs(lp + ".attention_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            abs(lp + ".mlp_conv.base_kernel", {sD, 4});
+                            abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            aq(lp + ".self_attn.q_proj", 1024, sD); aq(lp + ".self_attn.k_proj", 256, sD);
+                            aq(lp + ".self_attn.v_proj", 256, sD); aq(lp + ".self_attn.o_proj", sD, 1024);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+
+                EnvGuard eg_prof("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                EnvGuard eg_s0("WARPGRID_MG_SPLITK_NORM_FUSION", "off");
+                EnvGuard eg_t0("WARPGRID_MG_TAP_NORM_FUSION", "off");
+                EnvGuard eg_n0("WARPGRID_MG_NORM_2BAR", "off");
+                EnvGuard eg_i0("WARPGRID_MG_INT4_SUBNORM_ALU", "off");
+                EnvGuard eg_f0("WARPGRID_MG_NVFP4_FAST_ALU", "off");
+
+                const int32_t t16[16] = {3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63};
+                const int32_t t8_alt[8] = {41, 43, 47, 53, 59, 61, 67, 71};
+                const uint16_t kSentinel = f32_to_bf16(-123.0f);
+
+                auto run_suite = [&](const char* isub, const char* nfv, const char* tapv, const char* n2b,
+                                     std::vector<std::vector<float>>& l_ms,
+                                     std::vector<std::vector<int32_t>>& v_ms,
+                                     std::vector<uint16_t>& taps_kv_alt,
+                                     ink::MuseGlimmerModel::BenchDiagnostics& d8,
+                                     bool check_v2_lut) {
+                    EnvGuard ei("WARPGRID_MG_INT4_SUBNORM_ALU", isub);
+                    EnvGuard ef("WARPGRID_MG_NVFP4_FAST_ALU", nfv);
+                    EnvGuard et("WARPGRID_MG_TAP_NORM_FUSION", tapv);
+                    EnvGuard en("WARPGRID_MG_NORM_2BAR", n2b);
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d.string();
+                    m.draft_k = 7;
+                    m.enable_prefix_snapshots = false;
+                    m.load(base.string(), 2048, 512, 4);
+                    if (check_v2_lut) {
+                        uint32_t ref_e2[16] = {}, ref_e4[256] = {}, v2_e2[16] = {}, v2_e4[256] = {};
+                        ink::mg_test_internal::run_nvfp4_fast_alu_lut_probe(m, false, ref_e2, ref_e4, false);
+                        ink::mg_test_internal::run_nvfp4_fast_alu_v2_lut_probe(m, v2_e2, v2_e4);
+                        EXPECT_TRUE(std::memcmp(ref_e2, v2_e2, sizeof(ref_e2)) == 0);
+                        EXPECT_TRUE(std::memcmp(ref_e4, v2_e4, sizeof(ref_e4)) == 0);
+                    }
+                    const int Ms[8] = {1, 2, 3, 4, 7, 8, 9, 16};
+                    l_ms.resize(8);
+                    v_ms.resize(8);
+                    for (int mi = 0; mi < 8; ++mi) {
+                        int M = Ms[mi];
+                        m.reset_cache(0);
+                        if (M == 8) { m.begin_bench_trial(false); m.mark_bench_decode_start(); }
+                        m.forward_logits(t16, M, 0, l_ms[mi], 0);
+                        if (M == 8) d8 = m.end_bench_trial();
+                        m.reset_cache(0);
+                        v_ms[mi].assign((size_t)M, 0);
+                        m.forward_verify_greedy(t16, M, 0, v_ms[mi].data(), 0);
+                    }
+                    // Sentinel KV-only tap test with DISTINCT tokens (t8_alt != t16)
+                    EXPECT_TRUE(ink::mg_test_internal::fill_df2_aux_taps_sentinel(m, kSentinel));
+                    m.reset_cache(0);
+                    m.forward_kv_only(t8_alt, 8, 0, 0);
+                    EXPECT_TRUE(ink::mg_test_internal::read_df2_aux_taps_snapshot(m, taps_kv_alt));
+                    const uint32_t stride = ink::mg_test_internal::get_df2_aux_stride_test(m);
+                    for (uint32_t ti = 0; ti < 2u; ++ti) {
+                        size_t untouched = 0u;
+                        for (uint32_t r = 0; r < 8u; ++r) {
+                            size_t base_off = ((size_t)ti * stride + r) * sD;
+                            for (uint32_t d = 0; d < sD; ++d) {
+                                if (taps_kv_alt[base_off + d] == kSentinel) untouched++;
+                            }
+                        }
+                        EXPECT_TRUE(untouched < (size_t)(8u * sD));
+                    }
+                };
+
+                std::vector<std::vector<float>> rl, cl;
+                std::vector<std::vector<int32_t>> rv, cv;
+                std::vector<uint16_t> rtaps, ctaps;
+                ink::MuseGlimmerModel::BenchDiagnostics rd8, cd8;
+                run_suite("off", "off", "off", "off", rl, rv, rtaps, rd8, !is_i4);
+                EXPECT_TRUE(rd8.light_int4_subnorm_alu_calls == 0u);
+                EXPECT_TRUE(rd8.light_nvfp4_fast_alu_calls == 0u);
+                EXPECT_TRUE(rd8.light_post_norm_tap_fused_calls == 0u);
+                EXPECT_TRUE(rd8.light_norm_2bar_calls == 0u);
+
+                if (is_i4) {
+                    // E38: INT4 subnorm ALU across M=1,2,3,4,7,8,9,16
+                    run_suite("on", "off", "off", "off", cl, cv, ctaps, cd8, false);
+                    EXPECT_TRUE(cd8.light_int4_subnorm_alu_decode_calls > 0u);
+                    for (int mi = 0; mi < 8; ++mi) {
+                        EXPECT_TRUE(std::memcmp(rl[mi].data(), cl[mi].data(), rl[mi].size() * 4u) == 0);
+                        EXPECT_TRUE(rv[mi] == cv[mi]);
+                    }
+                } else {
+                    // E39: NVFP4 v2 short2 shift + prescaled dot16 across M=1,2,3,4,7,8,9,16
+                    run_suite("off", "v2", "off", "off", cl, cv, ctaps, cd8, false);
+                    EXPECT_TRUE(cd8.light_nvfp4_alu_v2_decode_calls > 0u);
+                    for (int mi = 0; mi < 8; ++mi) {
+                        EXPECT_TRUE(std::memcmp(rl[mi].data(), cl[mi].data(), rl[mi].size() * 4u) == 0);
+                        EXPECT_TRUE(rv[mi] == cv[mi]);
+                    }
+                }
+
+                // E40: tap-only PostNorm fusion (decoupled from E36 Split-K reduce)
+                run_suite("off", "off", "on", "off", cl, cv, ctaps, cd8, false);
+                EXPECT_TRUE(cd8.light_post_norm_tap_fused_calls > 0u);
+                EXPECT_TRUE(cd8.light_splitk_norm_fused_calls == 0u);
+                for (int mi = 0; mi < 8; ++mi) {
+                    EXPECT_TRUE(std::memcmp(rl[mi].data(), cl[mi].data(), rl[mi].size() * 4u) == 0);
+                    EXPECT_TRUE(rv[mi] == cv[mi]);
+                }
+                EXPECT_TRUE(std::memcmp(rtaps.data(), ctaps.data(), rtaps.size() * 2u) == 0);
+
+                // E41: 2-barrier Norm + register cache
+                run_suite("off", "off", "off", "on", cl, cv, ctaps, cd8, false);
+                EXPECT_TRUE(cd8.light_norm_2bar_decode_calls > 0u);
+                for (int mi = 0; mi < 8; ++mi) {
+                    EXPECT_TRUE(std::memcmp(rl[mi].data(), cl[mi].data(), rl[mi].size() * 4u) == 0);
+                    EXPECT_TRUE(rv[mi] == cv[mi]);
+                }
+
+                // Resident-BF16 counter precision test (NVFP4 M=400 prefill): resident projections MUST NOT bump fast_alu counter!
+                if (!is_i4) {
+                    EnvGuard erb("WARPGRID_MG_RESIDENT_BF16", "all_linear");
+                    EnvGuard ef("WARPGRID_MG_NVFP4_FAST_ALU", "on");
+                    ink::MuseGlimmerModel mr;
+                    mr.enable_prefix_snapshots = false;
+                    mr.load(base.string(), 1024, 512, 1);
+                    std::vector<int32_t> p400(400);
+                    for (int i = 0; i < 400; ++i) p400[i] = (i * 5 + 3) % (int)sV;
+                    mr.reset_cache(0);
+                    mr.begin_bench_trial(false);
+                    (void)mr.forward_and_greedy(p400.data(), 400, 0, 0);
+                    auto dr = mr.end_bench_trial();
+                    EXPECT_TRUE(dr.resident_bf16 == "all_linear");
+                    EXPECT_TRUE(dr.light_nvfp4_fast_alu_decode_calls == 0u);
+                    // Only lm_head (1 call) uses NVFP4 kernel; all 2 layers' QKVG/O/Gate/Up/Down use resident BF16.
+                    EXPECT_TRUE(dr.light_nvfp4_fast_alu_prefill_calls == 1u);
+                }
+
+                // Prepack microbench negative control (SG8_VERIFY=off -> compared_l0==0, mismatched_l0==null) & positive control
+                if (is_i4) {
+                    fs::path mb_off = root / "mb_off.json";
+                    fs::path mb_on = root / "mb_on.json";
+                    {
+                        EnvGuard esg("WARPGRID_MG_SG8_VERIFY", "off");
+                        ink::MuseGlimmerModel m_off;
+                        m_off.enable_prefix_snapshots = false;
+                        m_off.load(base.string(), 1024, 512, 1);
+                        m_off.run_prepack_microbench(mb_off.string());
+                        std::ifstream f(mb_off);
+                        std::stringstream ss; ss << f.rdbuf();
+                        auto body = ss.str();
+                        EXPECT_TRUE(body.find("\"compared_l0\":0") != std::string::npos);
+                        EXPECT_TRUE(body.find("\"mismatched_l0\":null") != std::string::npos);
+                    }
+                    {
+                        ink::MuseGlimmerModel m_on;
+                        m_on.enable_prefix_snapshots = false;
+                        m_on.load(base.string(), 1024, 512, 1);
+                        m_on.run_prepack_microbench(mb_on.string());
+                        std::ifstream f(mb_on);
+                        std::stringstream ss; ss << f.rdbuf();
+                        auto body = ss.str();
+                        // M=4, 7, 8 must all have nonzero compared_last when n_layers > 1
+                        EXPECT_TRUE(body.find("\"M\":4") != std::string::npos);
+                        EXPECT_TRUE(body.find("\"compared_last\":4096") != std::string::npos);
+                        EXPECT_TRUE(body.find("\"compared_last\":7168") != std::string::npos);
+                        EXPECT_TRUE(body.find("\"compared_last\":8192") != std::string::npos);
                     }
                 }
             }

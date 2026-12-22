@@ -214,6 +214,74 @@ def _check_single_side(
     return reasons, st, tr, dg
 
 
+def _auto_flag_counter_checks(
+    fa: dict,
+    fb: dict,
+    dga: dict,
+    dgb: dict,
+) -> List[str]:
+    """Infer mandatory dispatch-counter checks when an optimization flag differs between A and B."""
+    out: List[str] = []
+
+    def _pick(cname_dec: str, cname_all: str) -> str:
+        return cname_dec if (cname_dec in dga or cname_dec in dgb) else cname_all
+
+    def _check_toggle(flag_name: str, off_vals: Tuple[str, ...], on_vals: Tuple[str, ...],
+                      cname_dec: str, cname_all: str) -> None:
+        va = fa.get(flag_name)
+        vb = fb.get(flag_name)
+        if va is None or vb is None or va == vb:
+            return
+        va_s, vb_s = str(va), str(vb)
+        cname = _pick(cname_dec, cname_all)
+        if va_s in off_vals and vb_s in on_vals:
+            off_side, off_dg, on_side, on_dg = "A", dga, "B", dgb
+        elif vb_s in off_vals and va_s in on_vals:
+            off_side, off_dg, on_side, on_dg = "B", dgb, "A", dga
+        else:
+            return
+        ov = off_dg.get(cname, 0)
+        nv = on_dg.get(cname, 0)
+        if isinstance(ov, (int, float)) and ov != 0:
+            out.append(f"{off_side}:auto_forbidden_counter_nonzero:{cname}={ov}")
+        if not isinstance(nv, (int, float)) or nv <= 0:
+            out.append(f"{on_side}:auto_required_counter_zero:{cname}")
+
+    _check_toggle("qkvg_fused_reduce", ("off",), ("on",),
+                  "light_qkvg_fused_reduce_decode_calls", "light_qkvg_fused_reduce_calls")
+    _check_toggle("splitk_norm_fusion", ("off",), ("on",),
+                  "light_splitk_norm_fused_decode_calls", "light_splitk_norm_fused_calls")
+    _check_toggle("tap_norm_fusion", ("off",), ("on",),
+                  "light_post_norm_tap_fused_decode_calls", "light_post_norm_tap_fused_calls")
+    _check_toggle("int4_subnorm_alu", ("off",), ("on",),
+                  "light_int4_subnorm_alu_decode_calls", "light_int4_subnorm_alu_calls")
+    _check_toggle("norm_2bar", ("off",), ("on",),
+                  "light_norm_2bar_decode_calls", "light_norm_2bar_calls")
+    _check_toggle("nvfp4_fast_alu", ("off",), ("on", "v1", "v2"),
+                  "light_nvfp4_fast_alu_decode_calls", "light_nvfp4_fast_alu_calls")
+    _check_toggle("nvfp4_fast_alu", ("v1", "on"), ("v2",),
+                  "light_nvfp4_alu_v2_decode_calls", "light_nvfp4_alu_v2_calls")
+
+    pa, pb = fa.get("prepack_eff"), fb.get("prepack_eff")
+    if pa is not None and pb is not None and str(pa) != str(pb):
+        def _pp_sum(dg: dict) -> float:
+            return float(dg.get("light_prepack_gate_up_calls", 0) or 0) + \
+                   float(dg.get("light_prepack_linear_calls", 0) or 0) + \
+                   float(dg.get("light_prepack_qkvg_calls", 0) or 0)
+        if str(pa) == "off":
+            off_side, off_val, on_side, on_val = "A", _pp_sum(dga), "B", _pp_sum(dgb)
+        elif str(pb) == "off":
+            off_side, off_val, on_side, on_val = "B", _pp_sum(dgb), "A", _pp_sum(dga)
+        else:
+            off_side = ""
+        if off_side:
+            if off_val != 0:
+                out.append(f"{off_side}:auto_forbidden_counter_nonzero:prepack_calls={int(off_val)}")
+            if on_val <= 0:
+                out.append(f"{on_side}:auto_required_counter_zero:prepack_calls")
+    return out
+
+
 def evaluate_ab_run(
     mode: str,
     cases_meta: List[dict],
@@ -249,6 +317,7 @@ def evaluate_ab_run(
     valid_dec_by_case: Dict[str, List[Tuple[float, float]]] = {}
     valid_req_by_case: Dict[str, List[Tuple[float, float]]] = {}
     quant_by_case: Dict[str, str] = {}
+    case_artifact_sig: Dict[str, tuple] = {}
     case_stats_meta: Dict[str, dict] = {}
     all_eligible = True
     global_failures: List[str] = []
@@ -301,6 +370,25 @@ def evaluate_ab_run(
             for fld in ("model_revision", "assistant_revision"):
                 if sta.get(fld) != stb.get(fld):
                     reasons.append(f"artifact_mismatch:{fld}")
+            for fld in ("model_fingerprint", "assistant_fingerprint", "tokenizer_revision"):
+                va, vb = sta.get(fld), stb.get(fld)
+                if (va is not None or vb is not None) and va != vb:
+                    reasons.append(f"artifact_mismatch:{fld}")
+            reasons.extend(_auto_flag_counter_checks(fa, fb, dga, dgb))
+            if tra.get("prompt_sha256") != trb.get("prompt_sha256") or tra.get("prompt_tokens") != trb.get("prompt_tokens"):
+                pass  # checked immediately below
+            art_sig = (
+                str(fa.get("quant_format", "unknown")),
+                sta.get("model_revision"),
+                sta.get("assistant_revision"),
+                json.dumps(sta.get("model_fingerprint"), sort_keys=True) if sta.get("model_fingerprint") is not None else None,
+                json.dumps(sta.get("assistant_fingerprint"), sort_keys=True) if sta.get("assistant_fingerprint") is not None else None,
+                sta.get("tokenizer_revision"),
+            )
+            if cid not in case_artifact_sig:
+                case_artifact_sig[cid] = art_sig
+            elif case_artifact_sig[cid] != art_sig:
+                reasons.append("cross_pair_artifact_mismatch")
             for fld in ("prompt_sha256", "prompt_tokens"):
                 if tra.get(fld) != trb.get(fld):
                     reasons.append(f"prompt_mismatch:{fld}")
@@ -484,8 +572,7 @@ def run_single(
         "--bench-jsonl", jsonl_path,
     ])
     if "prompt_file" in case:
-        with open(case["prompt_file"], "r", encoding="utf-8") as pf:
-            cmd.extend(["--prompt", pf.read()])
+        cmd.extend(["--prompt-file", case["prompt_file"]])
     elif "prompt" in case:
         cmd.extend(["--prompt", case["prompt"]])
 

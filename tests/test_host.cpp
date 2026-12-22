@@ -28595,6 +28595,75 @@ int main(int argc, char** argv) {
             }
         }
     });
+    run_test("muse_glimmer_wave7_env_and_profile_resolution", []() {
+        auto check_tri = [](auto fn) {
+            EXPECT_EQ(fn(nullptr).mode, -1);
+            EXPECT_TRUE(fn(nullptr).valid);
+            EXPECT_EQ(fn("auto").mode, -1);
+            EXPECT_EQ(fn("off").mode, 0);
+            EXPECT_EQ(fn("on").mode, 1);
+            EXPECT_TRUE(!fn("bogus").valid);
+        };
+        check_tri(ink::parse_mg_int4_subnorm_alu_env);
+        check_tri(ink::parse_mg_tap_norm_fusion_env);
+        check_tri(ink::parse_mg_norm_2bar_env);
+
+        EXPECT_EQ(ink::parse_mg_nvfp4_fast_alu_env("off").mode, 0);
+        EXPECT_EQ(ink::parse_mg_nvfp4_fast_alu_env("v1").mode, 1);
+        EXPECT_EQ(ink::parse_mg_nvfp4_fast_alu_env("on").mode, 1);
+        EXPECT_EQ(ink::parse_mg_nvfp4_fast_alu_env("v2").mode, 2);
+        EXPECT_EQ(ink::parse_mg_nvfp4_fast_alu_env("2").mode, 2);
+        EXPECT_TRUE(std::strcmp(ink::mg_nvfp4_fast_alu_mode_name(0), "off") == 0);
+        EXPECT_TRUE(std::strcmp(ink::mg_nvfp4_fast_alu_mode_name(1), "on") == 0);
+        EXPECT_TRUE(std::strcmp(ink::mg_nvfp4_fast_alu_mode_name(2), "v2") == 0);
+
+        ink::MgExecProfileInput in;
+        in.profile_req = ink::MgOptProfile::M3Ultra;
+        in.is_m3_ultra = true;
+        in.metal4_lib = true;
+        in.is_int4 = false;
+        in.num_layers = 52u; in.D = 6656u; in.I = 19968u;
+        in.Hq = 32u; in.Hkv = 2u; in.HD = 128u;
+        // Promoted M3Ultra defaults (NVFP4): E38 off, E39 v2 off (v1 on), E40 off, E41 on.
+        auto p_nv = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(p_nv.nvfp4_fast_alu_enabled);
+        EXPECT_TRUE(!p_nv.nvfp4_alu_v2_enabled);
+        EXPECT_TRUE(!p_nv.int4_subnorm_alu_enabled);
+        EXPECT_TRUE(!p_nv.tap_norm_fusion_enabled);
+        EXPECT_TRUE(p_nv.norm_2bar_enabled);
+
+        // Promoted M3Ultra defaults (INT4): E38 on, E39 off, E40 off, E41 on.
+        in.is_int4 = true;
+        auto p_i4 = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(!p_i4.nvfp4_fast_alu_enabled);
+        EXPECT_TRUE(!p_i4.nvfp4_alu_v2_enabled);
+        EXPECT_TRUE(p_i4.int4_subnorm_alu_enabled);
+        EXPECT_TRUE(!p_i4.tap_norm_fusion_enabled);
+        EXPECT_TRUE(p_i4.norm_2bar_enabled);
+
+        // Legacy defaults: all Wave 7 flags off.
+        ink::MgExecProfileInput in_leg = in;
+        in_leg.profile_req = ink::MgOptProfile::Legacy;
+        auto p_leg = ink::muse_glimmer_resolve_exec_profile(in_leg);
+        EXPECT_TRUE(!p_leg.nvfp4_fast_alu_enabled);
+        EXPECT_TRUE(!p_leg.nvfp4_alu_v2_enabled);
+        EXPECT_TRUE(!p_leg.int4_subnorm_alu_enabled);
+        EXPECT_TRUE(!p_leg.tap_norm_fusion_enabled);
+        EXPECT_TRUE(!p_leg.norm_2bar_enabled);
+
+        // Explicit overrides still work for all Wave 7 flags.
+        in.is_int4 = false;
+        in.nvfp4_fast_alu_mode = 2;
+        in.int4_subnorm_alu_mode = 1;
+        in.tap_norm_fusion_mode = 1;
+        in.norm_2bar_mode = 1;
+        auto p = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(p.nvfp4_fast_alu_enabled);
+        EXPECT_TRUE(p.nvfp4_alu_v2_enabled);
+        EXPECT_TRUE(p.int4_subnorm_alu_enabled);
+        EXPECT_TRUE(p.tap_norm_fusion_enabled);
+        EXPECT_TRUE(p.norm_2bar_enabled);
+    });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());
     }

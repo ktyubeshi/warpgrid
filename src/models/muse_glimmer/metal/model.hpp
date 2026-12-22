@@ -71,7 +71,10 @@ public:
         std::string prepack_fallback_reason = "none";
         std::string qkvg_fused_reduce = "off";
         std::string splitk_norm_fusion = "off";
+        std::string tap_norm_fusion = "off";
         std::string nvfp4_fast_alu = "off";
+        std::string int4_subnorm_alu = "off";
+        std::string norm_2bar = "off";
         uint64_t prepack_bytes = 0;
         double prepack_ms = 0.0;
         std::string pso_summary;
@@ -118,8 +121,22 @@ public:
         uint64_t light_df2_chained_calls = 0;
         uint64_t light_target_verify_calls = 0;
         uint64_t light_qkvg_fused_reduce_calls = 0;
+        uint64_t light_qkvg_fused_reduce_decode_calls = 0;
         uint64_t light_splitk_norm_fused_calls = 0;
+        uint64_t light_splitk_norm_fused_decode_calls = 0;
+        uint64_t light_post_norm_tap_fused_calls = 0;
+        uint64_t light_post_norm_tap_fused_decode_calls = 0;
         uint64_t light_nvfp4_fast_alu_calls = 0;
+        uint64_t light_nvfp4_fast_alu_prefill_calls = 0;
+        uint64_t light_nvfp4_fast_alu_decode_calls = 0;
+        uint64_t light_nvfp4_fast_alu_df2_calls = 0;
+        uint64_t light_nvfp4_fast_alu_target_decode_calls = 0;
+        uint64_t light_nvfp4_alu_v2_calls = 0;
+        uint64_t light_nvfp4_alu_v2_decode_calls = 0;
+        uint64_t light_int4_subnorm_alu_calls = 0;
+        uint64_t light_int4_subnorm_alu_decode_calls = 0;
+        uint64_t light_norm_2bar_calls = 0;
+        uint64_t light_norm_2bar_decode_calls = 0;
         uint32_t splits_req_min = 0;
         uint32_t splits_req_max = 0;
         uint32_t splits_act_min = 0;
@@ -133,6 +150,8 @@ public:
     void load(const std::string& model_dir, int max_seq = 32768, int max_chunk = 512, int n_slots = 4);
     void reset_cache(int slot_id = 0);
     void begin_bench_trial(bool count_dispatches);
+    void mark_bench_decode_start();
+    void flush_pending_dspark_commit();
     BenchDiagnostics end_bench_trial();
     BenchDiagnostics startup_diagnostics() const;
     int prefill_mega_chunk_size() const { return max_batch_tokens; }

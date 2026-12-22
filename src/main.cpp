@@ -1407,6 +1407,16 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--prompt" && i + 1 < argc) bench_prompt = argv[++i];
+        else if (a == "--prompt-file" && i + 1 < argc) {
+            std::ifstream pf(argv[++i]);
+            if (!pf) {
+                fprintf(stderr, "Error: cannot open --prompt-file %s\n", argv[i]);
+                return 1;
+            }
+            std::stringstream pss;
+            pss << pf.rdbuf();
+            bench_prompt = pss.str();
+        }
         else if (a == "--no-gemv") no_gemv = true;
         else if (a == "--no-graph") no_graph = true;
         else if (a == "--kv-budget-gb" && i + 1 < argc) kv_budget_gb = std::stod(argv[++i]);
@@ -3121,6 +3131,7 @@ int main(int argc, char** argv) {
                 const std::string os_s = wg_macos_os_string();
                 const std::string model_rev = wg_sha256_file_hex(model_dir + "/config.json");
                 const std::string asst_rev = dflash2_dir.empty() ? "" : wg_sha256_file_hex(dflash2_dir + "/config.json");
+                const std::string tok_rev = wg_sha256_file_hex(model_dir + "/tokenizer.json");
                 const std::string bin_sha = wg_self_exe_sha256();
                 const std::string model_fp = wg_model_dir_fingerprint_json(model_dir);
                 const std::string asst_fp = dflash2_dir.empty() ? "null" : wg_model_dir_fingerprint_json(dflash2_dir);
@@ -3139,6 +3150,7 @@ int main(int argc, char** argv) {
                    << ",\"pso_status\":\"" << wg_json_escape(sd.pso_summary) << "\""
                    << ",\"model_revision\":" << (model_rev.empty() ? "null" : ("\"" + model_rev + "\""))
                    << ",\"assistant_revision\":" << (asst_rev.empty() ? "null" : ("\"" + asst_rev + "\""))
+                   << ",\"tokenizer_revision\":" << (tok_rev.empty() ? "null" : ("\"" + tok_rev + "\""))
                    << ",\"model_fingerprint\":" << model_fp
                    << ",\"assistant_fingerprint\":" << asst_fp
                    << ",\"fallback_reason\":\"" << wg_json_escape(sd.fallback_reason) << "\""
@@ -3172,7 +3184,10 @@ int main(int argc, char** argv) {
                    << ",\"prepack_fallback_reason\":\"" << wg_json_escape(sd.prepack_fallback_reason) << "\""
                    << ",\"qkvg_fused_reduce\":\"" << wg_json_escape(sd.qkvg_fused_reduce) << "\""
                    << ",\"splitk_norm_fusion\":\"" << wg_json_escape(sd.splitk_norm_fusion) << "\""
+                   << ",\"tap_norm_fusion\":\"" << wg_json_escape(sd.tap_norm_fusion) << "\""
                    << ",\"nvfp4_fast_alu\":\"" << wg_json_escape(sd.nvfp4_fast_alu) << "\""
+                   << ",\"int4_subnorm_alu\":\"" << wg_json_escape(sd.int4_subnorm_alu) << "\""
+                   << ",\"norm_2bar\":\"" << wg_json_escape(sd.norm_2bar) << "\""
                    << ",\"prepack_bytes\":" << sd.prepack_bytes
                    << ",\"prepack_ms\":" << sd.prepack_ms
                    << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
@@ -3262,8 +3277,22 @@ int main(int argc, char** argv) {
                    << ",\"light_df2_chained_calls\":" << d.light_df2_chained_calls
                    << ",\"light_target_verify_calls\":" << d.light_target_verify_calls
                    << ",\"light_qkvg_fused_reduce_calls\":" << d.light_qkvg_fused_reduce_calls
+                   << ",\"light_qkvg_fused_reduce_decode_calls\":" << d.light_qkvg_fused_reduce_decode_calls
                    << ",\"light_splitk_norm_fused_calls\":" << d.light_splitk_norm_fused_calls
+                   << ",\"light_splitk_norm_fused_decode_calls\":" << d.light_splitk_norm_fused_decode_calls
+                   << ",\"light_post_norm_tap_fused_calls\":" << d.light_post_norm_tap_fused_calls
+                   << ",\"light_post_norm_tap_fused_decode_calls\":" << d.light_post_norm_tap_fused_decode_calls
                    << ",\"light_nvfp4_fast_alu_calls\":" << d.light_nvfp4_fast_alu_calls
+                   << ",\"light_nvfp4_fast_alu_prefill_calls\":" << d.light_nvfp4_fast_alu_prefill_calls
+                   << ",\"light_nvfp4_fast_alu_decode_calls\":" << d.light_nvfp4_fast_alu_decode_calls
+                   << ",\"light_nvfp4_fast_alu_df2_calls\":" << d.light_nvfp4_fast_alu_df2_calls
+                   << ",\"light_nvfp4_fast_alu_target_decode_calls\":" << d.light_nvfp4_fast_alu_target_decode_calls
+                   << ",\"light_nvfp4_alu_v2_calls\":" << d.light_nvfp4_alu_v2_calls
+                   << ",\"light_nvfp4_alu_v2_decode_calls\":" << d.light_nvfp4_alu_v2_decode_calls
+                   << ",\"light_int4_subnorm_alu_calls\":" << d.light_int4_subnorm_alu_calls
+                   << ",\"light_int4_subnorm_alu_decode_calls\":" << d.light_int4_subnorm_alu_decode_calls
+                   << ",\"light_norm_2bar_calls\":" << d.light_norm_2bar_calls
+                   << ",\"light_norm_2bar_decode_calls\":" << d.light_norm_2bar_decode_calls
                    << ",\"fallback_reason\":\"" << wg_json_escape(d.attn_fallback_summary) << "\""
                    << ",\"current_allocated_bytes\":" << d.current_allocated_bytes
                    << ",\"rss_max_bytes\":" << rss_bytes
@@ -3406,14 +3435,12 @@ int main(int argc, char** argv) {
                     const auto lookup_res = ink::resolve_mg_e22_lookup_mode(
                         lookup_env, /*is_greedy=*/true, mgmodel.df2.loaded,
                         mgmodel.spec_ngram, mgmodel.max_slots, eff_cfg_k);
-                    const bool shadow_active = (lookup_res.effective == ink::MgLookupMode::Shadow);
+                    bool shadow_active = (lookup_res.effective == ink::MgLookupMode::Shadow);
+                    std::string lookup_eff_str = ink::mg_lookup_mode_name(lookup_res.effective);
+                    std::string lookup_reason_str = lookup_res.reason;
                     const auto trace_mode = trace_env.invalid ? ink::MgLookupTraceMode::Off : trace_env.mode;
                     const bool e22_enabled = (shadow_active || trace_mode != ink::MgLookupTraceMode::Off || diag_verify_only_k > 0);
                     std::ofstream jf = open_jsonl();
-                    emit_startup_jsonl(jf, eff_run_id,
-                                       ink::mg_lookup_mode_name(lookup_env.mode),
-                                       ink::mg_lookup_mode_name(lookup_res.effective),
-                                       lookup_res.reason);
 
                     ink::MgDynamicEngramConfig engram_cfg;
                     engram_cfg.orders = {4, 8, 16, 32};
@@ -3446,9 +3473,19 @@ int main(int argc, char** argv) {
                     ink::MgDynamicEngramIndex engram_idx;
                     bool manifest_written = false;
                     std::string bin_sha_cached;
+                    bool engram_init_failed = false;
                     if (e22_enabled && shadow_active && do_engram) {
-                        (void)engram_idx.init(engram_cfg);
+                        if (!engram_idx.init(engram_cfg)) {
+                            engram_init_failed = true;
+                            shadow_active = false;
+                            lookup_eff_str = "off";
+                            lookup_reason_str = "engram_init_failed";
+                        }
                     }
+                    emit_startup_jsonl(jf, eff_run_id,
+                                       ink::mg_lookup_mode_name(lookup_env.mode),
+                                       lookup_eff_str,
+                                       lookup_reason_str);
                     auto ensure_trace_manifest = [&]() {
                         if (manifest_written || trace_mode == ink::MgLookupTraceMode::Off || trace_dir.empty()) return;
                         std::error_code ec;
@@ -3466,56 +3503,73 @@ int main(int argc, char** argv) {
                         const std::string tok_rev = wg_sha256_file_hex(model_dir + "/tokenizer.json");
                         const std::string model_id = std::filesystem::path(model_dir).filename().string();
                         const std::string asst_id = dflash2_dir.empty() ? "" : std::filesystem::path(dflash2_dir).filename().string();
-                        std::ofstream mf(trace_dir + "/manifest.json", std::ios::out | std::ios::trunc);
-                        if (mf.is_open()) {
-                            mf << "{"
-                               << "\"schema_version\":\"e22.v1\""
-                               << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
-                               << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
-                               << ",\"git_sha\":\"" << wg_json_escape(WARPGRID_VERSION) << "\""
-                               << ",\"dirty\":" << (is_dirty ? "true" : "false")
-                               << ",\"binary_sha\":\"" << wg_json_escape(bin_sha_cached) << "\""
-                               << ",\"model_id\":\"" << wg_json_escape(model_id) << "\""
-                               << ",\"model_revision\":" << (model_rev.empty() ? "null" : ("\"" + model_rev + "\""))
-                               << ",\"assistant_id\":" << (asst_id.empty() ? "null" : ("\"" + wg_json_escape(asst_id) + "\""))
-                               << ",\"assistant_revision\":" << (asst_rev.empty() ? "null" : ("\"" + asst_rev + "\""))
-                               << ",\"tokenizer_revision\":" << (tok_rev.empty() ? "null" : ("\"" + tok_rev + "\""))
-                               << ",\"quant_format\":\"" << wg_json_escape(sd.quant_format) << "\""
-                               << ",\"os\":\"" << wg_json_escape(wg_macos_os_string()) << "\""
-                               << ",\"gpu\":\"" << wg_json_escape(rp.gpu_name) << "\""
-                               << ",\"metal_std\":\"" << (sd.metal4_lib ? "metal4.0" : "metal3.1") << "\""
-                               << ",\"opt_profile_req\":\"" << wg_json_escape(sd.opt_profile_req) << "\""
-                               << ",\"opt_profile\":\"" << wg_json_escape(sd.opt_profile) << "\""
-                               << ",\"seed\":0"
-                               << ",\"warm_or_cold\":\"" << (bench_warmup > 0 ? "warm" : "cold") << "\""
-                               << ",\"execution_order\":{\"warmup\":" << bench_warmup << ",\"repeats\":" << bench_repeats
-                               << ",\"pair_id\":" << bench_pair_id << "}"
-                               << ",\"flags\":{\"draft_k\":" << mgmodel.draft_k
-                               << ",\"effective_k\":" << eff_cfg_k
-                               << ",\"dflash2_loaded\":" << (mgmodel.df2.loaded ? "true" : "false")
-                               << ",\"df2_fusion\":\"" << wg_json_escape(sd.df2_fusion) << "\""
-                               << ",\"packed_unpack\":\"" << wg_json_escape(sd.packed_unpack) << "\""
-                               << ",\"int4_fast\":\"" << wg_json_escape(sd.int4_fast) << "\""
-                               << ",\"verify_v2\":\"" << wg_json_escape(sd.verify_v2) << "\""
-                               << ",\"gpu_df2_verify\":\"" << wg_json_escape(sd.gpu_df2_verify) << "\""
-                               << ",\"lookup_req\":\"" << wg_json_escape(ink::mg_lookup_mode_name(lookup_env.mode)) << "\""
-                               << ",\"lookup_eff\":\"" << wg_json_escape(ink::mg_lookup_mode_name(lookup_res.effective)) << "\""
-                               << ",\"lookup_reason\":\"" << wg_json_escape(lookup_res.reason) << "\""
-                               << ",\"lookup_trace\":\"" << wg_json_escape(ink::mg_lookup_trace_mode_name(trace_mode)) << "\""
-                               << ",\"diag_verify_only_k\":" << diag_verify_only_k
-                               << ",\"env\":" << wg_warpgrid_env_json() << "}"
-                               << ",\"command\":[";
-                            for (int ai = 0; ai < argc; ++ai) {
-                                if (ai) mf << ',';
-                                mf << '"' << wg_json_escape(argv[ai]) << '"';
+                        const bool raw_prompt_ok = (std::getenv("WARPGRID_MG_MANIFEST_RAW_PROMPT") &&
+                                                    std::strcmp(std::getenv("WARPGRID_MG_MANIFEST_RAW_PROMPT"), "1") == 0);
+                        std::ostringstream m_ss;
+                        m_ss << "{"
+                             << "\"schema_version\":\"e22.v1\""
+                             << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
+                             << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
+                             << ",\"git_sha\":\"" << wg_json_escape(WARPGRID_VERSION) << "\""
+                             << ",\"dirty\":" << (is_dirty ? "true" : "false")
+                             << ",\"binary_sha\":\"" << wg_json_escape(bin_sha_cached) << "\""
+                             << ",\"model_id\":\"" << wg_json_escape(model_id) << "\""
+                             << ",\"model_revision\":" << (model_rev.empty() ? "null" : ("\"" + model_rev + "\""))
+                             << ",\"assistant_id\":" << (asst_id.empty() ? "null" : ("\"" + wg_json_escape(asst_id) + "\""))
+                             << ",\"assistant_revision\":" << (asst_rev.empty() ? "null" : ("\"" + asst_rev + "\""))
+                             << ",\"tokenizer_revision\":" << (tok_rev.empty() ? "null" : ("\"" + tok_rev + "\""))
+                             << ",\"prompt_tokens\":" << prompt_ids.size()
+                             << ",\"prompt_sha256\":\"" << prompt_sha << "\""
+                             << ",\"quant_format\":\"" << wg_json_escape(sd.quant_format) << "\""
+                             << ",\"os\":\"" << wg_json_escape(wg_macos_os_string()) << "\""
+                             << ",\"gpu\":\"" << wg_json_escape(rp.gpu_name) << "\""
+                             << ",\"metal_std\":\"" << (sd.metal4_lib ? "metal4.0" : "metal3.1") << "\""
+                             << ",\"opt_profile_req\":\"" << wg_json_escape(sd.opt_profile_req) << "\""
+                             << ",\"opt_profile\":\"" << wg_json_escape(sd.opt_profile) << "\""
+                             << ",\"seed\":0"
+                             << ",\"warm_or_cold\":\"" << (bench_warmup > 0 ? "warm" : "cold") << "\""
+                             << ",\"execution_order\":{\"warmup\":" << bench_warmup << ",\"repeats\":" << bench_repeats
+                             << ",\"pair_id\":" << bench_pair_id << "}"
+                             << ",\"flags\":{\"draft_k\":" << mgmodel.draft_k
+                             << ",\"effective_k\":" << eff_cfg_k
+                             << ",\"dflash2_loaded\":" << (mgmodel.df2.loaded ? "true" : "false")
+                             << ",\"df2_fusion\":\"" << wg_json_escape(sd.df2_fusion) << "\""
+                             << ",\"packed_unpack\":\"" << wg_json_escape(sd.packed_unpack) << "\""
+                             << ",\"int4_fast\":\"" << wg_json_escape(sd.int4_fast) << "\""
+                             << ",\"verify_v2\":\"" << wg_json_escape(sd.verify_v2) << "\""
+                             << ",\"gpu_df2_verify\":\"" << wg_json_escape(sd.gpu_df2_verify) << "\""
+                             << ",\"lookup_req\":\"" << wg_json_escape(ink::mg_lookup_mode_name(lookup_env.mode)) << "\""
+                             << ",\"lookup_eff\":\"" << wg_json_escape(lookup_eff_str) << "\""
+                             << ",\"lookup_reason\":\"" << wg_json_escape(lookup_reason_str) << "\""
+                             << ",\"lookup_trace\":\"" << wg_json_escape(ink::mg_lookup_trace_mode_name(trace_mode)) << "\""
+                             << ",\"prepack_eff\":\"" << wg_json_escape(sd.prepack_eff) << "\""
+                             << ",\"diag_verify_only_k\":" << diag_verify_only_k
+                             << ",\"env\":" << wg_warpgrid_env_json() << "}"
+                             << ",\"command\":[";
+                        for (int ai = 0; ai < argc; ++ai) {
+                            if (ai) m_ss << ',';
+                            if (!raw_prompt_ok && ai > 0 && std::strcmp(argv[ai - 1], "--prompt") == 0) {
+                                m_ss << "\"<redacted>\"";
+                            } else {
+                                m_ss << '"' << wg_json_escape(argv[ai]) << '"';
                             }
-                            mf << "]"
-                               << ",\"engram_config\":{\"orders\":[4,8,16,32],\"max_k\":" << engram_cfg.max_k
-                               << ",\"ring_capacity\":" << engram_cfg.ring_capacity
-                               << ",\"max_index_bytes\":" << engram_cfg.max_index_bytes
-                               << ",\"cooldown_strikes\":" << engram_cfg.cooldown_strikes
-                               << ",\"cooldown_tokens\":" << engram_cfg.cooldown_tokens << "}"
-                               << "}\n";
+                        }
+                        m_ss << "]"
+                             << ",\"engram_config\":{\"orders\":[4,8,16,32],\"max_k\":" << engram_cfg.max_k
+                             << ",\"ring_capacity\":" << engram_cfg.ring_capacity
+                             << ",\"max_index_bytes\":" << engram_cfg.max_index_bytes
+                             << ",\"cooldown_strikes\":" << engram_cfg.cooldown_strikes
+                             << ",\"cooldown_tokens\":" << engram_cfg.cooldown_tokens << "}"
+                             << "}\n";
+                        const std::string m_body = m_ss.str();
+                        {
+                            std::ofstream mf_run(trace_dir + "/manifest_" + wg_sanitize_id(eff_run_id) + ".json", std::ios::out | std::ios::trunc);
+                            if (mf_run.is_open()) mf_run << m_body;
+                        }
+                        const std::string m_def = trace_dir + "/manifest.json";
+                        if (!std::filesystem::exists(m_def, ec)) {
+                            std::ofstream mf(m_def, std::ios::out | std::ios::trunc);
+                            if (mf.is_open()) mf << m_body;
                         }
                         manifest_written = true;
                     };
@@ -3594,12 +3648,13 @@ int main(int argc, char** argv) {
                         std::vector<E22RoundRec> e22_rounds;
                         const bool capture_e22_rounds = (e22_enabled && log_trial && trace_mode == ink::MgLookupTraceMode::Replay && !trace_dir.empty());
 
+                        if (log_trial) mgmodel.mark_bench_decode_start();
                         auto td0 = std::chrono::steady_clock::now();
                         int gen_steps = 0;
                         int spec_rounds = 0;
                         int spec_accepted = 0;
                         std::string stop_reason = "length";
-                        std::string trial_fallback_note;
+                        std::string trial_fallback_note = engram_init_failed ? "engram_init_failed" : "";
                         struct RoundRec {
                             int draft_k, verify_k, verify_m, accepted, committed, emitted;
                             double draft_ms, verify_ms, commit_ms, round_ms;
@@ -3880,17 +3935,24 @@ int main(int argc, char** argv) {
                             }
                         }
                         auto td1 = std::chrono::steady_clock::now();
-                        auto req_t1 = td1;
                         if (!log_trial) return;
+                        mgmodel.flush_pending_dspark_commit();
+                        auto td_flush = std::chrono::steady_clock::now();
+                        auto req_t1 = td_flush;
                         const auto diag = mgmodel.end_bench_trial();
                         const int64_t p_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tp1 - tp0).count();
                         const int64_t d_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(td1 - td0).count();
+                        const int64_t flush_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(td_flush - td1).count();
                         const int64_t req_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(req_t1 - req_t0).count();
                         const double p_ms = (double)p_ns / 1e6;
                         const double d_ms = (double)d_ns / 1e6;
+                        const double tail_flush_ms = (double)flush_ns / 1e6;
                         const double idx_ms = (double)index_build_ns / 1e6;
                         const double req_ms = (double)req_ns / 1e6;
                         const double w_ms = p_ms + d_ms;
+                        const std::string eff_trial_fallback = (!diag.fallback_reason.empty() && diag.fallback_reason != "none")
+                            ? diag.fallback_reason
+                            : (trial_fallback_note.empty() ? std::string("none") : trial_fallback_note);
                         const std::string out_sha = wg_sha256_bytes_hex(
                             gen_ids.data(), gen_ids.size() * sizeof(int32_t));
                         const std::string tuid = eff_run_id + ":" + case_id_s + ":p" + std::to_string(pid) + ":" +
@@ -3933,11 +3995,12 @@ int main(int argc, char** argv) {
                                << ",\"request_total_ms\":" << req_ms
                                << ",\"ttft_ms\":" << p_ms
                                << ",\"decode_ms\":" << d_ms
+                               << ",\"tail_flush_ms\":" << tail_flush_ms
                                << ",\"emitted\":" << gen_steps
                                << ",\"spec_rounds\":" << spec_rounds
                                << ",\"mean_accepted\":" << (spec_rounds > 0 ? (double)spec_accepted / (double)spec_rounds : 0.0)
                                << ",\"stop_reason\":\"" << stop_reason << "\""
-                               << ",\"fallback_reason\":\"" << wg_json_escape(diag.fallback_reason) << "\""
+                               << ",\"fallback_reason\":\"" << wg_json_escape(eff_trial_fallback) << "\""
                                << "}\n";
                             emit_diag_jsonl(jf, eff_run_id, pid, case_id_s, trial_idx, diag,
                                             has_spec_loop ? (eff_cfg_k + 1) : 1, pos);

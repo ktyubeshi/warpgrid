@@ -1351,6 +1351,39 @@ inline MgEnvParseResult parse_mg_splitk_norm_fusion_env(const char* raw) {
 }
 
 inline MgEnvParseResult parse_mg_nvfp4_fast_alu_env(const char* raw) {
+    MgEnvParseResult r{-1, true, false};
+    if (!raw || raw[0] == '\0' || std::strcmp(raw, "auto") == 0) {
+        r.mode = -1;
+    } else if (std::strcmp(raw, "0") == 0 || std::strcmp(raw, "off") == 0 ||
+               std::strcmp(raw, "false") == 0) {
+        r.mode = 0;
+    } else if (std::strcmp(raw, "1") == 0 || std::strcmp(raw, "on") == 0 ||
+               std::strcmp(raw, "true") == 0 || std::strcmp(raw, "v1") == 0) {
+        r.mode = 1;
+    } else if (std::strcmp(raw, "2") == 0 || std::strcmp(raw, "v2") == 0) {
+        r.mode = 2;
+    } else {
+        r.mode = -1;
+        r.valid = false;
+    }
+    return r;
+}
+
+inline const char* mg_nvfp4_fast_alu_mode_name(int mode) {
+    if (mode == 2) return "v2";
+    if (mode == 1) return "on";
+    return "off";
+}
+
+inline MgEnvParseResult parse_mg_int4_subnorm_alu_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline MgEnvParseResult parse_mg_tap_norm_fusion_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline MgEnvParseResult parse_mg_norm_2bar_env(const char* raw) {
     return muse_glimmer_parse_gqa_attn_env(raw);
 }
 
@@ -1491,6 +1524,9 @@ struct MgExecProfileInput {
     int qkvg_fused_reduce_mode = -1;
     int splitk_norm_fusion_mode = -1;
     int nvfp4_fast_alu_mode = -1;
+    int int4_subnorm_alu_mode = -1;
+    int tap_norm_fusion_mode = -1;
+    int norm_2bar_mode = -1;
 };
 
 struct MgExecProfilePlan {
@@ -1513,6 +1549,10 @@ struct MgExecProfilePlan {
     bool qkvg_fused_reduce_enabled = false;
     bool splitk_norm_fusion_enabled = false;
     bool nvfp4_fast_alu_enabled = false;
+    bool nvfp4_alu_v2_enabled = false;
+    bool int4_subnorm_alu_enabled = false;
+    bool tap_norm_fusion_enabled = false;
+    bool norm_2bar_enabled = false;
     bool prefers_fixed_spec_k = false;
 };
 
@@ -1559,6 +1599,10 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
         p.qkvg_fused_reduce_enabled = true;
         p.splitk_norm_fusion_enabled = false;
         p.nvfp4_fast_alu_enabled = !in.is_int4;
+        p.nvfp4_alu_v2_enabled = false;
+        p.int4_subnorm_alu_enabled = in.is_int4;
+        p.tap_norm_fusion_enabled = false;
+        p.norm_2bar_enabled = true;
         p.gqa_balanced_split_enabled = false;
         p.df2_attn_gqa_kind = 2;
         p.df2_attn_gqa_enabled = true;
@@ -1618,7 +1662,17 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
         p.splitk_norm_fusion_enabled = (in.splitk_norm_fusion_mode == 1);
     }
     if (in.nvfp4_fast_alu_mode != -1) {
-        p.nvfp4_fast_alu_enabled = (in.nvfp4_fast_alu_mode == 1);
+        p.nvfp4_fast_alu_enabled = (in.nvfp4_fast_alu_mode >= 1);
+        p.nvfp4_alu_v2_enabled = (in.nvfp4_fast_alu_mode == 2);
+    }
+    if (in.int4_subnorm_alu_mode != -1) {
+        p.int4_subnorm_alu_enabled = (in.int4_subnorm_alu_mode == 1);
+    }
+    if (in.tap_norm_fusion_mode != -1) {
+        p.tap_norm_fusion_enabled = (in.tap_norm_fusion_mode == 1);
+    }
+    if (in.norm_2bar_mode != -1) {
+        p.norm_2bar_enabled = (in.norm_2bar_mode == 1);
     }
     return p;
 }

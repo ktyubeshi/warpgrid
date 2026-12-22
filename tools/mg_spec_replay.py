@@ -364,7 +364,14 @@ def lookup_verify_ms(cost_table: Optional[dict], cand_len: int, quant: str = "de
     if "stratified" in cost_table and isinstance(cost_table["stratified"], dict):
         st = cost_table["stratified"]
         band = ctx_band(kv_len)
-        for key in (f"{quant}|{layout}|{band}", f"{quant}|default|{band}", f"{quant}|default|default"):
+        candidates = (
+            f"{quant}|{layout}|{band}",
+            f"{quant}|default|{band}",
+            f"{quant}|default|default",
+            f"default|default|{band}",
+            "default|default|default",
+        )
+        for key in candidates:
             if key in st:
                 sub = st[key]
                 break
@@ -381,8 +388,22 @@ def lookup_verify_ms(cost_table: Optional[dict], cand_len: int, quant: str = "de
         l0, l1 = ks[i], ks[i + 1]
         if l0 <= L <= l1:
             t = (L - l0) / float(l1 - l0)
-            return float(sub[l0]) * (1.0 - t) + float(sub[l1]) * t, False
+            v0 = sub[l0] if l0 in sub else sub[str(l0)]
+            v1 = sub[l1] if l1 in sub else sub[str(l1)]
+            return float(v0) * (1.0 - t) + float(v1) * t, False
     return None, False
+
+
+def _normalize_L_map(raw: dict) -> Dict[int, float]:
+    out: Dict[int, float] = {}
+    for k, v in raw.items():
+        try:
+            L = int(k)
+            ms = float(v["median_round_ms"] if isinstance(v, dict) else v)
+            out[L] = ms
+        except (ValueError, TypeError, KeyError):
+            continue
+    return out
 
 
 def parse_cost_table(path: Optional[str], key: Optional[str] = None) -> Optional[dict]:
@@ -396,16 +417,15 @@ def parse_cost_table(path: Optional[str], key: Optional[str] = None) -> Optional
         src = data["by_L_ms"]
     else:
         src = data
-    if isinstance(src, dict) and "stratified" in src:
-        return src
-    out: Dict[int, float] = {}
-    for k, v in src.items():
-        try:
-            L = int(k)
-            ms = float(v["median_round_ms"] if isinstance(v, dict) else v)
-            out[L] = ms
-        except (ValueError, TypeError, KeyError):
-            continue
+    if isinstance(src, dict) and "stratified" in src and isinstance(src["stratified"], dict):
+        norm_st: Dict[str, Dict[int, float]] = {}
+        for sk, sv in src["stratified"].items():
+            if isinstance(sv, dict):
+                nm = _normalize_L_map(sv)
+                if nm:
+                    norm_st[str(sk)] = nm
+        return {"stratified": norm_st} if norm_st else None
+    out = _normalize_L_map(src) if isinstance(src, dict) else {}
     return out or None
 
 
@@ -416,6 +436,7 @@ class StrategyStats:
         self.max_k = max_k
         self.rounds = 0
         self.hits = 0
+        self.censored_hits = 0
         self.unmeasured_hits = 0
         self.cooldown_skipped = 0
         self.cand_len_sum = 0
@@ -425,8 +446,13 @@ class StrategyStats:
         self.ties = 0
         self.losses = 0
         self.df2_acc_sum = 0
+        self.df2_committed_kv_sum = 0
         self.df2_ms_sum = 0.0
         self.lookup_ms_sum = 0.0
+        self.lookup_measured_rounds = 0
+        self.update_ms_sum = 0.0
+        self.update_measured_rounds = 0
+        self.lookup_unmeasured_reasons: set = set()
         self.est_uncond_ms_sum = 0.0
         self.est_uncond_comm_sum = 0
         self.est_df2_comm_sum = 0
@@ -436,7 +462,7 @@ class StrategyStats:
         self.origin_lcp_sum: Dict[str, int] = collections.Counter()
         self.origin_wins: Dict[str, int] = collections.Counter()
         self.origin_losses: Dict[str, int] = collections.Counter()
-        # (case_group, hit, matched_n, cand_len, support, origin, kv_len, df2_ms, df2_comm, v_ms_or_none, hit_comm, lookup_ms)
+        # (case_group, hit, matched_n, cand_len, support, origin, kv_len, df2_ms, df2_emit, v_ms_or_none, hit_emit, lookup_plus_upd_ms)
         self.records: List[tuple] = []
 
     def add_round(
@@ -447,37 +473,65 @@ class StrategyStats:
         gt_after_anchor: Sequence[int],
         df2_acc: int,
         df2_ms: float,
-        lookup_ms: float,
+        lookup_ms: Optional[float],
         verify_ms_for_len: Optional[float],
         was_cooldown_skipped: bool = False,
+        df2_emitted: Optional[int] = None,
+        rem_out: Optional[int] = None,
+        update_ms: Optional[float] = 0.0,
+        lookup_unmeasured_reason: Optional[str] = None,
     ) -> int:
         self.rounds += 1
         self.df2_acc_sum += df2_acc
+        self.df2_committed_kv_sum += df2_acc + 1
         self.df2_ms_sum += df2_ms
-        self.lookup_ms_sum += lookup_ms
-        self.est_df2_comm_sum += df2_acc + 1
+        if lookup_ms is not None:
+            self.lookup_ms_sum += lookup_ms
+            self.lookup_measured_rounds += 1
+        elif lookup_unmeasured_reason:
+            self.lookup_unmeasured_reasons.add(lookup_unmeasured_reason)
+        if update_ms is not None:
+            self.update_ms_sum += update_ms
+            self.update_measured_rounds += 1
+        eff_overhead_ms = (lookup_ms or 0.0) + (update_ms or 0.0)
+
+        emit_cap = int(rem_out) if rem_out is not None else None
+        if df2_emitted is not None:
+            df2_emit = int(df2_emitted)
+        elif emit_cap is not None:
+            df2_emit = min(df2_acc + 1, emit_cap)
+        else:
+            df2_emit = df2_acc + 1
+        self.est_df2_comm_sum += df2_emit
         if was_cooldown_skipped:
             self.cooldown_skipped += 1
         if prop is None or not prop.hit or prop.len <= 0:
-            self.est_uncond_ms_sum += df2_ms + lookup_ms
-            self.est_uncond_comm_sum += df2_acc + 1
-            self.records.append((case_group, False, 0, 0, 0, "none", kv_len, df2_ms, df2_acc + 1, None, df2_acc + 1, lookup_ms))
+            self.est_uncond_ms_sum += df2_ms + eff_overhead_ms
+            self.est_uncond_comm_sum += df2_emit
+            self.records.append((case_group, False, 0, 0, 0, "none", kv_len, df2_ms, df2_emit, None, df2_emit, eff_overhead_ms))
             return -1
 
         self.hits += 1
         self.cand_len_sum += prop.len
         match_n = lcp_len(prop.tokens, gt_after_anchor)
         self.lcp_sum += match_n
-        if match_n == 0:
+        obs_len = len(gt_after_anchor)
+        is_censored = (emit_cap is not None and match_n == obs_len and df2_acc >= obs_len and
+                       (prop.len > obs_len or df2_acc > obs_len))
+        if match_n == 0 and not is_censored:
             self.full_rejects += 1
-        if match_n > df2_acc:
-            self.wins += 1
-            self.origin_wins[prop.origin] += 1
-        elif match_n == df2_acc:
-            self.ties += 1
+        if is_censored:
+            self.censored_hits += 1
         else:
-            self.losses += 1
-            self.origin_losses[prop.origin] += 1
+            df2_cmp = min(df2_acc, obs_len) if emit_cap is not None else df2_acc
+            if match_n > df2_cmp:
+                self.wins += 1
+                self.origin_wins[prop.origin] += 1
+            elif match_n == df2_cmp:
+                self.ties += 1
+            else:
+                self.losses += 1
+                self.origin_losses[prop.origin] += 1
         self.origin_hits[prop.origin] += 1
         self.origin_lcp_sum[prop.origin] += match_n
 
@@ -488,15 +542,16 @@ class StrategyStats:
             if prop.tokens[j] == gt_after_anchor[j]:
                 self.cond_match[j] += 1
 
+        virt_emit = min(match_n + 1, emit_cap) if emit_cap is not None else (match_n + 1)
         if verify_ms_for_len is not None:
-            self.est_uncond_ms_sum += verify_ms_for_len + lookup_ms
-            self.est_uncond_comm_sum += match_n + 1
+            self.est_uncond_ms_sum += verify_ms_for_len + eff_overhead_ms
+            self.est_uncond_comm_sum += virt_emit
         else:
             self.unmeasured_hits += 1
-            self.est_uncond_ms_sum += df2_ms + lookup_ms
-            self.est_uncond_comm_sum += df2_acc + 1
+            self.est_uncond_ms_sum += df2_ms + eff_overhead_ms
+            self.est_uncond_comm_sum += df2_emit
         self.records.append((case_group, True, prop.matched_n, prop.len, prop.support, prop.origin, kv_len,
-                             df2_ms, df2_acc + 1, verify_ms_for_len, match_n + 1, lookup_ms))
+                             df2_ms, df2_emit, verify_ms_for_len, virt_emit, eff_overhead_ms))
         return match_n
 
     def to_dict(self) -> dict:
@@ -515,23 +570,33 @@ class StrategyStats:
                 "wins": self.origin_wins.get(o, 0),
                 "losses": self.origin_losses.get(o, 0),
             }
+        uncens = self.hits - self.censored_hits
+        lk_status = "measured" if (self.rounds > 0 and self.lookup_measured_rounds == self.rounds) else (
+            "partial" if self.lookup_measured_rounds > 0 else (
+                sorted(self.lookup_unmeasured_reasons)[0] if self.lookup_unmeasured_reasons else "unmeasured"
+            )
+        )
         return {
             "name": self.name,
             "is_oracle_upper_bound": self.is_oracle,
             "rounds": self.rounds,
             "hits": self.hits,
+            "censored_hits": self.censored_hits,
             "unmeasured_hits": self.unmeasured_hits,
             "hit_rate": self.hits / self.rounds if self.rounds else 0.0,
             "cooldown_skipped": self.cooldown_skipped,
             "mean_cand_len_on_hit": self.cand_len_sum / self.hits if self.hits else None,
             "mean_lcp_on_hit": self.lcp_sum / self.hits if self.hits else None,
-            "full_reject_rate_on_hit": self.full_rejects / self.hits if self.hits else None,
-            "win_rate_on_hit": self.wins / self.hits if self.hits else None,
-            "tie_rate_on_hit": self.ties / self.hits if self.hits else None,
-            "loss_rate_on_hit": self.losses / self.hits if self.hits else None,
+            "full_reject_rate_on_hit": self.full_rejects / uncens if uncens > 0 else None,
+            "win_rate_on_hit": self.wins / uncens if uncens > 0 else None,
+            "tie_rate_on_hit": self.ties / uncens if uncens > 0 else None,
+            "loss_rate_on_hit": self.losses / uncens if uncens > 0 else None,
             "df2_mean_acc": self.df2_acc_sum / self.rounds if self.rounds else None,
-            "df2_mean_comm": (self.df2_acc_sum / self.rounds + 1.0) if self.rounds else None,
-            "mean_lookup_ms": self.lookup_ms_sum / self.rounds if self.rounds else None,
+            "df2_mean_comm": (self.est_df2_comm_sum / self.rounds) if self.rounds else None,
+            "df2_mean_committed_kv": (self.df2_committed_kv_sum / self.rounds) if self.rounds else None,
+            "mean_lookup_ms": (self.lookup_ms_sum / self.lookup_measured_rounds) if self.lookup_measured_rounds else None,
+            "mean_update_ms": (self.update_ms_sum / self.update_measured_rounds) if self.update_measured_rounds else None,
+            "lookup_timing_status": lk_status,
             "cond_accept_by_pos": cond,
             "by_origin": by_origin,
             "offline_estimate_uncond_on_hit": {
@@ -548,11 +613,21 @@ def eval_group_split_thresholds(records: List[tuple]) -> dict:
     groups = sorted({r[0] for r in records})
     if len(groups) < 3:
         return {"status": "insufficient_groups", "num_groups": len(groups), "splits": {}}
-    # Assign deterministically round-robin across sorted groups: train (~50%), val (~25%), test (~25%)
+    # Assign deterministically so train, val, and test are all populated for >=3 groups.
     assign: Dict[str, str] = {}
-    for i, g in enumerate(groups):
-        m = i % 4
-        assign[g] = "train" if m in (0, 1) else ("val" if m == 2 else "test")
+    if len(groups) == 3:
+        assign[groups[0]] = "train"
+        assign[groups[1]] = "val"
+        assign[groups[2]] = "test"
+    else:
+        for i, g in enumerate(groups):
+            m = i % 4
+            assign[g] = "train" if m in (0, 1) else ("val" if m == 2 else "test")
+    split_counts = {"train": 0, "val": 0, "test": 0}
+    for r in records:
+        split_counts[assign[r[0]]] += 1
+    if any(cnt == 0 for cnt in split_counts.values()):
+        return {"status": "insufficient_groups", "num_groups": len(groups), "split_rounds": split_counts, "splits": {}}
 
     def eval_rule(split: str, min_n: int, min_sup: int, min_len: int, prompt_only_ok: bool) -> dict:
         ms_df2 = ms_rt = comm_df2 = comm_rt = 0.0
@@ -633,6 +708,19 @@ def replay_trace_dir(
             raise FileNotFoundError(
                 f"C++ replay helper not found at {hbin}. Build `make tools/mg_lookup_replay` or pass --unbounded-python-only explicitly."
             )
+
+    trace_quant = "default"
+    trace_layout = "default"
+    manifest_path = os.path.join(trace_dir, "manifest.json")
+    if os.path.isfile(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                mobj = json.load(mf)
+            trace_quant = str(mobj.get("quant_format") or "default")
+            pe = (mobj.get("flags") or {}).get("prepack_eff")
+            trace_layout = "row_major" if pe == "off" else (str(pe) if pe else "default")
+        except (OSError, json.JSONDecodeError):
+            pass
 
     req_meta: Dict[str, dict] = {}
     if os.path.isfile(reqs_path):
@@ -742,6 +830,32 @@ def replay_trace_dir(
                 committed_toks = [anchor] + [int(t) for t in r["draft_ids"][:acc]]
                 if len(committed_toks) != committed_kv:
                     raise ValueError(f"{req_id} round {r['round_id']}: committed len {len(committed_toks)} != {committed_kv}")
+                emitted_new_opt = r.get("emitted_new")
+                if emitted_new_opt is not None:
+                    em_new = int(emitted_new_opt)
+                    if em_new < 1 or offset + em_new > len(output_ids):
+                        raise ValueError(f"{req_id} round {r['round_id']}: emitted_new {em_new} out of output range")
+                    obs_after = output_ids[offset + 1 : offset + em_new]
+                else:
+                    obs_after = output_ids[offset + 1 :]
+                n_draft_obs = min(acc, len(obs_after))
+                exp_draft_obs = [int(t) for t in r["draft_ids"][:n_draft_obs]]
+                if obs_after[:n_draft_obs] != exp_draft_obs:
+                    raise ValueError(
+                        f"{req_id} round {r['round_id']}: output_ids mismatch accepted draft_ids "
+                        f"({obs_after[:n_draft_obs]} != {exp_draft_obs})"
+                    )
+                if r.get("verify_out_ids"):
+                    vo = [int(t) for t in r["verify_out_ids"]]
+                    if vo[:acc] != [int(t) for t in r["draft_ids"][:acc]]:
+                        raise ValueError(f"{req_id} round {r['round_id']}: verify_out_ids prefix mismatch accepted draft_ids")
+                    if len(obs_after) == acc and acc < len(vo) and acc > 0:
+                        pass
+                    elif len(obs_after) > acc and acc < len(vo) and obs_after[acc] != vo[acc]:
+                        raise ValueError(
+                            f"{req_id} round {r['round_id']}: output_ids[{offset + 1 + acc}]={obs_after[acc]} "
+                            f"!= verify_out_ids[{acc}]={vo[acc]}"
+                        )
                 helper_rounds.append({
                     "round_id": int(r["round_id"]),
                     "pos": pos,
@@ -872,6 +986,35 @@ def replay_trace_dir(
                         return None
                     return max(props, key=lambda p: (lcp_len(p.tokens, gt_after), p.support, p.last_seen_pos))
 
+                agg_lookup_ns = int(r.get("lookup_ns", 0) or 0)
+                has_per_method_ns = any(k in r for k in ("engram_lookup_ns", "ngram_full_ns", "ngram_4x4_ns", "prompt_only_ns"))
+
+                def _strategy_overhead(sname: str) -> Tuple[Optional[float], Optional[float], Optional[str]]:
+                    if has_per_method_ns:
+                        if sname == "e23b_ngram_full_uncond":
+                            v = r.get("ngram_full_ns")
+                            return (float(v) / 1e6, 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
+                        if sname == "e23b_ngram_full_n4c4":
+                            v = r.get("ngram_4x4_ns")
+                            return (float(v) / 1e6, 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
+                        if sname.startswith("e23c_prompt_only"):
+                            v = r.get("prompt_only_ns")
+                            return (float(v) / 1e6, 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
+                        if sname.startswith("e24_primary_"):
+                            v = r.get("engram_lookup_ns")
+                            u = r.get("index_update_ns", 0)
+                            return (float(v) / 1e6, float(u) / 1e6 if u is not None else 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
+                        if list(orders_alt) == list(orders_primary):
+                            v = r.get("engram_lookup_ns")
+                            u = r.get("index_update_ns", 0)
+                            return (float(v) / 1e6, float(u) / 1e6 if u is not None else 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
+                        return (None, None, "unmeasured_alt_orders")
+                    if agg_lookup_ns == 0:
+                        return (0.0, 0.0, None)
+                    return (None, None, "unmeasured_aggregate_only")
+
+                r_emitted_opt = int(r["emitted_new"]) if r.get("emitted_new") is not None else None
+                r_rem_opt = int(r["rem_out"]) if r.get("rem_out") is not None else None
                 for sname, prop, cd_skip in [
                     ("e23b_ngram_full_uncond", p_ng, False),
                     ("e23b_ngram_full_n4c4", p_ng4, False),
@@ -883,9 +1026,15 @@ def replay_trace_dir(
                     ("e24_alt_top1_cd", alt_top3_cd[0] if alt_top3_cd else None, alt_cd_skip),
                     ("e24_alt_oracle3", pick_oracle(alt_top3_nocd), False),
                 ]:
-                    vms, _meas = lookup_verify_ms(cost_table, prop.len, kv_len=pos) if (prop and prop.hit) else (None, False)
-                    overall[sname].add_round(case_id, pos, prop, gt_after, df2_acc, df2_ms, lookup_ms, vms, cd_skip)
-                    by_case[case_id][sname].add_round(case_id, pos, prop, gt_after, df2_acc, df2_ms, lookup_ms, vms, cd_skip)
+                    l_ms, u_ms, u_rsn = _strategy_overhead(sname)
+                    vms, _meas = lookup_verify_ms(cost_table, prop.len, quant=trace_quant,
+                                                  layout=trace_layout, kv_len=pos) if (prop and prop.hit) else (None, False)
+                    overall[sname].add_round(case_id, pos, prop, gt_after, df2_acc, df2_ms, l_ms, vms, cd_skip,
+                                             df2_emitted=r_emitted_opt, rem_out=r_rem_opt, update_ms=u_ms,
+                                             lookup_unmeasured_reason=u_rsn)
+                    by_case[case_id][sname].add_round(case_id, pos, prop, gt_after, df2_acc, df2_ms, l_ms, vms, cd_skip,
+                                                      df2_emitted=r_emitted_opt, rem_out=r_rem_opt, update_ms=u_ms,
+                                                      lookup_unmeasured_reason=u_rsn)
                 total_rounds += 1
     finally:
         if proc is not None:
@@ -915,12 +1064,30 @@ def replay_trace_dir(
             out[ora]["oracle_gap_vs_top1_lcp"] = (ml3 - ml1) if (ml1 is not None and ml3 is not None) else None
         return out
 
+    engram_checked = (list(orders_primary) == [4, 8, 16, 32] and use_cpp)
+    expected_total_rounds = sum(len(v) for v in rounds_by_req.values())
     shadow_status = "unverified"
     if check_cpp_shadow:
         if structural_errors or shadow_checks["mismatches"] > 0 or shadow_checks["checked_rounds"] == 0:
             shadow_status = "failed"
+        elif shadow_checks["checked_rounds"] != expected_total_rounds or any(v > 0 for v in shadow_checks["excluded_reasons"].values()):
+            shadow_status = "incomplete"
+        elif not engram_checked:
+            shadow_status = "partial"
         else:
             shadow_status = "verified"
+    per_method_status = {}
+    for fn in ("ngram_full", "ngram_4x4", "prompt_only", "engram_top3"):
+        if not check_cpp_shadow:
+            per_method_status[fn] = "unverified"
+        elif fn == "engram_top3" and not engram_checked:
+            per_method_status[fn] = "unverified_non_default_orders_or_python"
+        elif shadow_checks["by_field"].get(fn, 0) > 0:
+            per_method_status[fn] = "failed"
+        elif shadow_status == "incomplete" or shadow_checks["checked_rounds"] == 0:
+            per_method_status[fn] = "incomplete"
+        else:
+            per_method_status[fn] = "verified"
 
     return {
         "schema_version": "w5b.replay.v2",
@@ -948,9 +1115,11 @@ def replay_trace_dir(
         },
         "cpp_shadow_crosscheck": {
             "status": shadow_status,
+            "total_rounds": expected_total_rounds,
             "eligible_rounds": shadow_checks["eligible_rounds"],
             "checked_rounds": shadow_checks["checked_rounds"],
             "mismatches": shadow_checks["mismatches"],
+            "per_method_status": per_method_status,
             "by_field": dict(shadow_checks["by_field"]),
             "excluded_reasons": dict(shadow_checks["excluded_reasons"]),
             "samples": shadow_checks["samples"],
