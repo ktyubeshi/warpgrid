@@ -70,9 +70,11 @@ def read(path):
 
 def compare(path, reference, variant, expected, widths=None):
     startup, trials, rows = read(path)
-    ref, controls, _ = read(reference)
+    ref, controls, ref_rows = read(reference)
     require(ref["variant"] == "off" and ref["flags"]["w8_route_eff"] == "off"
             and startup["variant"] == variant, "variant")
+    for key in ("model_fingerprint", "assistant_fingerprint", "binary_sha256"):
+        require(ref[key] == startup[key], f"different {key}")
     flags = startup["flags"]
     require(flags["w8_route_req"] == flags["w8_route_eff"] == variant,
             "unsupported route: " + flags["w8_route_reason"])
@@ -81,6 +83,9 @@ def compare(path, reference, variant, expected, widths=None):
     for trial in trials:
         idx = trial["trial_idx"]
         control = by_id[idx]
+        ref_group = [r for r in ref_rows if r.get("trial_idx") == idx]
+        ref_diag, = [r for r in ref_group if r["type"] == "diag"]
+        audit([r for r in ref_group if r["type"] == "spec_round"], ref_diag, control, "off", "df2")
         require(control["spec_rounds"] > 0 and control["variant"] == "off"
                 and trial["variant"] == variant, "reference must use DF2")
         for key in ("case_id", "prompt_sha256", "prompt_tokens", "chunk", "slots",
