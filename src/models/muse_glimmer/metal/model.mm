@@ -4700,6 +4700,9 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&ep length:sizeof(ep) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+#ifdef WARPGRID_MG_PARITY_PROBE
+                parity_capture(enc, -1, "embedding", d_hidden, D);
+#endif
                 MgRmsNormParams rp0{T, D, cfg.rms_norm_eps, 1u, 1u};
                 [enc setComputePipelineState:p_rms];
                 [enc setBuffer:d_hidden offset:0 atIndex:0];
@@ -4715,15 +4718,34 @@ struct MuseGlimmerModel::Impl {
                         encode_last_layer_kv_stop(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, Qdim, KVdim, D);
                         break;
                     }
+#ifdef WARPGRID_MG_PARITY_PROBE
+                    parity_capture(enc, l, "norm", d_norm, D);
+#endif
                     encode_qkvg(enc, T, lw, Qdim, KVdim, D);
+#ifdef WARPGRID_MG_PARITY_PROBE
+                    parity_capture(enc, l, "q", d_q, Qdim);
+                    parity_capture(enc, l, "k", d_k, KVdim);
+                    parity_capture(enc, l, "v", d_v, KVdim);
+                    parity_capture(enc, l, "gate", d_gate, Qdim);
+#endif
                     encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
+#ifdef WARPGRID_MG_PARITY_PROBE
+                    parity_capture(enc, l, "attention", d_attn_out, Qdim);
+#endif
                     DeferredSplitK def_o;
                     encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o);
                     encode_post_norm_epilogue(enc, cfg, T, D, def_o,
                                               lw.post_attention_layernorm, true, 1u,
                                               lw.pre_feedforward_layernorm, false, 0u);
 
+#ifdef WARPGRID_MG_PARITY_PROBE
+                    parity_capture(enc, l, "post_attention", d_hidden, D);
+                    parity_capture(enc, l, "mlp_input", d_norm, D);
+#endif
                     encode_gate_up(enc, T, lw, I, D);
+#ifdef WARPGRID_MG_PARITY_PROBE
+                    parity_capture(enc, l, "swiglu", d_mlp_act, I);
+#endif
                     DeferredSplitK def_d;
                     encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out,
                                   LinearCaller::TargetMlpDn, lw.mlp_down_bf16, &def_d);
@@ -4766,6 +4788,9 @@ struct MuseGlimmerModel::Impl {
                         }
                     }
 
+#ifdef WARPGRID_MG_PARITY_PROBE
+                    parity_capture(enc, l, "output", d_hidden, D);
+#endif
                     if (df2_loaded && b_aux_taps != nil) {
                         for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
                             if (df2_target_layer_ids[ti] - 1 == l) {

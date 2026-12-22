@@ -39,3 +39,4 @@ tools/mg_lookup_replay
 assets/demo-x/
 assets/qwen4-4way-demo.mov
 __pycache__/
+tools/mg_wave15
