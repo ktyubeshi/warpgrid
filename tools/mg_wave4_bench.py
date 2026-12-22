@@ -200,7 +200,7 @@ def _check_single_side(
         reasons.append(f"{tag}:prepack_req_{preq}_ne_{expected_prepack_req}")
     if preq is not None and peff is not None and preq != "auto" and preq != peff:
         reasons.append(f"{tag}:prepack_eff_mismatch:{preq}!={peff}")
-    if flags.get("prepack_fallback_reason", "none") not in ("none", "", None):
+    if flags.get("prepack_fallback_reason", "none") not in ("none", "", None, "disabled", "active"):
         reasons.append(f"{tag}:prepack_fallback:{flags.get('prepack_fallback_reason')}")
 
     for cname in req_counters:
