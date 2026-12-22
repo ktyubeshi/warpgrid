@@ -7601,6 +7601,60 @@ void MuseGlimmerModel::draft_tokens_batch(
     }
 }
 
+std::string MuseGlimmerModel::df2_shadow_json(
+    int32_t anchor, int nd, const int32_t* drafts,
+    const std::function<bool(int32_t)>& stop) const {
+#pragma clang fp contract(off)
+    if (!impl_->df2_loaded || !drafts || nd < 1 || nd >= impl_->df2_block ||
+        nd > 15 || anchor < 0 || anchor >= cfg.vocab_size)
+        throw std::runtime_error("invalid DF2 shadow round");
+    const auto* ids = static_cast<const int32_t*>(impl_->df2_top_i.contents);
+    const auto* logits = static_cast<const float*>(impl_->df2_top_v.contents);
+    const auto* hidden = static_cast<const uint16_t*>(impl_->df2_h_sel.contents);
+    const auto* pred = static_cast<const uint16_t*>(impl_->df2_sel_pred_cb.contents);
+    const auto* succ = static_cast<const uint16_t*>(impl_->df2_sel_succ_cb.contents);
+    const size_t rank = impl_->df2_sel_rank;
+    std::ostringstream out;
+    out.precision(9);
+    out << ",\"anchor\":" << anchor << ",\"drafts\":[";
+    for (int d = 0; d < nd; ++d) out << (d ? "," : "") << drafts[d];
+    out << "],\"stop_ids\":[";
+    bool first = true;
+    for (int i = 0; i < nd * 16; ++i) {
+        if (ids[i] < 0 || ids[i] >= cfg.vocab_size)
+            throw std::runtime_error("invalid DF2 Top16 token");
+        if (stop(ids[i])) {
+            out << (first ? "" : ",") << ids[i];
+            first = false;
+        }
+    }
+    out << "],\"levels\":[";
+    for (int d = 0; d < nd; ++d) {
+        out << (d ? "," : "") << "{\"ids\":[";
+        for (int j = 0; j < 16; ++j) out << (j ? "," : "") << ids[d * 16 + j];
+        out << "],\"scores\":[";
+        for (int p = 0; p < (d ? 16 : 1); ++p) {
+            const int parent = d ? ids[(d - 1) * 16 + p] : anchor;
+            out << (p ? "," : "") << "[";
+            for (int j = 0; j < 16; ++j) {
+                const int i = d * 16 + j;
+                float corr = 0;
+                for (size_t r = 0; r < rank; ++r) {
+                    float v = mg_bf16_bits_to_f32(pred[parent * rank + r]) *
+                              mg_bf16_bits_to_f32(hidden[d * rank + r]);
+                    corr += v * mg_bf16_bits_to_f32(succ[ids[i] * rank + r]);
+                }
+                const float score = logits[i] + corr;
+                if (!std::isfinite(score)) throw std::runtime_error("nonfinite DF2 score");
+                out << (j ? "," : "") << score;
+            }
+            out << "]";
+        }
+        out << "]}";
+    }
+    return out.str() + "]";
+}
+
 bool MuseGlimmerModel::draft_and_verify_greedy_round(
     int32_t anchor_tok, int start_pos, int k,
     int32_t* h_out_drafts, int32_t* h_out_verify, int slot_id) {

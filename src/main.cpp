@@ -3685,6 +3685,12 @@ int main(int argc, char** argv) {
                         wg_write_int32_array_json(os, p.tokens.data(), (size_t)std::max(0, p.len));
                         os << "}";
                     };
+                    const char* tree_mode = std::getenv("WARPGRID_MG_W14_TREE");
+                    const bool tree_shadow = tree_mode && std::string(tree_mode) == "shadow";
+                    if (tree_mode && *tree_mode && !tree_shadow && std::string(tree_mode) != "off")
+                        throw std::runtime_error("W14_TREE supports only off or shadow");
+                    if (tree_shadow && (!jf.is_open() || !has_spec_loop))
+                        throw std::runtime_error("DF2 shadow requires --bench-jsonl and speculation");
                     auto run_one_gen = [&](bool log_trial, int trial_idx, int pid) {
                         mgmodel.reset_cache(0);
                         mgmodel.spec_seed_history(0, nullptr, 0, true);
@@ -3982,6 +3988,15 @@ int main(int argc, char** argv) {
                                             if (e22_enabled) {
                                                 r_chained_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tr_c - te0).count();
                                             }
+                                            if (tree_shadow && log_trial) {
+                                                jf << "{\"type\":\"tree_shadow\",\"trial_idx\":" << trial_idx
+                                                   << ",\"round_idx\":" << rounds.size() << ",\"pos\":" << pos
+                                                   << ",\"offset\":" << gen_ids.size()
+                                                   << ",\"remaining\":" << bench_tokens - (int)gen_ids.size()
+                                                   << mgmodel.df2_shadow_json(round_anchor, nd, drafts.data(),
+                                                        [&](int32_t id) { return tok.is_stop_token(id); })
+                                                   << "}\n";
+                                            }
                                             r_source = "df2_chained";
                                         } else {
                                             mgmodel.set_inflight_hook(nullptr);
@@ -4185,6 +4200,11 @@ int main(int argc, char** argv) {
                         }
                         auto td1 = std::chrono::steady_clock::now();
                         if (!log_trial) return;
+                        if (tree_shadow) {
+                            jf << "{\"type\":\"tree_truth\",\"trial_idx\":" << trial_idx << ",\"ids\":";
+                            wg_write_int32_array_json(jf, gen_ids.data(), gen_ids.size());
+                            jf << "}\n";
+                        }
                         mgmodel.flush_pending_dspark_commit();
                         auto td_flush = std::chrono::steady_clock::now();
                         auto req_t1 = td_flush;
