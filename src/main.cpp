@@ -4254,8 +4254,10 @@ int main(int argc, char** argv) {
                             emit_diag_jsonl(jf, eff_run_id, pid, case_id_s, trial_idx, diag,
                                             has_spec_loop ? (eff_cfg_k + 1) : 1, pos,
                                             w8_route.active() ? &w8_route.stats() : nullptr);
+                            size_t round_idx = 0;
                             for (const auto& rr : rounds) {
                                 jf << "{\"type\":\"spec_round\""
+                                   << ",\"round_idx\":" << round_idx++
                                    << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
                                    << ",\"pair_id\":" << pid
                                    << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
