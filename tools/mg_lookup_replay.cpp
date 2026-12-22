@@ -1,5 +1,6 @@
 #include "json.hpp"
 #include "models/muse_glimmer/spec_lookup.hpp"
+#include "models/muse_glimmer/suffix_drafter.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -61,6 +62,24 @@ static void write_prop(std::ostream& os, const ink::MgLookupProposal& p) {
     os << '}';
 }
 
+static void write_suffix_prop(std::ostream& os, const ink::MgSuffixProposal& p) {
+    os << "{\"hit\":" << (p.hit ? "true" : "false")
+       << ",\"source\":\"suffix\""
+       << ",\"matched_n\":" << p.matched_n
+       << ",\"key_start\":" << p.key_start
+       << ",\"cont_pos\":" << p.cont_pos
+       << ",\"avail\":" << p.cont_len
+       << ",\"len\":" << p.draft_tokens.size()
+       << ",\"recommended_w\":" << p.recommended_w
+       << ",\"tentative_cursor\":" << p.tentative_cursor
+       << ",\"from_cursor\":" << (p.from_cursor ? "true" : "false")
+       << ",\"from_gen\":" << (p.from_gen ? "true" : "false")
+       << ",\"origin\":\"" << (p.from_gen ? "generated" : "prompt") << "\""
+       << ",\"tokens\":";
+    write_i32_arr(os, p.draft_tokens.data(), p.draft_tokens.size());
+    os << '}';
+}
+
 static int lcp_len(const ink::MgLookupProposal& p, const std::vector<int32_t>& gt) {
     if (!p.hit || p.len <= 0) return -1;
     const size_t lim = std::min((size_t)p.len, gt.size());
@@ -106,6 +125,8 @@ int main() {
             const int cd_strikes = req.contains("cooldown_strikes") ? req["cooldown_strikes"].as_int(2) : 2;
             const int cd_tokens = req.contains("cooldown_tokens") ? req["cooldown_tokens"].as_int(16) : 16;
             const bool eval_ngrams = !req.contains("eval_ngrams") || req["eval_ngrams"].as_bool(true);
+            const bool eval_suffix = req.contains("eval_suffix") && req["eval_suffix"].as_bool(false);
+            const int suffix_max_w = req.contains("suffix_max_w") ? req["suffix_max_w"].as_int(std::min(64, max_k + 1)) : std::min(64, max_k + 1);
 
             const std::vector<int32_t> prompt_ids = read_i32_vec(req["prompt_ids"]);
             const int64_t prompt_len = (int64_t)prompt_ids.size();
@@ -130,6 +151,15 @@ int main() {
             auto tb1 = std::chrono::steady_clock::now();
             const int64_t build_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tb1 - tb0).count();
             idx_cd.build_from_prompt(prompt_ids.data(), (int)prompt_ids.size());
+
+            ink::MgSuffixDrafter suf;
+            if (eval_suffix) {
+                ink::MgSuffixConfig scfg;
+                scfg.upstream_compat = true;
+                scfg.max_width = std::clamp(suffix_max_w, 2, 64);
+                suf.configure(scfg);
+                suf.reset(prompt_ids);
+            }
 
             std::vector<int32_t> hist = prompt_ids;
 
@@ -180,6 +210,14 @@ int main() {
                         p_pr = ink::mg_lookup_prompt_only(hist, prompt_len, anchor, cur_k, 2, 4, 1);
                         p_pr4 = ink::mg_lookup_prompt_only(hist, prompt_len, anchor, cur_k, 4, 4, 4);
                     }
+                    ink::MgSuffixProposal p_suf;
+                    int64_t suffix_lookup_ns = -1;
+                    if (eval_suffix) {
+                        auto ts0 = std::chrono::steady_clock::now();
+                        p_suf = suf.peek_before_anchor(anchor, suffix_max_w);
+                        auto ts1 = std::chrono::steady_clock::now();
+                        suffix_lookup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ts1 - ts0).count();
+                    }
 
                     auto tu0 = std::chrono::steady_clock::now();
                     for (int32_t tok : committed) {
@@ -196,6 +234,9 @@ int main() {
                     }
                     if (n_cd > 0 && cd_lcp >= 0) {
                         idx_cd.record_outcome(p_cd[0], cd_lcp, pos + (int64_t)committed.size());
+                    }
+                    if (eval_suffix) {
+                        suf.commit_warpgrid((int)committed.size(), committed.data(), false, 0, -1);
                     }
 
                     if (!first_r) os << ',';
@@ -222,6 +263,10 @@ int main() {
                         os << ",\"ngram_4x4\":"; write_prop(os, p_ng4);
                         os << ",\"prompt_only\":"; write_prop(os, p_pr);
                         os << ",\"prompt_only_4x4\":"; write_prop(os, p_pr4);
+                    }
+                    if (eval_suffix) {
+                        os << ",\"suffix_lookup_ns\":" << suffix_lookup_ns;
+                        os << ",\"suffix\":"; write_suffix_prop(os, p_suf);
                     }
                     os << '}';
                 }

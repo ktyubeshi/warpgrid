@@ -127,6 +127,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/spec_lookup.hpp"
+#include "models/muse_glimmer/suffix_drafter.hpp"
 #include "models/muse_glimmer/weight_pack.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/ergo/hicache.hpp"
@@ -28782,6 +28783,243 @@ int main(int argc, char** argv) {
         EXPECT_EQ(gate.min_support, 3);
         EXPECT_EQ(gate.min_cand_len, 5);
         EXPECT_TRUE(gate.prompt_only);
+    });
+    run_test("muse_glimmer_wave8_e43_suffix_parity", []() {
+        // Minimal upstream-compatible reference copy for differential parity tests.
+        // Portions adapted from Niko1221/Strata v0.2.38
+        // engine/src/glimmer/glimmer_suffix.hpp
+        // Upstream commit 91eb3c22e7e3986030e2304a5d6c77d7672c3494
+        // Copyright (c) 2026 Niko1221 and the Strata contributors
+        // MIT License. See LICENSES/Strata-MIT.txt.
+        struct RefPeek {
+            std::vector<int32_t> draft_tokens;
+            int draft_len = 0, matched_ctx_len = 0, tentative_cursor = -1, width = 0;
+            bool from_cursor = false, from_gen = false;
+            bool has_draft() const { return draft_len >= 1 && (int)draft_tokens.size() == draft_len; }
+            bool can_wide32() const { return (matched_ctx_len >= 4 && draft_len >= 20) || ((from_cursor || matched_ctx_len >= 5) && draft_len >= 14); }
+            bool can_wide64() const { return (matched_ctx_len >= 4 && draft_len >= 40) || ((from_cursor || matched_ctx_len >= 5) && draft_len >= 28); }
+        };
+        struct RefSuffix {
+            std::vector<int32_t> hist;
+            std::unordered_map<uint64_t, std::vector<int>> p4, g4, g3;
+            int gen_start = 0, cursor_pos = -1, cooldown = 0;
+            bool cursor_locked = false;
+            static uint64_t k3(int32_t a, int32_t b, int32_t c) {
+                uint64_t h = ((uint64_t)(uint32_t)a * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)(uint32_t)b * 0xbf58476d1ce4e5b9ULL);
+                h = (h * 0x94d049bb133111ebULL) ^ (uint64_t)(uint32_t)c;
+                return h ^ (h >> 32);
+            }
+            static uint64_t k4(int32_t a, int32_t b, int32_t c, int32_t d) {
+                uint64_t h = ((uint64_t)(uint32_t)a * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)(uint32_t)b * 0xbf58476d1ce4e5b9ULL);
+                h = (h * 0x94d049bb133111ebULL) ^ (uint64_t)(uint32_t)c;
+                h = (h * 0x9e3779b97f4a7c15ULL) ^ (uint64_t)(uint32_t)d;
+                return h ^ (h >> 32);
+            }
+            static int aw(int avail, int max_w) {
+                int lim = std::min(std::min(avail, max_w), 64);
+                for (int w : {64, 32, 16, 8, 4, 2, 1}) if (lim >= w) return w;
+                return 0;
+            }
+            void push(int32_t t, bool is_gen) {
+                int pos = (int)hist.size();
+                hist.push_back(t);
+                if (pos >= 3) {
+                    auto& v = is_gen ? g4[k4(hist[pos - 3], hist[pos - 2], hist[pos - 1], hist[pos])]
+                                     : p4[k4(hist[pos - 3], hist[pos - 2], hist[pos - 1], hist[pos])];
+                    if ((int)v.size() >= 16) v.erase(v.begin());
+                    v.push_back(pos);
+                }
+                if (is_gen && pos >= 2 && pos >= gen_start + 2) {
+                    auto& v3 = g3[k3(hist[pos - 2], hist[pos - 1], hist[pos])];
+                    if ((int)v3.size() >= 12) v3.erase(v3.begin());
+                    v3.push_back(pos);
+                }
+            }
+            void reset(const std::vector<int32_t>& prompt, int32_t first_tok) {
+                hist.clear(); p4.clear(); g4.clear(); g3.clear();
+                gen_start = (int)prompt.size(); cursor_pos = -1; cursor_locked = false; cooldown = 0;
+                for (int32_t t : prompt) push(t, false);
+                push(first_tok, true);
+            }
+            void note_outcome(int acc) { cooldown = (acc >= 1) ? 0 : 2; }
+            void tick_df2() { if (cooldown > 0) --cooldown; }
+            void commit(int n, const int32_t* ids, int next_cur) {
+                for (int i = 0; i < n; ++i) push(ids[i], true);
+                int sz = (int)hist.size();
+                if (next_cur >= 0 && next_cur < sz - 1 && hist[next_cur] == hist[sz - 1]) {
+                    cursor_pos = next_cur; cursor_locked = true;
+                } else {
+                    cursor_pos = -1; cursor_locked = false;
+                }
+            }
+            void scan(const std::vector<int>& occs, int n, int min_m, int min_c, int cap_d, bool is_g,
+                      int& be, int& bl, int& bc, int& bs, bool& bg) const {
+                for (int i = (int)occs.size() - 1; i >= 0; --i) {
+                    int ep = occs[i];
+                    if (ep >= n - 1) continue;
+                    int av = (n - 1) - ep;
+                    if (av < min_c) continue;
+                    int ml = 0;
+                    while (ml < 64 && ep - ml >= 0 && n - 1 - ml >= 0 && hist[ep - ml] == hist[n - 1 - ml]) ++ml;
+                    if (ml < min_m) continue;
+                    int sc = ml * 256 + (is_g ? 128 : 0) + std::min(av, cap_d);
+                    if (sc > bs) { bs = sc; bl = ml; be = ep; bc = av; bg = is_g; }
+                }
+            }
+            RefPeek peek_result(int max_w = 64) const {
+                RefPeek r;
+                int n = (int)hist.size();
+                if (n < 4 || max_w < 2) return r;
+                int be = -1, bl = 0, bc = 0; bool fc = false, fg = false;
+                if (cursor_locked && cursor_pos >= 0 && cursor_pos < n - 1 && hist[cursor_pos] == hist[n - 1]) {
+                    int av = (n - 1) - cursor_pos;
+                    if (av >= 1) {
+                        int ml = 0;
+                        while (ml < 64 && cursor_pos - ml >= 0 && n - 1 - ml >= 0 && hist[cursor_pos - ml] == hist[n - 1 - ml]) ++ml;
+                        be = cursor_pos; bl = std::max(ml, 4); bc = av; fc = true; fg = (cursor_pos >= gen_start);
+                    }
+                }
+                int cap_d = std::min(std::max(0, max_w - 1), 63);
+                if (be < 0) {
+                    int bs = -1;
+                    if (n >= 5) {
+                        uint64_t key = k4(hist[n - 4], hist[n - 3], hist[n - 2], hist[n - 1]);
+                        if (auto it = g4.find(key); it != g4.end()) scan(it->second, n, 4, 4, cap_d, true, be, bl, bc, bs, fg);
+                        if (auto it = p4.find(key); it != p4.end()) scan(it->second, n, 4, 4, cap_d, false, be, bl, bc, bs, fg);
+                    }
+                    if (be < 0 && cooldown == 0 && (n - gen_start) >= 8 && n >= 4) {
+                        uint64_t key = k3(hist[n - 3], hist[n - 2], hist[n - 1]);
+                        if (auto it = g3.find(key); it != g3.end()) scan(it->second, n, 3, 7, cap_d, true, be, bl, bc, bs, fg);
+                    }
+                    if (be < 0 || (cooldown > 0 && bl < 5)) return r;
+                }
+                int dl = std::min(bc, cap_d);
+                if (dl < 1) return r;
+                r.matched_ctx_len = bl; r.draft_len = dl; r.tentative_cursor = be;
+                r.from_cursor = fc; r.from_gen = fg;
+                r.width = (r.can_wide64() && max_w >= 64) ? 64 : ((r.can_wide32() && max_w >= 32) ? 32 : aw(1 + dl, max_w));
+                for (int i = 0; i < dl; ++i) r.draft_tokens.push_back(hist[be + 1 + i]);
+                return r;
+            }
+        };
+
+        auto check_eq = [&](const RefPeek& ref, const ink::MgSuffixProposal& got, const char* tag) {
+            if (ref.has_draft() != got.has_draft()) {
+                fprintf(stderr, "suffix parity hit mismatch [%s]: ref=%d got=%d\n", tag, (int)ref.has_draft(), (int)got.has_draft());
+                EXPECT_TRUE(false);
+            }
+            if (!ref.has_draft()) return;
+            EXPECT_TRUE(ref.draft_tokens == got.draft_tokens);
+            EXPECT_EQ(ref.matched_ctx_len, got.matched_n);
+            EXPECT_EQ(ref.tentative_cursor, got.tentative_cursor);
+            EXPECT_EQ(ref.width, got.recommended_w);
+            EXPECT_EQ(ref.from_cursor, got.from_cursor);
+            EXPECT_EQ(ref.from_gen, got.from_gen);
+        };
+
+        // Helper: drive both Strata RefSuffix and WarpGrid MgSuffixDrafter over identical rounds.
+        auto run_trace = [&](const char* tag, const std::vector<int32_t>& prompt, int32_t first_tok,
+                             const std::vector<std::pair<std::vector<int32_t>, int>>& steps, int max_w = 64) {
+            RefSuffix ref; ref.reset(prompt, first_tok);
+            ink::MgSuffixDrafter got; got.reset(prompt);
+            int32_t cur_anchor = first_tok;
+            for (const auto& [step_toks, acc_mode] : steps) {
+                // step_toks = newly emitted tokens after cur_anchor; last element is next anchor.
+                RefPeek rp = ref.peek_result(max_w);
+                ink::MgSuffixProposal gp = got.peek_before_anchor(cur_anchor, max_w);
+                check_eq(rp, gp, tag);
+                const size_t hsz_before = got.history_size();
+                // Peek must be strictly read-only.
+                ink::MgSuffixProposal gp2 = got.peek_before_anchor(cur_anchor, max_w);
+                check_eq(rp, gp2, tag);
+                EXPECT_EQ(got.history_size(), hsz_before);
+
+                std::vector<int32_t> wg_commit;
+                wg_commit.push_back(cur_anchor);
+                for (size_t i = 0; i + 1 < step_toks.size(); ++i) wg_commit.push_back(step_toks[i]);
+                const int32_t next_anchor = step_toks.back();
+                const int commit_n = (int)step_toks.size();
+                int next_cur = (acc_mode > 0 && rp.has_draft() && rp.tentative_cursor >= 0)
+                    ? (rp.tentative_cursor + commit_n) : -1;
+                ref.commit(commit_n, step_toks.data(), next_cur);
+                got.commit_warpgrid((int)wg_commit.size(), wg_commit.data(), true, next_anchor, next_cur);
+                if (acc_mode == 0) ref.note_outcome(0), got.note_suffix_outcome(0);
+                else if (acc_mode > 0) ref.note_outcome(acc_mode), got.note_suffix_outcome(acc_mode);
+                else ref.tick_df2(), got.tick_dflash_round();
+                cur_anchor = next_anchor;
+            }
+        };
+
+        // 1) Short history (n < 4, n == 4, n == 5)
+        run_trace("short1", {1, 2}, 3, {{{4}, -1}, {{5}, -1}});
+        run_trace("short2", {1, 2, 3}, 4, {{{5}, -1}});
+        // 2) All-identical tokens + 11) first-anchor non-duplication
+        run_trace("all_same", {7, 7, 7, 7, 7, 7, 7, 7}, 7,
+                  {{{7, 7, 7, 7}, 3}, {{7, 7, 7, 7}, 3}, {{7, 9}, 0}, {{7}, -1}});
+        // 3) Punctuation / periodic 4-token loop ([1,2,3,4,1,2,3] + anchor 4)
+        run_trace("periodic4", {1, 2, 3, 4, 1, 2, 3}, 4,
+                  {{{1, 2, 3, 4}, 3}, {{1, 2, 3, 4}, 3}});
+        // 4) & 5) JSON value-only edit: 4-gram miss -> Table B 3-gram (blocked if gen<8, allowed if gen>=8)
+        run_trace("json_3gram", {10, 11, 12, 13}, 20,
+                  {{{21}, -1}, {{22}, -1}, {{23}, -1}, {{24}, -1}, {{25}, -1}, {{26}, -1},
+                   {{27}, -1}, {{28}, -1}, {{29}, -1}, {{30}, -1}, {{99}, -1}, {{21}, -1}, {{22}, -1}, {{23}, -1}});
+        // 6) & 7) Prompt vs Generated tie-break & prompt/gen boundary crossing
+        run_trace("tie_gen_vs_prompt",
+                  {1, 2, 3, 4, 50, 51, 52, 53, 54}, 60,
+                  {{{1, 2, 3, 4}, -1}, {{70, 71, 72, 73, 74}, -1}, {{1, 2, 3}, -1}, {{4}, 1}});
+        // 8) >= 17 occurrences of the same 4-gram (oldest evicted at cap 16)
+        {
+            std::vector<int32_t> pr;
+            for (int r = 0; r < 20; ++r) { pr.push_back(1); pr.push_back(2); pr.push_back(3); pr.push_back(4); pr.push_back(100 + r); }
+            pr.push_back(1); pr.push_back(2); pr.push_back(3);
+            run_trace("occ17", pr, 4, {{{119, 1, 2, 3}, 1}});
+        }
+        // 9) & 10) Cursor continuation, cooldown=2 decay, >4-gram bypass during cooldown, mismatch unlock
+        run_trace("cursor_cooldown",
+                  {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3}, 4,
+                  {{{5, 6, 7, 8}, 3}, {{9, 10, 11, 12}, 3}, {{99}, 0},
+                   {{1, 2, 3}, -1}, {{4}, -1}, {{5}, -1}, {{6}, 1}});
+        // 12) Multi-slot independence & reset
+        {
+            ink::MgSuffixDrafter s0, s1;
+            s0.reset({1, 2, 3, 4, 5, 6, 7, 8});
+            s1.reset({9, 9, 8, 8, 7, 7});
+            EXPECT_TRUE(s0.history_size() == 8u && s1.history_size() == 6u);
+            s0.reset({});
+            EXPECT_TRUE(s0.history_size() == 0u && s1.history_size() == 6u);
+        }
+        // 13) snapshot() / restore_snapshot() equivalence
+        {
+            ink::MgSuffixDrafter a;
+            a.reset({1, 2, 3, 4, 10, 11, 12, 13, 1, 2, 3});
+            auto snap = a.snapshot();
+            auto p1 = a.peek_before_anchor(4, 16);
+            int32_t c[3] = {4, 10, 11};
+            a.commit_warpgrid(3, c, true, 12, 5);
+            a.restore_snapshot(snap);
+            auto p2 = a.peek_before_anchor(4, 16);
+            EXPECT_TRUE(p1.has_draft() && p2.has_draft());
+            EXPECT_TRUE(p1.draft_tokens == p2.draft_tokens);
+            EXPECT_EQ(p1.tentative_cursor, p2.tentative_cursor);
+            EXPECT_TRUE(a.history_epoch() > snap.history_epoch);
+        }
+        // 14) Forced hash collisions reject false matches + bounded key eviction
+        {
+            ink::MgSuffixConfig hcfg;
+            hcfg.upstream_compat = false;
+            hcfg.max_keys_per_table = 2;
+            hcfg.hash4_override = [](int32_t, int32_t, int32_t, int32_t) -> uint64_t { return 42ULL; };
+            hcfg.hash3_override = [](int32_t, int32_t, int32_t) -> uint64_t { return 7ULL; };
+            ink::MgSuffixDrafter d(hcfg);
+            d.reset({1, 2, 3, 4, 99, 98, 97, 96, 5, 6, 7});
+            // Query (5,6,7,8) collides with (1,2,3,4) & (99,98,97,96) -> MUST NOT match!
+            EXPECT_TRUE(!d.peek_before_anchor(8, 8).has_draft());
+            hcfg.hash4_override = nullptr;
+            hcfg.hash3_override = nullptr;
+            ink::MgSuffixDrafter db(hcfg);
+            db.reset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+            EXPECT_TRUE(db.evictions() > 0u);
+        }
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

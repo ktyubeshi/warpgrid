@@ -905,6 +905,7 @@ def replay_trace_dir(
             "e24_primary_oracle3": StrategyStats("e24_primary_oracle3", True, max_k),
             "e24_alt_top1_cd": StrategyStats("e24_alt_top1_cd", False, max_k),
             "e24_alt_oracle3": StrategyStats("e24_alt_oracle3", True, max_k),
+            "e43_suffix_drafter": StrategyStats("e43_suffix_drafter", False, max_k),
         }
 
     overall = make_suite()
@@ -1037,6 +1038,7 @@ def replay_trace_dir(
                     "request_id": req_id, "orders": list(orders_primary), "max_k": max_k,
                     "ring_capacity": ring_capacity, "max_index_bytes": max_index_bytes,
                     "cooldown_strikes": 2, "cooldown_tokens": 16, "eval_ngrams": True,
+                    "eval_suffix": True, "suffix_max_w": min(64, max_k + 1),
                     "prompt_ids": prompt_ids, "rounds": helper_rounds,
                 })
                 alt_resp = call_helper({
@@ -1090,6 +1092,8 @@ def replay_trace_dir(
                     alt_top3_nocd = [proposal_from_dict(x) for x in ar.get("top3_nocd", [])]
                     alt_top3_cd = [proposal_from_dict(x) for x in ar.get("top3_cd", [])]
                     alt_cd_skip = bool(ar.get("cooldown_skipped", False))
+                    p_suf = proposal_from_dict(pr.get("suffix"))
+                    suf_lookup_ns = pr.get("suffix_lookup_ns")
                     engram_stats["lookup_ns_all"].append(int(pr.get("lookup_ns", 0)))
                     engram_stats["update_ns_all"].append(int(pr.get("update_ns", 0)))
                     if engram_stats["evictions_before_first_round"] is None:
@@ -1105,6 +1109,8 @@ def replay_trace_dir(
                     alt_top3_nocd = eng_alt.lookup_top3(anchor, cur_k, 3, skip_cooldown=False)
                     alt_top3_cd = eng_alt.lookup_top3(anchor, cur_k, 3, skip_cooldown=True)
                     alt_cd_skip = bool(alt_top3_nocd) and not bool(alt_top3_cd)
+                    p_suf = Proposal()
+                    suf_lookup_ns = None
                     ct = helper_rounds[ridx]["committed_tokens"]
                     for tok in ct:
                         hist_py.append(tok)
@@ -1214,6 +1220,13 @@ def replay_trace_dir(
                         v = r.get("prompt_only_ns")
                         if v is not None:
                             return (float(v) / 1e6, 0.0, None)
+                    elif sname == "e43_suffix_drafter":
+                        sv = r.get("suffix_lookup_ns")
+                        if sv is not None:
+                            return (float(sv) / 1e6, 0.0, None)
+                        if suf_lookup_ns is not None and int(suf_lookup_ns) >= 0:
+                            return (float(suf_lookup_ns) / 1e6, 0.0, None)
+                        return (None, None, "unmeasured_missing_timing")
                     elif sname.startswith("e24_primary_"):
                         v = r.get("engram_lookup_ns")
                         u = r.get("index_update_ns")
@@ -1246,6 +1259,7 @@ def replay_trace_dir(
                     ("e24_primary_oracle3", pick_oracle(pri_top3_nocd), False),
                     ("e24_alt_top1_cd", alt_top3_cd[0] if alt_top3_cd else None, alt_cd_skip),
                     ("e24_alt_oracle3", pick_oracle(alt_top3_nocd), False),
+                    ("e43_suffix_drafter", p_suf, False),
                 ]:
                     l_ms, u_ms, u_rsn = _strategy_overhead(sname)
                     vms, vmeas = lookup_verify_ms(cost_table, prop.len, quant=req_quant,

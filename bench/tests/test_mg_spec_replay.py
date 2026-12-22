@@ -375,6 +375,25 @@ class TestMgSpecReplay(unittest.TestCase):
             self.assertEqual(en_mu["verify_cost_status"], "estimated")
             self.assertIsNone(en_mu["offline_estimate_uncond_on_hit"]["est_gain_vs_df2"])
 
+    def test_wave8_e43_suffix_replay(self):
+        _require_helper(self)
+        prompt = [1, 2, 3, 4, 10, 11, 12, 13, 14, 1, 2, 3]
+        out = [4, 10, 11, 12, 13, 14, 15]
+        rr = {
+            "request_id": "r0", "round_id": 0, "pos": len(prompt), "anchor_id": 4, "requested_k": 7,
+            "draft_ids": [10, 11, 12, 13, 14, 15, 16], "accepted_prefix": 5, "committed_kv": 6,
+            "rem_out": 6, "emitted_new": 6, "verify_k": 7,
+            "verify_out_ids": [10, 11, 12, 13, 14, 15, 99, 100],
+            "chained_ns": 20_000_000, "commit_host_ns": 0, "lookup_ns": 0,
+        }
+        with tempfile.TemporaryDirectory() as d:
+            self._build_synthetic_trace(d, out, prompt, [rr])
+            res = sr.replay_trace_dir(d, check_cpp_shadow=False, cost_table={6: 12.0, 8: 15.0})
+            sf = res["overall"]["e43_suffix_drafter"]
+            self.assertEqual(sf["hits"], 1)
+            self.assertEqual(sf["mean_lcp_on_hit"], 5.0)
+            self.assertEqual(sf["lookup_timing_status"], "measured")
+
 
 if __name__ == "__main__":
     unittest.main()
