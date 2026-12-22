@@ -160,6 +160,39 @@ struct MgW8Candidate {
     MgLookupProposal engram_prop{};
 };
 
+// Wave 14: history verification is greedy only. Rejected plans leave the
+// caller's original DF2 path (including logits/bias handling) intact.
+struct MgRoundPlan {
+    enum class Source { Df2, History } source = Source::Df2;
+    int physical_rows = 0, max_path_inputs = 0, max_emits = 0, logical_end = 0;
+    size_t scratch_bytes = 0; // additional allocation beyond existing linear scratch
+    bool needs_logits = false;
+    const char* fallback_reason = nullptr;
+    bool allowed() const { return source == Source::History; }
+};
+
+template<class Budget>
+inline MgRoundPlan mg_history_plan(int pos, int seq, int remaining, int width,
+                                   int capacity, int tap_stride, int swa_padding,
+                                   int slots, Budget&& trigger) {
+    MgRoundPlan p;
+    if (slots != 1) p.fallback_reason = "slots";
+    else if (width < 4 || width > kMgW8MaxVerifyWidth || width > capacity) p.fallback_reason = "capacity";
+    else if (width > tap_stride) p.fallback_reason = "taps";
+    else if (width > swa_padding) p.fallback_reason = "swa";
+    else if (pos < 0 || seq < pos || width > seq - pos) p.fallback_reason = "context";
+    else if (width > remaining) p.fallback_reason = "output";
+    else if (trigger(width)) {
+        p.needs_logits = true;
+        p.fallback_reason = "budget";
+    } else {
+        p.source = MgRoundPlan::Source::History;
+        p.physical_rows = p.max_path_inputs = p.max_emits = width;
+        p.logical_end = pos + width;
+    }
+    return p;
+}
+
 struct MgW8RoundDecision {
     bool use_cpu_verify = false;
     int verify_w = 0;

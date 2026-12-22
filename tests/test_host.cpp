@@ -29131,6 +29131,41 @@ int main(int argc, char** argv) {
             EXPECT_TRUE(db.evictions() > 0u);
         }
     });
+    run_test("muse_glimmer_wave14_round_plan", []() {
+        using namespace ink;
+        ThinkingBudgetTracker t;
+        t.budget = 12;
+        t.configure_muse(500, 501, 502, [](int32_t){ return std::string("to=self"); });
+        for (int id : {500, 503, 501}) t.on_token(id);
+        EXPECT_TRUE(!t.may_trigger_within(8));
+        for (int w : {16, 32, 64}) {
+            EXPECT_TRUE(t.may_trigger_within(w));
+            auto plan = [&](int rem, int cap, int budget) {
+                t.budget = budget;
+                return mg_history_plan(56, 128, rem, w, cap, 64, 64, 1,
+                                       [&](int n){ return t.may_trigger_within(n); });
+            };
+            EXPECT_TRUE(!plan(64, 64, w - 1).allowed());
+            EXPECT_TRUE(!plan(w - 1, 64, 0).allowed());
+            EXPECT_TRUE(!plan(64, w - 1, 0).allowed());
+            for (int b : {w, w+1}) {
+                auto p = plan(64, 64, b);
+                EXPECT_TRUE(p.allowed());
+                EXPECT_EQ(p.logical_end, 56+w);
+                EXPECT_EQ((p.logical_end + 63) / 64, 2);
+            }
+            t.budget = 12;
+        }
+        RadixPrefixCache cache;
+        cache.init(2, 0);
+        std::vector<int32_t> blocks{cache.alloc_block()};
+        EXPECT_TRUE(!reserve_slot_blocks(cache, blocks, 3, []{ return false; }));
+        EXPECT_EQ(blocks.size(), 1u);
+        EXPECT_EQ(cache.free_block_count(), 1);
+        EXPECT_TRUE(reserve_slot_blocks(cache, blocks, 2, []{ return false; }));
+        cache.release_slot_blocks(blocks);
+        EXPECT_EQ(cache.free_block_count(), 2);
+    });
     run_test("muse_glimmer_wave9_adaptive", []() {
         using namespace ink;
         EXPECT_EQ(parse_mg_w8_route_env("adaptive").mode, MgW8RouteMode::Adaptive);

@@ -3907,8 +3907,13 @@ int main(int argc, char** argv) {
                                     w8_dec = w8_route.select_round(
                                         round_anchor, ctx_rem, rem_out, model_max_vw,
                                         [&](int32_t t) { return tok.is_stop_token(t); });
-                                    if (w8_dec.use_cpu_verify && w8_dec.verify_k > 0 &&
-                                        w8_dec.verify_k <= (int)drafts.size()) {
+                                    const int rows = std::max(mgmodel.max_batch_tokens, 16);
+                                    const auto plan = ink::mg_history_plan(pos, mgmodel.max_seq_len, rem_out,
+                                        w8_dec.verify_w, std::min(model_max_vw, (int)vin.size()), rows, rows,
+                                        mgmodel.max_slots, [](int){ return false; }); // benchmark has no thinking bias
+                                    if (w8_dec.use_cpu_verify && (!plan.allowed() ||
+                                        w8_dec.verify_k != plan.physical_rows - 1)) w8_dec = {};
+                                    if (w8_dec.use_cpu_verify) {
                                         used_bypass = true;
                                         vk = w8_dec.verify_k;
                                         nd = vk;

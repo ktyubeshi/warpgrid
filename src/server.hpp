@@ -212,17 +212,10 @@ class OpenAIServer : public HttpServerBase {
                 slot_dspark_written[victim] = 0;
                 return true;
             };
-            while ((int)slot_blocks[sid].size() < needed) {
-                int32_t blk = prefix_cache.alloc_block();
-                while (blk < 0 && evict_idle_inplace_slot()) {
-                    blk = prefix_cache.alloc_block();
-                }
-                if (blk < 0) {
-                    metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
-                                             prefix_cache.total_blocks());
-                    return false;
-                }
-                slot_blocks[sid].push_back(blk);
+            if (!reserve_slot_blocks(prefix_cache, slot_blocks[sid], needed, evict_idle_inplace_slot)) {
+                metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
+                                         prefix_cache.total_blocks());
+                return false;
             }
             model_.set_slot_block_table(sid, slot_blocks[sid].data(), (int)slot_blocks[sid].size());
             metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
@@ -375,6 +368,14 @@ class OpenAIServer : public HttpServerBase {
         const bool env_vcap_enabled = !vcap_explicit_off;
 #endif
 
+        auto reset_history = [&](const std::shared_ptr<RequestState>& r) {
+#if defined(WARPGRID_METAL)
+            if (w8_route_s.active() && r->slot_id == 0) {
+                if (r->temperature <= 0.0f) w8_route_s.reset_prompt(r->prompt_ids);
+                else w8_route_s.reset();
+            }
+#endif
+        };
         while (!stop_worker_) {
             // 1. Admit pending requests into free slots using cross-slot paged RadixPrefixCache!
             {
@@ -843,6 +844,7 @@ class OpenAIServer : public HttpServerBase {
                             r->dry_tracker.on_token(first_tok);
                             r->generated = 1;
                             r->push_token(first_tok);
+                            reset_history(r);
                             publish_slot(r);
                             defer_heavy_for_ttft = true;
                             if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
@@ -1005,11 +1007,7 @@ class OpenAIServer : public HttpServerBase {
                     if (r->grammar) r->grammar->on_token(first_tok);
                     r->generated = 1;
                     r->push_token(first_tok);
-#if defined(WARPGRID_METAL)
-                    if (w8_route_s.active() && r->slot_id == 0 && r->temperature <= 0.0f) {
-                        w8_route_s.reset_prompt(r->prompt_ids);
-                    }
-#endif
+                    reset_history(r);
                     publish_slot(r);
                     defer_heavy_for_ttft = true;
                     if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
@@ -1088,11 +1086,6 @@ class OpenAIServer : public HttpServerBase {
                 if (cur_k >= 1) {
                 constexpr int target_rows = std::max(kMaxDraftTokens, kMgW8MaxVerifyWidth);
                 int32_t drafts[target_rows], verify_in[target_rows], verify_out[target_rows];
-                if (!ensure_blocks(r->slot_id, r->pos + cur_k + 1)) {
-                    finish_active_at(0, "KV cache block pool exhausted",
-                                     503, "server_error", "kv_cache_exhausted", false);
-                    continue;
-                }
                 bool need_logits_verify = (r->temperature > 0.0f) || r->think_tracker.may_trigger_within(cur_k + 1);
                 DraftTokenDist h_q_dists[kMaxDraftTokens] = {};
                 std::vector<std::vector<std::pair<double, int32_t>>> q_vec;
@@ -1109,9 +1102,10 @@ class OpenAIServer : public HttpServerBase {
 #else
                 const bool round_vcap_active = env_vcap_enabled;
 #endif
-                if (is_df2 && r->slot_id == 0 && r->temperature <= 0.0f && !need_logits_verify &&
+                const bool can_chain = is_df2 && r->slot_id == 0 && r->temperature <= 0.0f && !need_logits_verify &&
                     !r->grammar_active() && !r->dry_tracker.enabled() &&
-                    force_verify_k == 0 && !round_vcap_active) {
+                    force_verify_k == 0 && !round_vcap_active;
+                if (can_chain) {
 #if defined(WARPGRID_METAL)
                     if (w8_route_s.active()) {
                         int capacity = 0;
@@ -1120,13 +1114,30 @@ class OpenAIServer : public HttpServerBase {
                         w8_dec_s = w8_route_s.select_round(
                             r->last_tok, ctx_rem, rem, capacity,
                             [&](int32_t t) { return tok_.is_stop_token(t); });
-                        if (w8_dec_s.use_cpu_verify && w8_dec_s.verify_k > 0 && w8_dec_s.verify_k < target_rows) {
+                        // The single-slot Metal loader allocates both tap stride and
+                        // SWA padding for at least max(max_batch_tokens, 16) rows.
+                        const int rows = std::max(model_.max_batch_tokens, 16);
+                        const auto plan = mg_history_plan(r->pos, model_.max_seq_len, rem, w8_dec_s.verify_w,
+                            std::min(capacity, target_rows), rows, rows, max_slots,
+                            [&](int n){ return r->think_tracker.may_trigger_within(n); });
+                        if (w8_dec_s.use_cpu_verify && plan.allowed() &&
+                            w8_dec_s.verify_k == plan.physical_rows - 1 &&
+                            ensure_blocks(r->slot_id, plan.logical_end)) {
                             verify_k = w8_dec_s.verify_k;
                             for (int j = 0; j < verify_k; ++j) drafts[j] = w8_dec_s.cand.tokens[(size_t)j];
                             did_w8_cpu_verify = true;
+                        } else if (w8_dec_s.use_cpu_verify) {
+                            w8_dec_s = {}; // no cursor, acceptance or history from a rejected plan
                         }
                     }
 #endif
+                }
+                if (!did_w8_cpu_verify && !ensure_blocks(r->slot_id, r->pos + cur_k + 1)) {
+                    finish_active_at(0, "KV cache block pool exhausted",
+                                     503, "server_error", "kv_cache_exhausted", false);
+                    continue;
+                }
+                if (can_chain) {
                     if (!did_w8_cpu_verify) {
                         if constexpr (requires(ModelT& m, int32_t a, int p, int k, int32_t* d, int32_t* v, int s) {
                             { m.draft_and_verify_greedy_round(a, p, k, d, v, s) } -> std::same_as<bool>;

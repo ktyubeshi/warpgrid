@@ -805,6 +805,25 @@ inline std::vector<int32_t> cacheable_prefix_tokens(const std::vector<int32_t>& 
     return std::vector<int32_t>(prompt_ids.begin(), prompt_ids.begin() + take);
 }
 
+// Wave 14: preserve the previously published slot table on allocation failure.
+template<class Evict>
+inline bool reserve_slot_blocks(RadixPrefixCache& cache, std::vector<int32_t>& blocks,
+                                int needed, Evict&& evict) {
+    const auto old = blocks.size();
+    while (static_cast<int>(blocks.size()) < needed) {
+        int32_t id = cache.alloc_block();
+        while (id < 0 && evict()) id = cache.alloc_block();
+        if (id < 0) {
+            std::vector<int32_t> extra(blocks.begin() + old, blocks.end());
+            blocks.resize(old);
+            cache.release_slot_blocks(extra);
+            return false;
+        }
+        blocks.push_back(id);
+    }
+    return true;
+}
+
 inline int compute_prefill_checkpoint_end(int prompt_len,
                                           int cacheable_len,
                                           int start_pos,
