@@ -21,6 +21,7 @@ public:
 
     int max_seq_len = 32768;
     int max_batch_tokens = 512;
+    int target_verify_capacity = 16;
     int max_slots = 4;
     int num_kv_blocks = 0;
     int num_snapshots = 0;

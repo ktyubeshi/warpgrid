@@ -23026,6 +23026,8 @@ int main(int argc, char** argv) {
                 });
 
             EnvGuard ep("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+            EnvGuard route("WARPGRID_MG_W8_ROUTE", "suffix");
+            EnvGuard width("WARPGRID_MG_W8_MAX_W", "64");
             ink::MuseGlimmerModel m;
             m.dflash2_dir = df2d.string();
             m.draft_k = 7;
@@ -23103,6 +23105,44 @@ int main(int argc, char** argv) {
                 m.flush_pending_dspark_commit();
                 EXPECT_TRUE(saw_suffix && saw_df2);
                 EXPECT_TRUE(got_ids == ref_ids);
+            }
+            EXPECT_TRUE(m.target_verify_capacity == 64);
+            // Cross the 256-token sliding window and wrap the padded ring.
+            for (int w : {4, 8, 16, 32, 64}) {
+                for (int n : {255, 256, 257, 780}) {
+                    std::vector<int32_t> prefix(n);
+                    for (auto& t : prefix) t = 2 + rng() % 60;
+                    m.reset_cache(0);
+                    int32_t a = m.forward_and_greedy(prefix.data(), n, 0, 0);
+                    std::vector<int32_t> ref{a};
+                    for (int j = 0; j < w + 16; ++j) {
+                        a = m.forward_and_greedy(&a, 1, n + j, 0);
+                        ref.push_back(a);
+                    }
+                    for (int mismatch : {0, 1, w - 2, w - 1, int(rng() % (w - 1))}) {
+                        m.reset_cache(0);
+                        EXPECT_TRUE(m.forward_and_greedy(prefix.data(), n, 0, 0) == ref[0]);
+                        m.commit_dspark_context(n, 0, 0, 0);
+                        std::vector<int32_t> in(ref.begin(), ref.begin() + w), out(w);
+                        if (mismatch < w - 1) in[mismatch + 1] = (in[mismatch + 1] + 1) % 64;
+                        m.forward_verify_greedy(in.data(), w, n, out.data(), 0);
+                        int keep = mismatch + 1;
+                        EXPECT_TRUE(std::equal(out.begin(), out.begin() + keep, ref.begin() + 1));
+                        m.rollback_conv_states(keep, 0);
+                        m.commit_dspark_context(keep, n, 0, 0);
+                        for (int r = 0; r < 2; ++r) {
+                            int32_t d[7]{}, y[8]{};
+                            EXPECT_TRUE(m.draft_and_verify_greedy_round(ref[keep], n + keep, 7, d, y, 0));
+                            int k = 0;
+                            while (k < 7 && d[k] == y[k]) ++k;
+                            EXPECT_TRUE(std::equal(y, y + k + 1, ref.begin() + keep + 1));
+                            m.rollback_conv_states(k + 1, 0);
+                            m.commit_dspark_context(k + 1, n + keep, 0, 0);
+                            keep += k + 1;
+                        }
+                        m.flush_pending_dspark_commit();
+                    }
+                }
             }
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);

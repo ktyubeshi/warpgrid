@@ -29068,6 +29068,20 @@ int main(int argc, char** argv) {
         rc.reset_prompt(prompt);
         auto ds = rc.select_round(4, 100, 100, 8, stop11);
         EXPECT_TRUE(!ds.use_cpu_verify);
+        std::vector<int32_t> long_prompt = {1, 2, 3, 4};
+        for (int i = 0; i < 80; ++i) long_prompt.push_back(100 + i);
+        long_prompt.insert(long_prompt.end(), {1, 2, 3});
+        for (int w : {4, 8, 16, 32, 64}) {
+            EXPECT_TRUE(rc.init(ink::MgW8RouteMode::Suffix, w));
+            rc.reset_prompt(long_prompt);
+            for (int remaining : {w - 1, w, w + 1}) {
+                auto d = rc.select_round(4, remaining - 1, remaining, w, no_stop);
+                EXPECT_EQ(d.verify_w, remaining < w ? (w == 4 ? 0 : w / 2) : w);
+            }
+            auto stop = [w](int t) { return t == 100 + w - 3; };
+            EXPECT_TRUE(rc.select_round(4, 100, 100, w, stop).verify_w < w);
+            EXPECT_TRUE(rc.select_round(4, 100, 100, w - 1, no_stop).verify_w < w);
+        }
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

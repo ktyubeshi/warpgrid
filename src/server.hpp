@@ -1059,7 +1059,8 @@ class OpenAIServer : public HttpServerBase {
                 }
 #endif
                 if (cur_k >= 1) {
-                int32_t drafts[kMaxDraftTokens], verify_in[kMaxDraftTokens], verify_out[kMaxDraftTokens];
+                constexpr int target_rows = std::max(kMaxDraftTokens, kMgW8MaxVerifyWidth);
+                int32_t drafts[target_rows], verify_in[target_rows], verify_out[target_rows];
                 if (!ensure_blocks(r->slot_id, r->pos + cur_k + 1)) {
                     finish_active_at(0, "KV cache block pool exhausted",
                                      503, "server_error", "kv_cache_exhausted", false);
@@ -1086,10 +1087,13 @@ class OpenAIServer : public HttpServerBase {
                     force_verify_k == 0 && !round_vcap_active) {
 #if defined(WARPGRID_METAL)
                     if (w8_route_s.active()) {
+                        int capacity = 0;
+                        if constexpr (requires { model_.target_verify_capacity; })
+                            capacity = model_.target_verify_capacity;
                         w8_dec_s = w8_route_s.select_round(
-                            r->last_tok, ctx_rem, rem, 8,
+                            r->last_tok, ctx_rem, rem, capacity,
                             [&](int32_t t) { return tok_.is_stop_token(t); });
-                        if (w8_dec_s.use_cpu_verify && w8_dec_s.verify_k > 0 && w8_dec_s.verify_k < kMaxDraftTokens) {
+                        if (w8_dec_s.use_cpu_verify && w8_dec_s.verify_k > 0 && w8_dec_s.verify_k < target_rows) {
                             verify_k = w8_dec_s.verify_k;
                             for (int j = 0; j < verify_k; ++j) drafts[j] = w8_dec_s.cand.tokens[(size_t)j];
                             did_w8_cpu_verify = true;

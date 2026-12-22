@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/muse_glimmer/weight_pack.hpp"
+#include "models/muse_glimmer/w8_route.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
 #include "metal/kernels_metallib_embed.hpp"
 #else
@@ -956,7 +957,7 @@ struct MuseGlimmerModel::Impl {
     size_t d_attn_part_o_bytes = 0;
     size_t d_q_gqa_bytes = 0;
     uint64_t verify_calls = 0;
-    uint64_t verify_L_hist[18] = {};
+    uint64_t verify_L_hist[kMgW8MaxVerifyWidth + 1] = {};
     double verify_wall_ms = 0.0;
 
     static size_t m_bucket(uint32_t M) {
@@ -1201,7 +1202,7 @@ struct MuseGlimmerModel::Impl {
         fprintf(stderr, "[mg-trace] linear_multi_m_max=%u verify_calls=%llu verify_avg_ms=%.3f",
                 linear_multi_m_max, (unsigned long long)verify_calls,
                 verify_calls > 0 ? verify_wall_ms / (double)verify_calls : 0.0);
-        for (size_t l = 0; l < 18u; ++l) {
+        for (size_t l = 0; l < std::size(verify_L_hist); ++l) {
             if (verify_L_hist[l] > 0) {
                 fprintf(stderr, " L=%zu:%llu", l, (unsigned long long)verify_L_hist[l]);
             }
@@ -5756,7 +5757,20 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     }
 
     const size_t max_T = (size_t)std::max(max_batch_tokens, std::max(max_slots, 16));
-    const size_t max_L = (size_t)std::max(max_slots, 16);
+    // Single-slot target width is independent of assistant block size. Keep
+    // the existing SWA padding and scratch limits when max_chunk is small.
+    target_verify_capacity = 16;
+    const auto route = parse_mg_w8_route_env(std::getenv("WARPGRID_MG_W8_ROUTE"));
+    const auto width = parse_mg_w8_max_w_env(std::getenv("WARPGRID_MG_W8_MAX_W"));
+    if (max_slots == 1 && route.mode != MgW8RouteMode::Off && width.valid) {
+        for (int w : {32, 64}) {
+            if (w <= width.max_w && w <= max_batch_tokens && w <= max_seq_len)
+                target_verify_capacity = w;
+        }
+    }
+    const size_t max_L = (size_t)std::max(max_slots, target_verify_capacity);
+    if (cfg.vocab_size <= 0 || (size_t)cfg.vocab_size > SIZE_MAX / sizeof(float) / max_L)
+        throw std::overflow_error("invalid target logits capacity");
     impl_->d_tokens = impl_->alloc_shared(max_T * sizeof(int32_t));
     impl_->d_out_ids = impl_->alloc_shared(max_L * sizeof(int32_t));
     impl_->d_slots = impl_->alloc_shared((size_t)max_slots * sizeof(int32_t));
@@ -7518,7 +7532,7 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
             impl_->verify_wall_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - vt0).count();
             impl_->verify_calls++;
-            impl_->verify_L_hist[(size_t)std::clamp(nd + 1, 0, 17)]++;
+            impl_->verify_L_hist[(size_t)std::clamp(nd + 1, 0, kMgW8MaxVerifyWidth)]++;
         }
     }
     return true;
@@ -7527,6 +7541,10 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
 void MuseGlimmerModel::forward_verify_greedy(
     const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id) {
     if (L <= 0 || !h_tokens || !h_out_tokens) return;
+    if (slot_id < 0 || slot_id >= max_slots || start_pos < 0 || L > max_seq_len - start_pos ||
+        L > std::max(target_verify_capacity, max_slots) ||
+        (df2.loaded && L > impl_->df2_aux_stride))
+        throw std::out_of_range("target verify exceeds slot, context or allocated row capacity");
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         impl_->slot_ngram_pre_verify_len[(size_t)slot_id] = impl_->slot_ngram_hist[(size_t)slot_id].size();
         auto& h = impl_->slot_ngram_hist[(size_t)slot_id];
@@ -7541,7 +7559,7 @@ void MuseGlimmerModel::forward_verify_greedy(
         impl_->verify_wall_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - vt0).count();
         impl_->verify_calls++;
-        impl_->verify_L_hist[(size_t)std::clamp(L, 0, 17)]++;
+        impl_->verify_L_hist[(size_t)std::clamp(L, 0, kMgW8MaxVerifyWidth)]++;
     } else {
         impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)start_pos, (uint32_t)slot_id,
                                        MgOutputNeed::AllGreedy, profile_stages);

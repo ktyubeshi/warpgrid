@@ -3711,8 +3711,8 @@ int main(int argc, char** argv) {
                             int64_t origin_prompt = 0, origin_gen = 0, origin_boundary = 0;
                             int64_t lookup_ns_sum = 0, lookup_ns_max = 0;
                             int64_t chained_rounds = 0, verify_only_rounds = 0, pending_commits = 0;
-                            std::array<int64_t, 17> acc_hist{};
-                            std::array<int64_t, 17> reject_hist{};
+                            std::array<int64_t, 65> acc_hist{};
+                            std::array<int64_t, 65> reject_hist{};
                         } ssum;
                         struct E22RoundRec {
                             int round_id = 0, pos = 0, kv_len = 0;
@@ -3724,8 +3724,8 @@ int main(int argc, char** argv) {
                             int reject_index = -1; // -1 => null (full accept)
                             int32_t first_reject_target_id = -1;
                             int32_t anchor_id = -1;
-                            std::array<int32_t, 16> draft_ids{};
-                            std::array<int32_t, 16> verify_out_ids{};
+                            std::array<int32_t, 64> draft_ids{};
+                            std::array<int32_t, 64> verify_out_ids{};
                             bool has_shadow = false;
                             int matched_n = 0, support = 0;
                             int64_t lookup_ns = -1, route_ns = 0;
@@ -3893,7 +3893,7 @@ int main(int argc, char** argv) {
                                 auto te0 = e22_enabled ? std::chrono::steady_clock::now() : tr0;
 
                                 if (w8_route.active() && !used_bypass && diag_verify_only_k == 0) {
-                                    const int model_max_vw = 8;
+                                    const int model_max_vw = mgmodel.target_verify_capacity;
                                     w8_dec = w8_route.select_round(
                                         round_anchor, ctx_rem, rem_out, model_max_vw,
                                         [&](int32_t t) { return tok.is_stop_token(t); });
@@ -4106,8 +4106,8 @@ int main(int argc, char** argv) {
                                     if (did_chained) ++ssum.chained_rounds;
                                     else ++ssum.verify_only_rounds;
                                     if (had_pending) ++ssum.pending_commits;
-                                    ssum.acc_hist[(size_t)std::clamp(acc, 0, 16)]++;
-                                    if (acc < vk) ssum.reject_hist[(size_t)std::clamp(acc, 0, 16)]++;
+                                    ssum.acc_hist[(size_t)std::clamp(acc, 0, 64)]++;
+                                    if (acc < vk) ssum.reject_hist[(size_t)std::clamp(acc, 0, 64)]++;
                                     if (capture_e22_rounds) {
                                         E22RoundRec er;
                                         er.round_id = round_id_cur;
@@ -4127,11 +4127,11 @@ int main(int argc, char** argv) {
                                         er.reject_index = (acc < vk) ? acc : -1;
                                         er.first_reject_target_id = (acc < vk) ? vout[(size_t)acc] : -1;
                                         er.anchor_id = round_anchor;
-                                        for (int i = 0; i < std::min(vk, 16); ++i) er.draft_ids[(size_t)i] = drafts[(size_t)i];
-                                        for (int i = 0; i < std::min(vk + 1, 16); ++i) er.verify_out_ids[(size_t)i] = vout[(size_t)i];
+                                        for (int i = 0; i < std::min(vk, 64); ++i) er.draft_ids[(size_t)i] = drafts[(size_t)i];
+                                        for (int i = 0; i < std::min(vk + 1, 64); ++i) er.verify_out_ids[(size_t)i] = vout[(size_t)i];
                                         er.has_shadow = r_has_shadow;
-                                        er.matched_n = used_bypass ? active_prop.matched_n : 0;
-                                        er.support = used_bypass ? active_prop.support : 0;
+                                        er.matched_n = w8_dec.use_cpu_verify ? w8_dec.cand.match_len : used_bypass ? active_prop.matched_n : 0;
+                                        er.support = w8_dec.use_cpu_verify ? w8_dec.cand.support : used_bypass ? active_prop.support : 0;
                                         er.lookup_ns = r_lookup_ns;
                                         er.ngram_full_ns = r_ng_full_ns;
                                         er.ngram_4x4_ns = r_ng_4x4_ns;
@@ -4377,9 +4377,9 @@ int main(int argc, char** argv) {
                                             rdf << ",\"stop_reason\":\"" << er.stop_r << "\""
                                                 << ",\"anchor_id\":" << er.anchor_id
                                                 << ",\"draft_ids\":";
-                                            wg_write_int32_array_json(rdf, er.draft_ids.data(), (size_t)std::clamp(er.verify_k, 0, 16));
+                                            wg_write_int32_array_json(rdf, er.draft_ids.data(), (size_t)std::clamp(er.verify_k, 0, 64));
                                             rdf << ",\"verify_out_ids\":";
-                                            wg_write_int32_array_json(rdf, er.verify_out_ids.data(), (size_t)std::clamp(er.verify_k + 1, 0, 16));
+                                            wg_write_int32_array_json(rdf, er.verify_out_ids.data(), (size_t)std::clamp(er.verify_k + 1, 0, 64));
                                             auto emit_opt_ns = [&](const char* key, int64_t val) {
                                                 rdf << ",\"" << key << "\":";
                                                 if (val < 0) rdf << "null"; else rdf << val;
