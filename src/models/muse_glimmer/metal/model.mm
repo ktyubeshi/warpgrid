@@ -690,6 +690,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLBuffer> df2_sel_pre_conf = nil;
 
     struct StageProfile {
+        double dequant_ms = 0.0;
+        uint64_t dequant_segments = 0;
         double embed_ms = 0.0;
         double norm_ms = 0.0;
         double qkvg_ms = 0.0;
@@ -2466,11 +2468,49 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
+    // Diagnostic only. Preserve the inclusive stage totals while separately
+    // measuring expansion into the shared BF16 scratch buffer.
+    struct TimedStage {
+        Impl& model;
+        double& total;
+        id<MTLCommandBuffer> cb = nil;
+        id<MTLComputeCommandEncoder> enc = nil;
+
+        id<MTLComputeCommandEncoder> begin() {
+            cb = [model.queue commandBuffer];
+            enc = [cb computeCommandEncoder];
+            if (!enc) throw std::runtime_error("Metal profile encoder unavailable");
+            return enc;
+        }
+        void finish(bool dequant = false) {
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            model.record_cb_completed(cb);
+            if (cb.status != MTLCommandBufferStatusCompleted)
+                throw std::runtime_error(std::string("Metal profile command failed: ") +
+                                         (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+            if (cb.GPUEndTime > cb.GPUStartTime) {
+                const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
+                total += ms;
+                if (dequant) {
+                    model.prof.dequant_ms += ms;
+                    ++model.prof.dequant_segments;
+                }
+            }
+        }
+        id<MTLComputeCommandEncoder> split(bool dequant) {
+            finish(dequant);
+            return begin();
+        }
+    };
+
     void encode_linear(id<MTLComputeCommandEncoder> enc, uint32_t M,
                        id<MTLBuffer> A, const MetalNvfp4Weight& W, id<MTLBuffer> C,
                        LinearCaller caller = LinearCaller::Other,
                        id<MTLBuffer> resident_bf16 = nil,
-                       DeferredSplitK* defer_out = nullptr) {
+                       DeferredSplitK* defer_out = nullptr,
+                       TimedStage* timer = nullptr) {
         if (defer_out) *defer_out = {};
         const bool i4 = W.is_int4;
         const bool k_ok_q = !i4 || ((W.K & 255u) == 0u);
@@ -2698,6 +2738,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&gp length:sizeof(gp) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (timer) enc = timer->split(true);
                 encode_bf16_gemm_adaptive(enc, A, d_w_deq, C, M, W.N, W.K);
             }
         } else if (M <= 32u && l_gemm16 != nil) {
@@ -2792,7 +2833,8 @@ struct MuseGlimmerModel::Impl {
     }
 
     void encode_qkvg(id<MTLComputeCommandEncoder> enc, uint32_t M,
-                     const MetalLayerWeights& lw, uint32_t Qdim, uint32_t KVdim, uint32_t D) {
+                     const MetalLayerWeights& lw, uint32_t Qdim, uint32_t KVdim, uint32_t D,
+                       TimedStage* timer = nullptr) {
         const bool i4 = lw.q_proj.is_int4;
         const bool same_fmt = (lw.k_proj.is_int4 == i4 && lw.v_proj.is_int4 == i4 && lw.gate_proj.is_int4 == i4);
         const bool k_ok_q = same_fmt && (!i4 || ((D & 255u) == 0u));
@@ -3021,6 +3063,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&qp length:sizeof(qp) atIndex:9];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (timer) enc = timer->split(true);
                 encode_bf16_qkvg_adaptive(enc, M, Qdim, KVdim, D, lw, d_w_deq);
             }
         } else if (M <= 32u && l_qkvg16 != nil) {
@@ -3092,7 +3135,8 @@ struct MuseGlimmerModel::Impl {
     }
 
     void encode_gate_up(id<MTLComputeCommandEncoder> enc, uint32_t M,
-                        const MetalLayerWeights& lw, uint32_t I, uint32_t D) {
+                        const MetalLayerWeights& lw, uint32_t I, uint32_t D,
+                       TimedStage* timer = nullptr) {
         const bool i4 = lw.mlp_gate_proj.is_int4;
         const bool k_ok_q = (lw.mlp_up_proj.is_int4 == i4) && (!i4 || ((D & 255u) == 0u));
         if (!k_ok_q) {
@@ -3229,8 +3273,10 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&gp_g length:sizeof(gp_g) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (timer) enc = timer->split(true);
                 encode_bf16_gemm_adaptive(enc, d_norm, d_w_deq, d_mlp_gate, M, I, D);
 
+                if (timer) enc = timer->split(false); // Gate GEMM precedes Up expansion.
                 MgNvfp4GemvParams gp_u{M, I, D, lw.mlp_up_proj.gscale};
                 [enc setComputePipelineState:l_dequant_bf16];
                 [enc setBuffer:lw.mlp_up_proj.fp4 offset:0 atIndex:0];
@@ -3239,6 +3285,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&gp_u length:sizeof(gp_u) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (timer) enc = timer->split(true);
                 encode_bf16_swiglu_ep_adaptive(enc, d_norm, d_w_deq, d_mlp_gate, d_mlp_act, M, I, D);
             }
         } else if (M <= 32u && l_gate_up16 != nil) {
@@ -4804,20 +4851,18 @@ struct MuseGlimmerModel::Impl {
         }
         flush_pending_df2_commit();
 
-        auto run_timed = [&](double& acc, auto&& fn) {
+        auto run_stage = [&](double& acc, auto&& fn) {
             @autoreleasepool {
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                fn(enc);
-                [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
-                record_cb_completed(cb);
-                if (cb.GPUEndTime > cb.GPUStartTime) {
-                    acc += (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
-                }
+                TimedStage stage{*this, acc};
+                fn(stage.begin(), &stage);
+                stage.finish();
             }
         };
+        auto run_timed = [&](double& acc, auto&& fn) {
+            run_stage(acc, [&](id<MTLComputeCommandEncoder> enc, TimedStage*) { fn(enc); });
+        };
+        const char* detail = std::getenv("WARPGRID_MG_PROFILE_DEQUANT");
+        const bool split_dequant = detail && std::strcmp(detail, "1") == 0;
 
         run_timed(prof.embed_ms, [&](id<MTLComputeCommandEncoder> enc) {
             MgEmbedParams ep{T, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
@@ -4848,14 +4893,16 @@ struct MuseGlimmerModel::Impl {
                 });
                 break;
             }
-            run_timed(prof.qkvg_ms, [&](id<MTLComputeCommandEncoder> enc) {
-                encode_qkvg(enc, T, lw, Qdim, KVdim, D);
+            run_stage(prof.qkvg_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
+                encode_qkvg(enc, T, lw, Qdim, KVdim, D,
+                              split_dequant ? stage : nullptr);
             });
             run_timed(prof.attn_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
             });
-            run_timed(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc) {
-                encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16);
+            run_stage(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
+                encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, nullptr,
+                              split_dequant ? stage : nullptr);
             });
             run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 MgPostNormResParams pnp1{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
@@ -4868,12 +4915,14 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&pnp1 length:sizeof(pnp1) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             });
-            run_timed(prof.mlp_gu_ms, [&](id<MTLComputeCommandEncoder> enc) {
-                encode_gate_up(enc, T, lw, I, D);
+            run_stage(prof.mlp_gu_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
+                encode_gate_up(enc, T, lw, I, D,
+                              split_dequant ? stage : nullptr);
             });
-            run_timed(prof.mlp_dn_ms, [&](id<MTLComputeCommandEncoder> enc) {
+            run_stage(prof.mlp_dn_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
                 encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out,
-                              LinearCaller::TargetMlpDn, lw.mlp_down_bf16);
+                              LinearCaller::TargetMlpDn, lw.mlp_down_bf16, nullptr,
+                              split_dequant ? stage : nullptr);
             });
             run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 if (l + 1 < cfg.num_hidden_layers) {
@@ -7836,6 +7885,11 @@ void MuseGlimmerModel::print_profile() {
            prof.mlp_gu_ms / n, 100.0 * prof.mlp_gu_ms / std::max(tot, 1e-9),
            prof.mlp_dn_ms / n, 100.0 * prof.mlp_dn_ms / std::max(tot, 1e-9),
            prof.lm_head_ms / n, 100.0 * prof.lm_head_ms / std::max(tot, 1e-9));
+    if (prof.dequant_segments) {
+        printf("  BF16 scratch expansion (included above): %.2f ms/step (%.1f%%), %llu timed segments total\n",
+               prof.dequant_ms / n, 100.0 * prof.dequant_ms / std::max(tot, 1e-9),
+               (unsigned long long)prof.dequant_segments);
+    }
 }
 
 struct MgTestAccess {

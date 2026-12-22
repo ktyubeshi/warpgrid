@@ -23118,6 +23118,23 @@ int main(int argc, char** argv) {
                 base.load(mdir.string(), 1024, 512, 1);
                 std::vector<int32_t> seq(512);
                 for (int i = 0; i < 512; ++i) seq[i] = 2 + (i * 17) % 60;
+                // The split profile adds five expansion boundaries and one
+                // gate-GEMM boundary per layer without changing the logits.
+                base.profile_stages = true;
+                auto profiled = [&](const char* detail, std::vector<float>& logits) {
+                    EnvGuard split("WARPGRID_MG_PROFILE_DEQUANT", detail);
+                    base.reset_cache(0);
+                    base.reset_profile();
+                    base.begin_bench_trial(false);
+                    base.forward_logits(seq.data(), 512, 0, logits);
+                    return base.end_bench_trial().wait_count;
+                };
+                std::vector<float> combined, separated;
+                const auto ordinary = profiled(nullptr, combined);
+                const auto detailed = profiled("1", separated);
+                EXPECT_TRUE(detailed == ordinary + 12);
+                EXPECT_TRUE(combined.size() == sV && combined == separated);
+                base.profile_stages = false;
                 for (const char* mode : {"direct", "sg4", "flat", "group", "small", "wide"}) {
                     const std::string_view name(mode);
                     const bool tile = name == "group" || name == "wide" || name == "small";
