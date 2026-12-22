@@ -2867,6 +2867,52 @@ static void test_radix_prefix_cache_longctx_tail_checkpoints() {
     EXPECT_EQ(ev_cache.peek_prefix_hit(active_hot), 155 * 64);
 }
 
+static void test_prefill_edit_checkpoints() {
+    ink::RadixPrefixCache cache;
+    cache.init(64, 16);
+    std::vector<int32_t> prompt(2049, 42), blocks;
+    for (int b = 0; b < 32; ++b) blocks.push_back(cache.alloc_block());
+    cache.publish_prefix(prompt, 2, blocks, cache.alloc_snapshot());
+    cache.publish_prefix(prompt, 32, blocks, cache.alloc_snapshot());
+    cache.release_slot_blocks(blocks);
+
+    // A long radix match alone cannot restore the SWA or assistant state.
+    prompt[1297] = 77;
+    auto m = cache.acquire_prefix(prompt);
+    EXPECT_EQ(m.hit_tokens, 128);
+    EXPECT_EQ(m.matched_tokens, 1280);
+    EXPECT_EQ(m.phys_blocks.size(), 2u);
+    cache.release_snapshot_pin(m.snap_id);
+    std::vector<int> cps{512, 1024, 1536, 1984, 2048};
+    EXPECT_TRUE(ink::plan_edit_checkpoints(cps, m.hit_tokens, m.matched_tokens, 1024, 512, 16));
+    EXPECT_TRUE(cps == std::vector<int>({512, 1024, 1280, 2048}));
+    while (m.phys_blocks.size() < 20) m.phys_blocks.push_back(cache.alloc_block());
+    cache.publish_prefix(prompt, 20, m.phys_blocks, cache.alloc_snapshot());
+    cache.release_slot_blocks(m.phys_blocks);
+    prompt[1297] = 78;
+    auto next = cache.acquire_prefix(prompt);
+    EXPECT_EQ(next.hit_tokens, 1280);
+    EXPECT_EQ(next.matched_tokens, 1280);
+    cache.release_snapshot_pin(next.snap_id);
+    cache.release_slot_blocks(next.phys_blocks);
+
+    const std::vector<int> original{1536, 1984, 2048};
+    for (int matched : {0, 128, 511, 1025, 1600, 2048, 2112}) {
+        auto plan = original;
+        EXPECT_TRUE(!ink::plan_edit_checkpoints(plan, 128, matched, 0, 0, 16));
+        EXPECT_TRUE(plan == original);
+    }
+    auto plan = original;
+    EXPECT_TRUE(!ink::plan_edit_checkpoints(plan, 128, 1280, 0, 0, 7));
+    EXPECT_TRUE(!ink::plan_edit_checkpoints(plan, 1408, 1280, 0, 0, 16));
+    EXPECT_TRUE(plan == original);
+    EXPECT_TRUE(ink::plan_edit_checkpoints(plan, 1280, 1280, 0, 0, 16));
+    EXPECT_TRUE(plan == std::vector<int>({2048}));
+    plan = original;
+    EXPECT_TRUE(ink::plan_edit_checkpoints(plan, 128, 1536, 1536, 0, 8));
+    EXPECT_TRUE(plan == std::vector<int>({1536, 2048}));
+}
+
 static void test_prefill_chunk_checkpoints() {
     std::vector<int> cps{128, 6848, 7296, 7360};
     ink::add_prefill_chunk_checkpoints(cps, 0, 2048, 16);
@@ -16919,6 +16965,7 @@ int main(int argc, char** argv) {
     run_test("test_bf16x_encode_decode_bit_exact", test_bf16x_encode_decode_bit_exact);
     run_test("test_chat_template_kwargs_reasoning_effort", test_chat_template_kwargs_reasoning_effort);
     run_test("test_radix_prefix_cache_longctx_tail_checkpoints", test_radix_prefix_cache_longctx_tail_checkpoints);
+    run_test("test_prefill_edit_checkpoints", test_prefill_edit_checkpoints);
     run_test("test_prefill_chunk_checkpoints", test_prefill_chunk_checkpoints);
     run_test("test_prefill_checkpoints_capped_by_num_snapshots", test_prefill_checkpoints_capped_by_num_snapshots);
     run_test("test_snapshot_storage_plan_and_split_ptr", test_snapshot_storage_plan_and_split_ptr);

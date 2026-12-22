@@ -52,6 +52,8 @@ struct PrefixMatch {
     int hit_tokens = 0;                // Multiple of kKvBlockSize, strictly < prompt.size()
     std::vector<int32_t> phys_blocks;  // Length = hit_tokens / kKvBlockSize (pinned with ref_count++)
     int32_t snap_id = -1;              // Boundary snapshot ID for local SWA + sconv at pos = hit_tokens
+    // Planning hint only. Blocks past hit_tokens have no restored local state.
+    int matched_tokens = 0;
 };
 
 // Cross-slot Paged Global KV Block Allocator + Radix Prefix Cache + Boundary Snapshot Pool.
@@ -265,6 +267,7 @@ public:
                 best_snap = cur->snap_id;
             }
         }
+        res.matched_tokens = static_cast<int>(path.size()) * kKvBlockSize;
         if (best_len == 0) return res;
 
         ++clock_;
@@ -946,6 +949,24 @@ inline void add_prefill_chunk_checkpoints(std::vector<int>& cps, int start, int 
         cps.push_back(candidates[(i + 1) * (candidates.size() + 1) / (count + 1) - 1]);
     }
     std::sort(cps.begin(), cps.end());
+}
+
+// For a changed file, remember the last complete matching block. Only
+// restore from a pinned snapshot, then replay up to this boundary normally.
+// Keep explicit turn/system checkpoints and the exact-repeat tail. Avoid
+// filling the snapshot pool with several near-identical tails per revision.
+inline bool plan_edit_checkpoints(std::vector<int>& cps, int start, int matched,
+                                  int shared, int system, int slots) {
+    if (slots < 8 || cps.empty() || matched < 8 * kKvBlockSize ||
+        matched < start || matched % kKvBlockSize || cps.back() - matched < 8 * kKvBlockSize)
+        return false;
+    const int end = cps.back();
+    std::erase_if(cps, [&](int p) { return p != end && p != shared && p != system; });
+    if (matched > start) {
+        auto it = std::lower_bound(cps.begin(), cps.end(), matched);
+        if (it == cps.end() || *it != matched) cps.insert(it, matched);
+    }
+    return true;
 }
 
 inline int64_t hash_image_virtual_token(uint64_t content_hash, int token_idx_in_image) {

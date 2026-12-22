@@ -135,6 +135,7 @@ class OpenAIServer : public HttpServerBase {
         int cached_tokens = 0;
         int32_t hit_snap_id = -1;
         bool in_place_hit = false;
+        int matched_prefix = 0;
         int shared_checkpoint_pos = 0;
         int system_checkpoint_pos = 0;
         bool prefill_initialized = false;
@@ -323,8 +324,9 @@ class OpenAIServer : public HttpServerBase {
 #if defined(WARPGRID_METAL)
         const bool is_mg = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer);
         const char* chunk_env = std::getenv("WARPGRID_MG_PREFIX_CHUNKS");
+        const bool mg_edit_snapshots = chunk_env && std::strcmp(chunk_env, "adaptive") == 0;
         const bool mg_chunk_snapshots = is_mg && max_slots == 1 && !use_inplace_cache &&
-                                        chunk_env && std::strcmp(chunk_env, "1") == 0;
+                                        (mg_edit_snapshots || (chunk_env && std::strcmp(chunk_env, "1") == 0));
         const char* mg_spec_env = getenv("WARPGRID_MG_SPEC_POLICY");
         const auto mg_spec_parsed = muse_glimmer_parse_spec_policy_env(mg_spec_env);
         if (!mg_spec_parsed.valid && is_mg) {
@@ -487,6 +489,7 @@ class OpenAIServer : public HttpServerBase {
                         slot_blocks[first_free] = std::move(match.phys_blocks);
                         req->slot_id = first_free;
                         req->cached_tokens = match.hit_tokens;
+                        req->matched_prefix = match.matched_tokens;
                         req->hit_snap_id = match.snap_id;
                         req->in_place_hit = false;
                         if (shared_lcp > req->shared_checkpoint_pos) {
@@ -670,7 +673,11 @@ class OpenAIServer : public HttpServerBase {
                     : std::vector<int>{};
 #if defined(WARPGRID_METAL)
                 if (mg_chunk_snapshots && r->images.empty()) {
-                    add_prefill_chunk_checkpoints(r->cp_positions, r->pos, chunk, model_.num_snapshots);
+                    if (!mg_edit_snapshots ||
+                        !plan_edit_checkpoints(r->cp_positions, r->pos, r->matched_prefix,
+                                               r->cp_shared, r->system_checkpoint_pos, model_.num_snapshots)) {
+                        add_prefill_chunk_checkpoints(r->cp_positions, r->pos, chunk, model_.num_snapshots);
+                    }
                 }
 #endif
                 r->cp_idx = 0;
