@@ -2913,6 +2913,39 @@ static void test_prefill_edit_checkpoints() {
     EXPECT_TRUE(plan == std::vector<int>({1536, 2048}));
 }
 
+static void test_prefill_revision_checkpoint() {
+    const std::vector<int> original{768, 4736};
+    auto plan = original;
+    ink::add_revision_checkpoint(plan, 768, 2048, 16);
+    EXPECT_TRUE(plan == std::vector<int>({768, 1792, 4736}));
+    // Matched boundary already restored, with a turn boundary ahead.
+    plan = {1984, 4736};
+    ink::add_revision_checkpoint(plan, 768, 2048, 16);
+    EXPECT_TRUE(plan == std::vector<int>({1344, 1984, 4736}));
+    for (int gap : {512, 960, 1024, 1088, 2048, 4096, 65536}) {
+        for (int chunk : {0, 256, 512, 1024, 2047, 2048, 4096}) {
+            plan = {768, 768 + gap};
+            ink::add_revision_checkpoint(plan, 768, chunk, 8);
+            EXPECT_EQ(plan.front(), 768);
+            EXPECT_EQ(plan.back(), 768 + gap);
+            if (chunk < 512 || chunk % ink::kKvBlockSize || gap < 1024) {
+                EXPECT_EQ(plan.size(), 2u);
+            } else {
+                EXPECT_EQ(plan.size(), 3u);
+                EXPECT_TRUE(plan[1] >= 1280 && plan[1] <= 768 + std::min(chunk, 1024));
+                EXPECT_TRUE(plan[1] % ink::kKvBlockSize == 0 && plan.back() - plan[1] >= 512);
+            }
+        }
+    }
+    plan = {128, 512, 768, 4736};
+    ink::add_revision_checkpoint(plan, 768, 2048, 8);
+    EXPECT_EQ(plan.size(), 4u);
+    plan = original;
+    ink::add_revision_checkpoint(plan, 769, 2048, 16);
+    ink::add_revision_checkpoint(plan, 4736, 2048, 16);
+    EXPECT_TRUE(plan == original);
+}
+
 static void test_prefill_chunk_checkpoints() {
     std::vector<int> cps{128, 6848, 7296, 7360};
     ink::add_prefill_chunk_checkpoints(cps, 0, 2048, 16);
@@ -16966,6 +16999,7 @@ int main(int argc, char** argv) {
     run_test("test_chat_template_kwargs_reasoning_effort", test_chat_template_kwargs_reasoning_effort);
     run_test("test_radix_prefix_cache_longctx_tail_checkpoints", test_radix_prefix_cache_longctx_tail_checkpoints);
     run_test("test_prefill_edit_checkpoints", test_prefill_edit_checkpoints);
+    run_test("test_prefill_revision_checkpoint", test_prefill_revision_checkpoint);
     run_test("test_prefill_chunk_checkpoints", test_prefill_chunk_checkpoints);
     run_test("test_prefill_checkpoints_capped_by_num_snapshots", test_prefill_checkpoints_capped_by_num_snapshots);
     run_test("test_snapshot_storage_plan_and_split_ptr", test_snapshot_storage_plan_and_split_ptr);

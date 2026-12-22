@@ -969,6 +969,19 @@ inline bool plan_edit_checkpoints(std::vector<int>& cps, int start, int matched,
     return true;
 }
 
+// A later edit can reuse the new revision only up to a snapshot that
+// includes the current change. Split the first long gap after that change
+// once, leaving at least 512 tokens on each side. Keep half the pool free
+// of this request's planned saves, including explicit turn boundaries.
+inline void add_revision_checkpoint(std::vector<int>& cps, int matched, int chunk, int slots) {
+    if (matched < 0 || matched % kKvBlockSize || chunk < 512 || chunk % kKvBlockSize ||
+        static_cast<int>(cps.size()) >= slots / 2) return;
+    const auto next = std::upper_bound(cps.begin(), cps.end(), matched);
+    if (next == cps.end() || *next - matched < 1024) return;
+    const int step = std::min({chunk, 1024, (*next - matched) / 2});
+    cps.insert(next, matched + (step / kKvBlockSize) * kKvBlockSize);
+}
+
 inline int64_t hash_image_virtual_token(uint64_t content_hash, int token_idx_in_image) {
     uint64_t x = content_hash ^ (static_cast<uint64_t>(token_idx_in_image + 1) * 0x9e3779b97f4a7c15ULL);
     x ^= (x >> 33);

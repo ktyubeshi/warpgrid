@@ -324,7 +324,9 @@ class OpenAIServer : public HttpServerBase {
 #if defined(WARPGRID_METAL)
         const bool is_mg = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer);
         const char* chunk_env = std::getenv("WARPGRID_MG_PREFIX_CHUNKS");
-        const bool mg_edit_snapshots = chunk_env && std::strcmp(chunk_env, "adaptive") == 0;
+        const bool mg_revision_snapshot = chunk_env && std::strcmp(chunk_env, "rolling") == 0;
+        const bool mg_edit_snapshots = mg_revision_snapshot ||
+                                       (chunk_env && std::strcmp(chunk_env, "adaptive") == 0);
         const bool mg_chunk_snapshots = is_mg && max_slots == 1 && !use_inplace_cache &&
                                         (mg_edit_snapshots || (chunk_env && std::strcmp(chunk_env, "1") == 0));
         const char* mg_spec_env = getenv("WARPGRID_MG_SPEC_POLICY");
@@ -677,6 +679,8 @@ class OpenAIServer : public HttpServerBase {
                         !plan_edit_checkpoints(r->cp_positions, r->pos, r->matched_prefix,
                                                r->cp_shared, r->system_checkpoint_pos, model_.num_snapshots)) {
                         add_prefill_chunk_checkpoints(r->cp_positions, r->pos, chunk, model_.num_snapshots);
+                    } else if (mg_revision_snapshot) {
+                        add_revision_checkpoint(r->cp_positions, r->matched_prefix, chunk, model_.num_snapshots);
                     }
                 }
 #endif
