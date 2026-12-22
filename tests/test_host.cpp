@@ -28742,6 +28742,28 @@ int main(int argc, char** argv) {
         EXPECT_TRUE((fc_v3.expected_tel_bits & ink::kMgTelNvfp4AluV3) != 0u);
         EXPECT_TRUE((fc_v3.expected_tel_bits & ink::kMgTelNvfp4AluV2) == 0u);
 
+        // E42c: Exhaustive 8-combination matrix of int4_fast x packed_unpack x int4_subnorm_alu
+        for (int mask = 0; mask < 8; ++mask) {
+            const bool f_fast = (mask & 1) != 0;
+            const bool f_pk = (mask & 2) != 0;
+            const bool f_sub = (mask & 4) != 0;
+            ink::MgExecProfileInput mi = in;
+            mi.is_int4 = true;
+            mi.int4_fast_mode = f_fast ? 1 : 0;
+            mi.packed_unpack_mode = f_pk ? 1 : 0;
+            mi.int4_subnorm_alu_mode = f_sub ? 1 : 0;
+            auto mp = ink::muse_glimmer_resolve_exec_profile(mi);
+            const bool expect_e38 = (f_fast && f_pk && f_sub);
+            EXPECT_EQ(mp.int4_subnorm_alu_enabled, expect_e38);
+            auto fc_i = ink::mg_resolve_fc_spec(mp, true);
+            EXPECT_EQ(fc_i.fc6_int4_subnorm_alu, expect_e38);
+            EXPECT_EQ((fc_i.expected_tel_bits & ink::kMgTelInt4SubnormAlu) != 0u, expect_e38);
+            // NVFP4 / BF16 kernels must NEVER advertise INT4 subnorm ALU.
+            auto fc_nv = ink::mg_resolve_fc_spec(mp, false);
+            EXPECT_TRUE(!fc_nv.fc6_int4_subnorm_alu);
+            EXPECT_EQ(fc_nv.expected_tel_bits & ink::kMgTelInt4SubnormAlu, 0u);
+        }
+
         // E44 resolve_mg_lookup_mode + parse_mg_engram_gate_env
         auto r_sh = ink::resolve_mg_lookup_mode(ink::parse_mg_lookup_env("shadow"), true, true, false, 1, 7);
         EXPECT_EQ(r_sh.effective, ink::MgLookupMode::Shadow);

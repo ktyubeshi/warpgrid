@@ -4483,11 +4483,18 @@ struct MuseGlimmerModel::Impl {
         return nd;
     }
 
-    bool encode_post_norm_epilogue(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
-                                   uint32_t T, uint32_t D, const DeferredSplitK& def,
-                                   id<MTLBuffer> post_w, bool do_pre_norm,
-                                   uint32_t next_centered, id<MTLBuffer> next_w,
-                                   bool has_single_tap, size_t tap_off) {
+    struct TapWriteResult {
+        bool wrote_tap = false;
+        uint32_t row_offset = 0u;
+        uint32_t row_count = 0u;
+        size_t tap_off = 0u;
+    };
+
+    TapWriteResult encode_post_norm_epilogue(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
+                                             uint32_t T, uint32_t D, const DeferredSplitK& def,
+                                             id<MTLBuffer> post_w, bool do_pre_norm,
+                                             uint32_t next_centered, id<MTLBuffer> next_w,
+                                             bool has_single_tap, size_t tap_off) {
         const bool can_fuse_tap = (has_single_tap && (tap_norm_fusion_enabled || splitk_norm_fusion_enabled) &&
                                    p_splitk_post_pre != nil && D > 0u &&
                                    (D & 3u) == 0u && D <= 8192u && (tap_off & 7u) == 0u);
@@ -4513,11 +4520,13 @@ struct MuseGlimmerModel::Impl {
             if (def.deferred) {
                 light_splitk_norm_fused_calls++;
                 if (in_decode_phase) light_splitk_norm_fused_decode_calls++;
-            } else {
+            }
+            if (can_fuse_tap) {
                 light_post_norm_tap_fused_calls++;
                 if (in_decode_phase) light_post_norm_tap_fused_decode_calls++;
+                return TapWriteResult{true, 0u, T, tap_off};
             }
-            return can_fuse_tap;
+            return TapWriteResult{};
         }
         MgPostNormResParams pnp{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, next_centered};
         if (do_pre_norm) {
@@ -4539,7 +4548,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             record_pso_dispatch(p_post_res);
         }
-        return false;
+        return TapWriteResult{};
     }
 
     void encode_forward_single_slot_enc(id<MTLComputeCommandEncoder> enc,
@@ -4606,21 +4615,21 @@ struct MuseGlimmerModel::Impl {
                         }
                     }
                     const bool try_single_tap = (tap_matches == 1);
-                    bool did_fuse_tap = false;
+                    TapWriteResult tap_res;
 
                     if (l + 1 < cfg.num_hidden_layers) {
-                        did_fuse_tap = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
-                                                                 lw.post_feedforward_layernorm, true, 1u,
-                                                                 layers[(size_t)(l + 1)].input_layernorm,
-                                                                 try_single_tap, single_tap_off);
+                        tap_res = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
+                                                            lw.post_feedforward_layernorm, true, 1u,
+                                                            layers[(size_t)(l + 1)].input_layernorm,
+                                                            try_single_tap, single_tap_off);
                     } else if (all_logits) {
-                        did_fuse_tap = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
-                                                                 lw.post_feedforward_layernorm, true, 0u,
-                                                                 final_norm, try_single_tap, single_tap_off);
+                        tap_res = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
+                                                            lw.post_feedforward_layernorm, true, 0u,
+                                                            final_norm, try_single_tap, single_tap_off);
                     } else {
-                        did_fuse_tap = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
-                                                                 lw.post_feedforward_layernorm, false, 0u,
-                                                                 final_norm, try_single_tap, single_tap_off);
+                        tap_res = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
+                                                            lw.post_feedforward_layernorm, false, 0u,
+                                                            final_norm, try_single_tap, single_tap_off);
 
                         if (want_output) {
                             MgRmsNormParams rpf{1u, D, cfg.rms_norm_eps, 0u, 1u};
@@ -4633,12 +4642,16 @@ struct MuseGlimmerModel::Impl {
                         }
                     }
 
-                    if (df2_loaded && b_aux_taps != nil && !did_fuse_tap) {
+                    if (df2_loaded && b_aux_taps != nil) {
                         for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
                             if (df2_target_layer_ids[ti] - 1 == l) {
+                                size_t tap_off = (ti * (size_t)df2_aux_stride + (size_t)aux_row_offset) * (size_t)D * 2u;
+                                if (tap_res.wrote_tap && tap_res.tap_off == tap_off &&
+                                    tap_res.row_offset == 0u && tap_res.row_count == T) {
+                                    continue;
+                                }
                                 MgSwigluParams cp{T * D};
                                 uint32_t n4 = (T * D + 3u) / 4u;
-                                size_t tap_off = (ti * (size_t)df2_aux_stride + (size_t)aux_row_offset) * (size_t)D * 2u;
                                 [enc setComputePipelineState:p_copy_bf16];
                                 [enc setBuffer:d_hidden offset:0 atIndex:0];
                                 [enc setBuffer:b_aux_taps offset:tap_off atIndex:1];
@@ -4940,25 +4953,29 @@ struct MuseGlimmerModel::Impl {
                     }
                 }
                 const bool try_single_tap = (tap_matches == 1);
-                bool did_fuse_tap = false;
+                TapWriteResult tap_res;
 
                 if (l + 1 < cfg.num_hidden_layers) {
-                    did_fuse_tap = encode_post_norm_epilogue(enc, cfg, B, D, def_d,
-                                                             lw.post_feedforward_layernorm, true, 1u,
-                                                             layers[(size_t)(l + 1)].input_layernorm,
-                                                             try_single_tap, single_tap_off);
+                    tap_res = encode_post_norm_epilogue(enc, cfg, B, D, def_d,
+                                                        lw.post_feedforward_layernorm, true, 1u,
+                                                        layers[(size_t)(l + 1)].input_layernorm,
+                                                        try_single_tap, single_tap_off);
                 } else {
-                    did_fuse_tap = encode_post_norm_epilogue(enc, cfg, B, D, def_d,
-                                                             lw.post_feedforward_layernorm, true, 0u,
-                                                             final_norm, try_single_tap, single_tap_off);
+                    tap_res = encode_post_norm_epilogue(enc, cfg, B, D, def_d,
+                                                        lw.post_feedforward_layernorm, true, 0u,
+                                                        final_norm, try_single_tap, single_tap_off);
                 }
 
-                if (df2_loaded && b_aux_taps != nil && !did_fuse_tap) {
+                if (df2_loaded && b_aux_taps != nil) {
                     for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
                         if (df2_target_layer_ids[ti] - 1 == l) {
+                            size_t tap_off = ti * (size_t)df2_aux_stride * (size_t)D * 2u;
+                            if (tap_res.wrote_tap && tap_res.tap_off == tap_off &&
+                                tap_res.row_offset == 0u && tap_res.row_count == B) {
+                                continue;
+                            }
                             MgSwigluParams cp{B * D};
                             uint32_t n4 = (B * D + 3u) / 4u;
-                            size_t tap_off = ti * (size_t)df2_aux_stride * (size_t)D * 2u;
                             [enc setComputePipelineState:p_copy_bf16];
                             [enc setBuffer:d_hidden offset:0 atIndex:0];
                             [enc setBuffer:b_aux_taps offset:tap_off atIndex:1];
@@ -8877,6 +8894,89 @@ void run_nvfp4_fast_alu_v3_lut_probe(MuseGlimmerModel& m,
 
 uint32_t get_df2_aux_stride_test(const MuseGlimmerModel& m) {
     return (uint32_t)MgTestAccess::impl(m)->df2_aux_stride;
+}
+
+void run_post_norm_e41_direct_probe(
+    MuseGlimmerModel& m, bool norm_2bar, bool splitk_kernel, uint32_t D, uint32_t tpg,
+    const uint16_t* sub_in, const uint16_t* post_w_in, const uint16_t* res_in,
+    const uint16_t* next_w_in, const float* partial_in, uint32_t num_splits,
+    int iters, uint16_t* out_res, uint16_t* out_next_norm, uint16_t* out_tap,
+    float post_eps, float next_eps, uint32_t next_centered, bool has_tap) {
+    auto* impl = MgTestAccess::impl(m);
+    @autoreleasepool {
+        MgFcSpec spec;
+        spec.fc8_norm_2bar = norm_2bar;
+        id<MTLComputePipelineState> pso = impl->compile_specialized_pso(
+            splitk_kernel ? "mg_splitk_post_norm_res_pre_norm" : "mg_post_norm_res_pre_norm",
+            spec, false, true);
+        if (!pso) throw std::runtime_error("run_post_norm_e41_direct_probe: missing PSO");
+        const size_t nbytes = (size_t)D * 2u;
+        const size_t tap_bytes = (size_t)(D + 16u) * 2u;
+        id<MTLBuffer> b_sub = [impl->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_pw = [impl->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_res = [impl->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_nw = [impl->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_out = [impl->dev newBufferWithLength:nbytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_tap = [impl->dev newBufferWithLength:tap_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> b_part = nil;
+        std::memcpy(b_pw.contents, post_w_in, nbytes);
+        std::memcpy(b_nw.contents, next_w_in, nbytes);
+        std::memcpy(b_sub.contents, sub_in, nbytes);
+        if (splitk_kernel && partial_in && num_splits > 1u) {
+            const size_t pbytes = (size_t)num_splits * (size_t)D * sizeof(float);
+            b_part = [impl->dev newBufferWithLength:pbytes options:MTLResourceStorageModeShared];
+            std::memcpy(b_part.contents, partial_in, pbytes);
+        }
+        std::vector<uint16_t> out_prev_r, out_prev_n;
+        for (int it = 0; it < std::max(1, iters); ++it) {
+            std::memcpy(b_res.contents, res_in, nbytes);
+            std::memset(b_out.contents, 0, nbytes);
+            if (out_tap) std::memset(b_tap.contents, 0x5A, tap_bytes);
+            id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            if (splitk_kernel) {
+                MgSplitKPostNormParams spnp{
+                    1u, D, num_splits, D, post_eps, next_eps, next_centered, 1u, has_tap ? 1u : 0u, 0u
+                };
+                [enc setBuffer:(b_part ? b_part : b_sub) offset:0 atIndex:0];
+                [enc setBuffer:b_sub offset:0 atIndex:1];
+                [enc setBuffer:b_pw offset:0 atIndex:2];
+                [enc setBuffer:b_res offset:0 atIndex:3];
+                [enc setBuffer:b_nw offset:0 atIndex:4];
+                [enc setBuffer:b_out offset:0 atIndex:5];
+                [enc setBuffer:b_tap offset:0 atIndex:6];
+                [enc setBytes:&spnp length:sizeof(spnp) atIndex:7];
+            } else {
+                MgPostNormResParams pnp{1u, D, post_eps, next_eps, next_centered};
+                [enc setBuffer:b_sub offset:0 atIndex:0];
+                [enc setBuffer:b_pw offset:0 atIndex:1];
+                [enc setBuffer:b_res offset:0 atIndex:2];
+                [enc setBuffer:b_nw offset:0 atIndex:3];
+                [enc setBuffer:b_out offset:0 atIndex:4];
+                [enc setBytes:&pnp length:sizeof(pnp) atIndex:5];
+            }
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(tpg, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                throw std::runtime_error("run_post_norm_e41_direct_probe CB failed");
+            }
+            std::vector<uint16_t> cr(D), cn(D);
+            std::memcpy(cr.data(), b_res.contents, nbytes);
+            std::memcpy(cn.data(), b_out.contents, nbytes);
+            if (it == 0) {
+                out_prev_r = cr;
+                out_prev_n = cn;
+            } else if (cr != out_prev_r || cn != out_prev_n) {
+                throw std::runtime_error("run_post_norm_e41_direct_probe non-deterministic across iterations");
+            }
+        }
+        std::memcpy(out_res, b_res.contents, nbytes);
+        std::memcpy(out_next_norm, b_out.contents, nbytes);
+        if (out_tap) std::memcpy(out_tap, b_tap.contents, tap_bytes);
+    }
 }
 
 } // namespace mg_test_internal

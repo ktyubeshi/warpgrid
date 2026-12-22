@@ -257,14 +257,100 @@ def _auto_flag_counter_checks(
                   "light_int4_subnorm_alu_decode_calls", "light_int4_subnorm_alu_calls")
     _check_toggle("norm_2bar", ("off",), ("on",),
                   "light_norm_2bar_decode_calls", "light_norm_2bar_calls")
-    _check_toggle("nvfp4_fast_alu", ("off",), ("on", "v1", "v2", "v3"),
-                  "light_nvfp4_fast_alu_decode_calls", "light_nvfp4_fast_alu_calls")
-    _check_toggle("nvfp4_fast_alu", ("off", "v1", "on", "v3"), ("v2",),
-                  "light_nvfp4_alu_v2_decode_calls", "light_nvfp4_alu_v2_calls")
-    _check_toggle("nvfp4_fast_alu", ("off", "v1", "on", "v2"), ("v3",),
-                  "light_nvfp4_alu_v3_decode_calls", "light_nvfp4_alu_v3_calls")
     _check_toggle("fast_argmax", ("off",), ("on",),
                   "light_fast_argmax_decode_calls", "light_fast_argmax_calls")
+
+    # E42g: Symmetrically validate nvfp4_fast_alu counter invariants on BOTH sides (A and B)
+    # regardless of comparison direction (off/v1/v2/v3).
+    def _norm_nvfp4_alu(val: object) -> Optional[str]:
+        if val is None:
+            return None
+        s = str(val).strip().lower()
+        if s in ("0", "off"):
+            return "off"
+        if s in ("1", "on", "v1"):
+            return "v1"
+        if s in ("2", "v2"):
+            return "v2"
+        if s in ("3", "v3"):
+            return "v3"
+        return s
+
+    def _check_cnt_valid(side: str, dg: dict, key: str) -> Tuple[Optional[int], bool]:
+        if key not in dg:
+            out.append(f"{side}:missing_required_counter:{key}")
+            return None, False
+        raw = dg[key]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            out.append(f"{side}:invalid_counter:{key}={raw!r}")
+            return None, False
+        if raw < 0:
+            out.append(f"{side}:negative_counter:{key}={raw}")
+            return None, False
+        return int(raw), True
+
+    na = _norm_nvfp4_alu(fa.get("nvfp4_fast_alu"))
+    nb = _norm_nvfp4_alu(fb.get("nvfp4_fast_alu"))
+    if na is not None and nb is not None and na != nb:
+        c_dec = "light_nvfp4_fast_alu_decode_calls"
+        c_all = "light_nvfp4_fast_alu_calls"
+        v2_dec = "light_nvfp4_alu_v2_decode_calls"
+        v2_all = "light_nvfp4_alu_v2_calls"
+        v3_dec = "light_nvfp4_alu_v3_decode_calls"
+        v3_all = "light_nvfp4_alu_v3_calls"
+        for side, mode_s, dg in (("A", na, dga), ("B", nb, dgb)):
+            if mode_s not in ("off", "v1", "v2", "v3"):
+                out.append(f"{side}:unknown_nvfp4_fast_alu_mode:{mode_s}")
+                continue
+            cv, cok = _check_cnt_valid(side, dg, c_dec)
+            v2v, v2ok = _check_cnt_valid(side, dg, v2_dec)
+            v3v, v3ok = True, True
+            if v3_dec in dg or mode_s == "v3":
+                v3v, v3ok = _check_cnt_valid(side, dg, v3_dec)
+            else:
+                v3v = 0
+            # Reject prefill-only counts (total > 0 while decode == 0)
+            for dk, ak in ((c_dec, c_all), (v2_dec, v2_all), (v3_dec, v3_all)):
+                if ak in dg and dk in dg:
+                    tv, tok_t = _check_cnt_valid(side, dg, ak)
+                    dv = dg.get(dk)
+                    if tok_t and isinstance(dv, (int, float)) and not isinstance(dv, bool) and dv == 0 and (tv or 0) > 0:
+                        out.append(f"{side}:prefill_only_counter:{ak}={tv},{dk}=0")
+            if not (cok and v2ok and v3ok):
+                continue
+            assert cv is not None and v2v is not None and v3v is not None
+            if mode_s == "off":
+                if cv != 0:
+                    out.append(f"{side}:auto_forbidden_counter_nonzero:{c_dec}={cv}")
+                if v2v != 0:
+                    out.append(f"{side}:auto_forbidden_counter_nonzero:{v2_dec}={v2v}")
+                if v3v != 0:
+                    out.append(f"{side}:auto_forbidden_counter_nonzero:{v3_dec}={v3v}")
+            elif mode_s == "v1":
+                if cv <= 0:
+                    out.append(f"{side}:auto_required_counter_zero:{c_dec}")
+                if v2v != 0:
+                    out.append(f"{side}:auto_forbidden_counter_nonzero:{v2_dec}={v2v}")
+                if v3v != 0:
+                    out.append(f"{side}:auto_forbidden_counter_nonzero:{v3_dec}={v3v}")
+            elif mode_s == "v2":
+                if cv <= 0:
+                    out.append(f"{side}:auto_required_counter_zero:{c_dec}")
+                if v2v <= 0:
+                    out.append(f"{side}:auto_required_counter_zero:{v2_dec}")
+                elif v2v > cv:
+                    out.append(f"{side}:counter_exceeds_common:{v2_dec}={v2v}>{c_dec}={cv}")
+                if v3v != 0:
+                    out.append(f"{side}:auto_forbidden_counter_nonzero:{v3_dec}={v3v}")
+            elif mode_s == "v3":
+                if cv <= 0:
+                    out.append(f"{side}:auto_required_counter_zero:{c_dec}")
+                if v2v != 0:
+                    out.append(f"{side}:auto_forbidden_counter_nonzero:{v2_dec}={v2v}")
+                if v3v <= 0:
+                    out.append(f"{side}:auto_required_counter_zero:{v3_dec}")
+                elif v3v > cv:
+                    out.append(f"{side}:counter_exceeds_common:{v3_dec}={v3v}>{c_dec}={cv}")
 
     pa, pb = fa.get("prepack_eff"), fb.get("prepack_eff")
     if pa is not None and pb is not None and str(pa) != str(pb):

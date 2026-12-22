@@ -323,6 +323,10 @@ class DynamicEngramIndex:
             e.consecutive_full_rejects = 0
 
 
+def _is_nonbool_int(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def _is_valid_shadow_prop(d: object) -> bool:
     if not isinstance(d, dict):
         return False
@@ -330,13 +334,31 @@ def _is_valid_shadow_prop(d: object) -> bool:
     if not isinstance(hit, bool):
         return False
     if not hit:
+        if "tokens" in d and (not isinstance(d["tokens"], list) or len(d["tokens"]) != 0):
+            return False
+        if "len" in d and (not _is_nonbool_int(d["len"]) or d["len"] != 0):
+            return False
         return True
     req_keys = ("matched_n", "key_start", "cont_pos", "len", "support", "origin", "tokens")
-    return all(k in d for k in req_keys) and isinstance(d.get("tokens"), list)
+    if not all(k in d for k in req_keys):
+        return False
+    toks = d.get("tokens")
+    if not isinstance(toks, list) or not all(_is_nonbool_int(t) for t in toks):
+        return False
+    return (
+        _is_nonbool_int(d["matched_n"]) and d["matched_n"] > 0
+        and _is_nonbool_int(d["key_start"]) and d["key_start"] >= 0
+        and _is_nonbool_int(d["cont_pos"]) and d["cont_pos"] >= 0
+        and _is_nonbool_int(d["len"]) and d["len"] == len(toks) and len(toks) > 0
+        and _is_nonbool_int(d["support"]) and d["support"] >= 1
+        and d["origin"] in ("prompt", "generated", "boundary")
+    )
 
 
 def _is_valid_shadow_top3(lst: object) -> bool:
-    return isinstance(lst, list) and all(_is_valid_shadow_prop(x) for x in lst)
+    return isinstance(lst, list) and all(
+        _is_valid_shadow_prop(x) and x.get("hit") is True for x in lst
+    )
 
 
 def _props_match(cpp_p: dict, ref_p: Proposal) -> bool:
@@ -453,6 +475,8 @@ class StrategyStats:
         self.rounds = 0
         self.hits = 0
         self.censored_hits = 0
+        self.verify_measured_hits = 0
+        self.verify_estimated_hits = 0
         self.unmeasured_hits = 0
         self.cooldown_skipped = 0
         self.cand_len_sum = 0
@@ -496,6 +520,7 @@ class StrategyStats:
         rem_out: Optional[int] = None,
         update_ms: Optional[float] = 0.0,
         lookup_unmeasured_reason: Optional[str] = None,
+        verify_is_measured: bool = False,
     ) -> int:
         self.rounds += 1
         self.df2_acc_sum += df2_acc
@@ -561,6 +586,10 @@ class StrategyStats:
 
         virt_emit = min(match_n + 1, emit_cap) if emit_cap is not None else (match_n + 1)
         if verify_ms_for_len is not None:
+            if verify_is_measured:
+                self.verify_measured_hits += 1
+            else:
+                self.verify_estimated_hits += 1
             self.est_uncond_ms_sum += verify_ms_for_len + eff_overhead_ms
             self.est_uncond_comm_sum += virt_emit
         else:
@@ -580,6 +609,13 @@ class StrategyStats:
             )
         )
         lk_all_measured = (lk_status == "measured")
+        verify_cost_status = (
+            "none" if (self.verify_measured_hits == 0 and self.verify_estimated_hits == 0 and self.unmeasured_hits == 0) else (
+                "incomplete" if self.unmeasured_hits > 0 else (
+                    "estimated" if self.verify_estimated_hits > 0 else "measured"
+                )
+            )
+        )
         uncond_tok_s = (1000.0 * self.est_uncond_comm_sum / self.est_uncond_ms_sum) if (lk_all_measured and self.est_uncond_ms_sum > 0) else None
         uncond_gain = ((uncond_tok_s / df2_tok_s - 1.0) if (uncond_tok_s and df2_tok_s) else None)
         cond = [{"pos": j, "eligible": self.cond_elig[j], "matched": self.cond_match[j],
@@ -615,6 +651,7 @@ class StrategyStats:
             "mean_lookup_ms": (self.lookup_ms_sum / self.lookup_measured_rounds) if self.lookup_measured_rounds else None,
             "mean_update_ms": (self.update_ms_sum / self.update_measured_rounds) if self.update_measured_rounds else None,
             "lookup_timing_status": lk_status,
+            "verify_cost_status": verify_cost_status,
             "cond_accept_by_pos": cond,
             "by_origin": by_origin,
             "offline_estimate_uncond_on_hit": {
@@ -736,70 +773,126 @@ def replay_trace_dir(
         ml = "row_major" if pe == "off" else (str(pe) if pe else "default")
         return mq, ml
 
-    default_manifest_meta: Tuple[str, str] = ("default", "default")
+    def _extract_shadow_methods(mobj: dict) -> Optional[List[str]]:
+        sm = (mobj.get("flags") or {}).get("shadow_methods")
+        if isinstance(sm, list) and all(isinstance(x, str) for x in sm):
+            return list(sm)
+        return None
+
+    manifest_errors: List[str] = []
+    legacy_manifest_meta: Optional[Tuple[str, str]] = None
+    legacy_manifest_run_id: Optional[str] = None
+    legacy_shadow_methods: Optional[List[str]] = None
     manifest_by_run_id: Dict[str, Tuple[str, str]] = {}
+    shadow_methods_by_run_id: Dict[str, List[str]] = {}
+    manifest_stem_owner: Dict[str, str] = {}
+    manifest_collisions: set = set()
     manifest_path = os.path.join(trace_dir, "manifest.json")
     if os.path.isfile(manifest_path):
         try:
             with open(manifest_path, "r", encoding="utf-8") as mf:
                 mobj = json.load(mf)
-            default_manifest_meta = _extract_manifest_meta(mobj)
+            if not isinstance(mobj, dict):
+                raise ValueError("manifest.json must be an object")
+            legacy_manifest_meta = _extract_manifest_meta(mobj)
+            legacy_shadow_methods = _extract_shadow_methods(mobj)
             if mobj.get("run_id"):
-                manifest_by_run_id[str(mobj["run_id"])] = default_manifest_meta
-        except (OSError, json.JSONDecodeError):
-            pass
+                legacy_manifest_run_id = str(mobj["run_id"])
+                manifest_by_run_id[legacy_manifest_run_id] = legacy_manifest_meta
+                if legacy_shadow_methods is not None:
+                    shadow_methods_by_run_id[legacy_manifest_run_id] = legacy_shadow_methods
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            manifest_errors.append(f"corrupt_manifest:manifest.json:{exc}")
     for mp in sorted(glob.glob(os.path.join(trace_dir, "manifest_*.json"))):
+        bn = os.path.basename(mp)
         try:
             with open(mp, "r", encoding="utf-8") as mf:
                 mobj = json.load(mf)
+            if not isinstance(mobj, dict):
+                raise ValueError("manifest must be an object")
             meta = _extract_manifest_meta(mobj)
-            if mobj.get("run_id"):
-                manifest_by_run_id[str(mobj["run_id"])] = meta
-            stem = os.path.basename(mp)[len("manifest_"):-len(".json")]
+            sm = _extract_shadow_methods(mobj)
+            rid_m = str(mobj["run_id"]) if mobj.get("run_id") else ""
+            if rid_m:
+                if rid_m in manifest_by_run_id and manifest_by_run_id[rid_m] != meta:
+                    manifest_errors.append(f"conflicting_manifest_run_id:{rid_m}")
+                    manifest_collisions.add(rid_m)
+                else:
+                    manifest_by_run_id[rid_m] = meta
+                    if sm is not None:
+                        shadow_methods_by_run_id[rid_m] = sm
+            stem = bn[len("manifest_"):-len(".json")]
             if stem:
-                manifest_by_run_id[stem] = meta
-        except (OSError, json.JSONDecodeError):
+                if stem in manifest_stem_owner and manifest_stem_owner[stem] != rid_m:
+                    manifest_errors.append(f"manifest_stem_collision:{stem}")
+                    if rid_m:
+                        manifest_collisions.add(rid_m)
+                    if manifest_stem_owner[stem]:
+                        manifest_collisions.add(manifest_stem_owner[stem])
+                else:
+                    manifest_stem_owner[stem] = rid_m
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            manifest_errors.append(f"corrupt_manifest:{bn}:{exc}")
             continue
 
-    def _resolve_req_manifest_meta(req_id: str, st_obj: dict, rlist_obj: List[dict]) -> Tuple[str, str]:
-        for cand in (
-            req_meta.get(req_id, {}).get("run_id"),
-            st_obj.get("run_id"),
-            rlist_obj[0].get("run_id") if rlist_obj else None,
-        ):
-            if cand and str(cand) in manifest_by_run_id:
-                return manifest_by_run_id[str(cand)]
-        # Prefix match on sanitized run_id_<case_id>_...
-        best_key = ""
-        for k in manifest_by_run_id:
-            if (req_id == k or req_id.startswith(k + "_")) and len(k) > len(best_key):
-                best_key = k
-        if best_key:
-            return manifest_by_run_id[best_key]
-        return default_manifest_meta
+    def _comp_key(obj: dict) -> Tuple[str, str]:
+        return (str(obj.get("run_id") or ""), str(obj["request_id"]))
 
-    req_meta: Dict[str, dict] = {}
+    req_meta: Dict[Tuple[str, str], dict] = {}
     if os.path.isfile(reqs_path):
         with open(reqs_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line:
                     obj = json.loads(line)
-                    req_meta[obj["request_id"]] = obj
+                    req_meta[_comp_key(obj)] = obj
 
-    streams: Dict[str, dict] = {}
+    streams: Dict[Tuple[str, str], dict] = {}
+    stream_by_req_only: Dict[str, List[Tuple[str, str]]] = collections.defaultdict(list)
     for p in sorted(glob.glob(os.path.join(ts_dir, "*.json"))):
         with open(p, "r", encoding="utf-8") as f:
             obj = json.load(f)
-            streams[obj["request_id"]] = obj
+            ck = _comp_key(obj)
+            streams[ck] = obj
+            stream_by_req_only[ck[1]].append(ck)
 
-    rounds_by_req: Dict[str, List[dict]] = collections.defaultdict(list)
+    rounds_by_req: Dict[Tuple[str, str], List[dict]] = collections.defaultdict(list)
     with open(rounds_path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if line:
                 r = json.loads(line)
-                rounds_by_req[r["request_id"]].append(r)
+                rounds_by_req[_comp_key(r)].append(r)
+
+    distinct_run_ids = sorted({ck[0] for ck in rounds_by_req.keys() if ck[0]})
+    is_multi_run = (len(distinct_run_ids) > 1 or len(manifest_by_run_id) > 1)
+    manifest_status_by_run: Dict[str, str] = {}
+
+    def _resolve_req_manifest_meta(ck: Tuple[str, str], st_obj: dict, rlist_obj: List[dict]) -> Tuple[str, str, str]:
+        run_id_c = ck[0] or str(req_meta.get(ck, {}).get("run_id") or st_obj.get("run_id") or
+                                (rlist_obj[0].get("run_id") if rlist_obj else "") or "")
+        if run_id_c and run_id_c in manifest_collisions:
+            manifest_status_by_run[run_id_c] = "ineligible_manifest_collision"
+            return ("default", "default", "ineligible_manifest_collision")
+        if run_id_c and run_id_c in manifest_by_run_id:
+            manifest_status_by_run[run_id_c] = "matched"
+            q, l = manifest_by_run_id[run_id_c]
+            return (q, l, "matched")
+        if run_id_c:
+            # Ambiguous single legacy manifest.json MUST NOT be applied across multi-run traces.
+            if legacy_manifest_meta is not None and not is_multi_run and (legacy_manifest_run_id in (None, run_id_c)):
+                manifest_status_by_run[run_id_c] = "matched_legacy"
+                return (legacy_manifest_meta[0], legacy_manifest_meta[1], "matched_legacy")
+            manifest_status_by_run[run_id_c] = "ineligible_missing_or_ambiguous_manifest"
+            return ("default", "default", "ineligible_missing_or_ambiguous_manifest")
+        if legacy_manifest_meta is not None and not is_multi_run:
+            manifest_status_by_run[""] = "matched_legacy"
+            return (legacy_manifest_meta[0], legacy_manifest_meta[1], "matched_legacy")
+        if is_multi_run:
+            manifest_status_by_run[""] = "ineligible_ambiguous_legacy_manifest"
+            return ("default", "default", "ineligible_ambiguous_legacy_manifest")
+        manifest_status_by_run[""] = "missing"
+        return ("default", "default", "missing")
 
     def make_suite() -> Dict[str, StrategyStats]:
         return {
@@ -820,7 +913,9 @@ def replay_trace_dir(
         "eligible_rounds": 0,
         "checked_rounds": 0,
         "mismatches": 0,
+        "schema_errors": 0,
         "by_field": collections.Counter(),
+        "method_expected_rounds": collections.Counter(),
         "method_checked_rounds": collections.Counter(),
         "method_missing_rounds": collections.Counter(),
         "excluded_reasons": collections.Counter(),
@@ -828,7 +923,7 @@ def replay_trace_dir(
     }
     engram_stats = {"total_evictions": 0, "evictions_before_first_round": None, "allocated_bytes_max": 0, "entry_capacity": 0,
                     "build_ns_sum": 0, "lookup_ns_all": [], "update_ns_all": []}
-    structural_errors: List[str] = []
+    structural_errors: List[str] = list(manifest_errors)
     total_requests = 0
     total_rounds = 0
 
@@ -853,20 +948,27 @@ def replay_trace_dir(
                 raise RuntimeError(f"mg_lookup_replay error for {payload.get('request_id')}: {obj['error']}")
             return obj
 
-        for req_id in sorted(rounds_by_req.keys()):
-            if req_id not in streams:
-                structural_errors.append(f"missing_stream:{req_id}")
-                shadow_checks["excluded_reasons"]["missing_stream"] += len(rounds_by_req[req_id])
+        for ck in sorted(rounds_by_req.keys()):
+            run_id_k, req_id = ck
+            stream_key = ck if ck in streams else (
+                stream_by_req_only[req_id][0] if (not run_id_k and len(stream_by_req_only.get(req_id, ())) == 1) else None
+            )
+            if stream_key is None:
+                structural_errors.append(f"missing_stream:{run_id_k}:{req_id}")
+                shadow_checks["excluded_reasons"]["missing_stream"] += len(rounds_by_req[ck])
                 continue
-            st = streams[req_id]
+            st = streams[stream_key]
             prompt_ids = [int(t) for t in st["prompt_ids"]]
             output_ids = [int(t) for t in st["output_ids"]]
             prompt_len = len(prompt_ids)
             case_id = str(st.get("case_id", req_id))
-            rlist = rounds_by_req[req_id]
+            rlist = rounds_by_req[ck]
             rids = [int(r["round_id"]) for r in rlist]
             if len(rids) != len(set(rids)):
-                structural_errors.append(f"duplicate_round_id:{req_id}")
+                structural_errors.append(f"duplicate_round_id:{run_id_k}:{req_id}")
+                continue
+            if rids != sorted(rids):
+                structural_errors.append(f"out_of_order_round_id:{run_id_k}:{req_id}")
                 continue
             rlist = sorted(rlist, key=lambda x: int(x["round_id"]))
 
@@ -924,7 +1026,11 @@ def replay_trace_dir(
                 })
                 hist_check.extend(committed_toks)
 
-            req_quant, req_layout = _resolve_req_manifest_meta(req_id, st, rlist)
+            req_quant, req_layout, req_manifest_st = _resolve_req_manifest_meta(ck, st, rlist)
+            req_cost_eligible = req_manifest_st in ("matched", "matched_legacy", "missing")
+            req_shadow_mask = shadow_methods_by_run_id.get(run_id_k) or (
+                legacy_shadow_methods if (not is_multi_run) else None
+            )
             total_requests += 1
             if use_cpp:
                 pri_resp = call_helper({
@@ -1014,47 +1120,62 @@ def replay_trace_dir(
                 if check_cpp_shadow:
                     sh = r.get("shadow")
                     engram_chk_this = (list(orders_primary) == [4, 8, 16, 32] and use_cpp)
+                    all_methods = ("ngram_full", "ngram_4x4", "prompt_only") + (("engram_top3",) if engram_chk_this else ())
+                    expected_methods = tuple(m for m in all_methods if (req_shadow_mask is None or m in req_shadow_mask))
+                    for fn in expected_methods:
+                        shadow_checks["method_expected_rounds"][fn] += 1
                     if sh is None:
                         shadow_checks["excluded_reasons"]["no_shadow_record"] += 1
-                        for fn in ("ngram_full", "ngram_4x4", "prompt_only"):
+                        for fn in expected_methods:
                             shadow_checks["method_missing_rounds"][fn] += 1
-                        if engram_chk_this:
-                            shadow_checks["method_missing_rounds"]["engram_top3"] += 1
                     elif not isinstance(sh, dict):
+                        shadow_checks["schema_errors"] += 1
                         shadow_checks["excluded_reasons"]["empty_or_malformed_shadow"] += 1
-                        for fn in ("ngram_full", "ngram_4x4", "prompt_only"):
+                        for fn in expected_methods:
                             shadow_checks["method_missing_rounds"][fn] += 1
-                        if engram_chk_this:
-                            shadow_checks["method_missing_rounds"]["engram_top3"] += 1
                     else:
-                        ng_ok = ("ngram_full" in sh and _is_valid_shadow_prop(sh.get("ngram_full")))
-                        ng4_ok = ("ngram_4x4" in sh and _is_valid_shadow_prop(sh.get("ngram_4x4")))
-                        pr_ok = ("prompt_only" in sh and _is_valid_shadow_prop(sh.get("prompt_only")))
-                        eng_ok = (engram_chk_this and "engram_top3" in sh and _is_valid_shadow_top3(sh.get("engram_top3")))
-                        if not (ng_ok or ng4_ok or pr_ok or eng_ok):
+                        present_checks = {
+                            "ngram_full": ("ngram_full" in sh and sh.get("ngram_full") is not None),
+                            "ngram_4x4": ("ngram_4x4" in sh and sh.get("ngram_4x4") is not None),
+                            "prompt_only": ("prompt_only" in sh and sh.get("prompt_only") is not None),
+                            "engram_top3": ("engram_top3" in sh and sh.get("engram_top3") is not None),
+                        }
+                        valid_checks = {
+                            "ngram_full": present_checks["ngram_full"] and _is_valid_shadow_prop(sh.get("ngram_full")),
+                            "ngram_4x4": present_checks["ngram_4x4"] and _is_valid_shadow_prop(sh.get("ngram_4x4")),
+                            "prompt_only": present_checks["prompt_only"] and _is_valid_shadow_prop(sh.get("prompt_only")),
+                            "engram_top3": present_checks["engram_top3"] and _is_valid_shadow_top3(sh.get("engram_top3")),
+                        }
+                        for fn in expected_methods:
+                            if present_checks[fn] and not valid_checks[fn]:
+                                shadow_checks["schema_errors"] += 1
+                                shadow_checks["by_field"][fn] += 1
+                        if not any(valid_checks[fn] for fn in expected_methods):
+                            if not any(present_checks[fn] for fn in expected_methods):
+                                shadow_checks["schema_errors"] += 1
                             shadow_checks["excluded_reasons"]["empty_or_malformed_shadow"] += 1
-                            for fn in ("ngram_full", "ngram_4x4", "prompt_only"):
+                            for fn in expected_methods:
                                 shadow_checks["method_missing_rounds"][fn] += 1
-                            if engram_chk_this:
-                                shadow_checks["method_missing_rounds"]["engram_top3"] += 1
                         else:
                             shadow_checks["eligible_rounds"] += 1
                             shadow_checks["checked_rounds"] += 1
-                            for fn, ok_f, ref_p in (
-                                ("ngram_full", ng_ok, p_ng),
-                                ("ngram_4x4", ng4_ok, p_ng4),
-                                ("prompt_only", pr_ok, p_pr),
+                            for fn, ref_p in (
+                                ("ngram_full", p_ng),
+                                ("ngram_4x4", p_ng4),
+                                ("prompt_only", p_pr),
                             ):
-                                if ok_f:
+                                if fn not in expected_methods:
+                                    continue
+                                if valid_checks[fn]:
                                     shadow_checks["method_checked_rounds"][fn] += 1
                                     if not _props_match(sh[fn], ref_p):
                                         shadow_checks["mismatches"] += 1
                                         shadow_checks["by_field"][fn] += 1
-                                else:
+                                elif not present_checks[fn]:
                                     shadow_checks["method_missing_rounds"][fn] += 1
                                     shadow_checks["excluded_reasons"][f"missing_{fn}"] += 1
-                            if engram_chk_this:
-                                if eng_ok:
+                            if "engram_top3" in expected_methods:
+                                if valid_checks["engram_top3"]:
                                     shadow_checks["method_checked_rounds"]["engram_top3"] += 1
                                     cpp_eng = sh["engram_top3"]
                                     if len(cpp_eng) != len(pri_top3_nocd) or any(
@@ -1064,10 +1185,10 @@ def replay_trace_dir(
                                         shadow_checks["by_field"]["engram_top3"] += 1
                                         if len(shadow_checks["samples"]) < 5:
                                             shadow_checks["samples"].append({
-                                                "req_id": req_id, "round_id": r["round_id"], "field": "engram_top3",
+                                                "run_id": run_id_k, "req_id": req_id, "round_id": r["round_id"], "field": "engram_top3",
                                                 "cpp": cpp_eng, "ref": [p.__dict__ for p in pri_top3_nocd],
                                             })
-                                else:
+                                elif not present_checks["engram_top3"]:
                                     shadow_checks["method_missing_rounds"]["engram_top3"] += 1
                                     shadow_checks["excluded_reasons"]["missing_engram_top3"] += 1
 
@@ -1079,6 +1200,8 @@ def replay_trace_dir(
                 agg_lookup_raw = r.get("lookup_ns")
 
                 def _strategy_overhead(sname: str) -> Tuple[Optional[float], Optional[float], Optional[str]]:
+                    if not req_cost_eligible:
+                        return (None, None, req_manifest_st)
                     if sname == "e23b_ngram_full_uncond":
                         v = r.get("ngram_full_ns")
                         if v is not None:
@@ -1096,13 +1219,15 @@ def replay_trace_dir(
                         u = r.get("index_update_ns")
                         if v is not None and u is not None:
                             return (float(v) / 1e6, float(u) / 1e6, None)
-                        if v is not None:
-                            return (float(v) / 1e6, 0.0, None)
+                        if v is not None and u is None:
+                            return (None, None, "unmeasured_missing_update_ns")
                     elif list(orders_alt) == list(orders_primary):
                         v = r.get("engram_lookup_ns")
                         u = r.get("index_update_ns")
-                        if v is not None:
-                            return (float(v) / 1e6, float(u) / 1e6 if u is not None else 0.0, None)
+                        if v is not None and u is not None:
+                            return (float(v) / 1e6, float(u) / 1e6, None)
+                        if v is not None and u is None:
+                            return (None, None, "unmeasured_missing_update_ns")
                     else:
                         return (None, None, "unmeasured_alt_orders")
                     if agg_lookup_raw is not None and int(agg_lookup_raw) > 0:
@@ -1123,14 +1248,14 @@ def replay_trace_dir(
                     ("e24_alt_oracle3", pick_oracle(alt_top3_nocd), False),
                 ]:
                     l_ms, u_ms, u_rsn = _strategy_overhead(sname)
-                    vms, _meas = lookup_verify_ms(cost_table, prop.len, quant=req_quant,
-                                                  layout=req_layout, kv_len=pos) if (prop and prop.hit) else (None, False)
+                    vms, vmeas = lookup_verify_ms(cost_table, prop.len, quant=req_quant,
+                                                  layout=req_layout, kv_len=pos) if (req_cost_eligible and prop and prop.hit) else (None, False)
                     overall[sname].add_round(case_id, pos, prop, gt_after, df2_acc, df2_ms, l_ms, vms, cd_skip,
                                              df2_emitted=r_emitted_opt, rem_out=r_rem_opt, update_ms=u_ms,
-                                             lookup_unmeasured_reason=u_rsn)
+                                             lookup_unmeasured_reason=u_rsn, verify_is_measured=vmeas)
                     by_case[case_id][sname].add_round(case_id, pos, prop, gt_after, df2_acc, df2_ms, l_ms, vms, cd_skip,
                                                       df2_emitted=r_emitted_opt, rem_out=r_rem_opt, update_ms=u_ms,
-                                                      lookup_unmeasured_reason=u_rsn)
+                                                      lookup_unmeasured_reason=u_rsn, verify_is_measured=vmeas)
                 total_rounds += 1
     finally:
         if proc is not None:
@@ -1163,30 +1288,41 @@ def replay_trace_dir(
     engram_checked = (list(orders_primary) == [4, 8, 16, 32] and use_cpp)
     expected_total_rounds = sum(len(v) for v in rounds_by_req.values())
     per_method_status = {}
+    per_method_counts = {}
+    any_subset_masked = False
     for fn in ("ngram_full", "ngram_4x4", "prompt_only", "engram_top3"):
+        exp_c = shadow_checks["method_expected_rounds"].get(fn, 0)
+        chk_c = shadow_checks["method_checked_rounds"].get(fn, 0)
+        mis_c = shadow_checks["method_missing_rounds"].get(fn, 0)
+        mm_c = shadow_checks["by_field"].get(fn, 0)
+        per_method_counts[fn] = {"checked": chk_c, "expected": exp_c, "missing": mis_c, "mismatches": mm_c}
         if not check_cpp_shadow:
             per_method_status[fn] = "unverified"
         elif fn == "engram_top3" and not engram_checked:
             per_method_status[fn] = "unverified_non_default_orders_or_python"
-        elif shadow_checks["by_field"].get(fn, 0) > 0:
+        elif exp_c == 0 and expected_total_rounds > 0:
+            any_subset_masked = True
+            per_method_status[fn] = "unmasked_skipped"
+        elif mm_c > 0:
             per_method_status[fn] = "failed"
-        elif (expected_total_rounds == 0 or
-              shadow_checks["method_missing_rounds"].get(fn, 0) > 0 or
-              shadow_checks["method_checked_rounds"].get(fn, 0) != expected_total_rounds):
+        elif expected_total_rounds == 0 or mis_c > 0 or chk_c != exp_c:
             per_method_status[fn] = "incomplete"
         else:
+            if exp_c < expected_total_rounds:
+                any_subset_masked = True
             per_method_status[fn] = "verified"
 
     shadow_status = "unverified"
     if check_cpp_shadow:
-        if structural_errors or shadow_checks["mismatches"] > 0 or shadow_checks["checked_rounds"] == 0:
+        if (structural_errors or shadow_checks["mismatches"] > 0 or
+                shadow_checks["schema_errors"] > 0 or shadow_checks["checked_rounds"] == 0):
             shadow_status = "failed"
         elif (shadow_checks["checked_rounds"] != expected_total_rounds or
               any(v > 0 for v in shadow_checks["excluded_reasons"].values()) or
               any(per_method_status[fn] == "incomplete" for fn in ("ngram_full", "ngram_4x4", "prompt_only")) or
-              (engram_checked and per_method_status["engram_top3"] != "verified")):
+              (engram_checked and per_method_status["engram_top3"] == "incomplete")):
             shadow_status = "incomplete"
-        elif not engram_checked:
+        elif not engram_checked or any_subset_masked:
             shadow_status = "partial"
         else:
             shadow_status = "verified"
@@ -1203,6 +1339,7 @@ def replay_trace_dir(
         "max_index_bytes": max_index_bytes,
         "ring_capacity": ring_capacity,
         "structural_errors": structural_errors,
+        "manifest_status_by_run": manifest_status_by_run,
         "engram_runtime": {
             "allocated_bytes_max": engram_stats["allocated_bytes_max"],
             "entry_capacity": engram_stats["entry_capacity"],
@@ -1221,7 +1358,9 @@ def replay_trace_dir(
             "eligible_rounds": shadow_checks["eligible_rounds"],
             "checked_rounds": shadow_checks["checked_rounds"],
             "mismatches": shadow_checks["mismatches"],
+            "schema_errors": shadow_checks["schema_errors"],
             "per_method_status": per_method_status,
+            "per_method_counts": per_method_counts,
             "by_field": dict(shadow_checks["by_field"]),
             "excluded_reasons": dict(shadow_checks["excluded_reasons"]),
             "samples": shadow_checks["samples"],

@@ -3558,6 +3558,21 @@ int main(int argc, char** argv) {
                              << ",\"lookup_eff\":\"" << wg_json_escape(lookup_eff_str) << "\""
                              << ",\"lookup_reason\":\"" << wg_json_escape(lookup_reason_str) << "\""
                              << ",\"lookup_trace\":\"" << wg_json_escape(ink::mg_lookup_trace_mode_name(trace_mode)) << "\""
+                             << ",\"shadow_methods\":[";
+                        {
+                            bool first_sm = true;
+                            auto add_sm = [&](bool en, const char* name) {
+                                if (!en) return;
+                                if (!first_sm) m_ss << ',';
+                                first_sm = false;
+                                m_ss << '"' << name << '"';
+                            };
+                            add_sm(do_ng_full, "ngram_full");
+                            add_sm(do_ng_4x4, "ngram_4x4");
+                            add_sm(do_prompt_only, "prompt_only");
+                            add_sm(do_engram, "engram_top3");
+                        }
+                        m_ss << "]"
                              << ",\"prepack_eff\":\"" << wg_json_escape(sd.prepack_eff) << "\""
                              << ",\"diag_verify_only_k\":" << diag_verify_only_k
                              << ",\"env\":" << wg_warpgrid_env_json() << "}"
@@ -3579,7 +3594,19 @@ int main(int argc, char** argv) {
                              << "}\n";
                         const std::string m_body = m_ss.str();
                         {
-                            std::ofstream mf_run(trace_dir + "/manifest_" + wg_sanitize_id(eff_run_id) + ".json", std::ios::out | std::ios::trunc);
+                            const std::string san = wg_sanitize_id(eff_run_id);
+                            std::string m_run_path = trace_dir + "/manifest_" + san + ".json";
+                            if (std::filesystem::exists(m_run_path, ec)) {
+                                std::ifstream ex_in(m_run_path);
+                                std::string ex_body((std::istreambuf_iterator<char>(ex_in)),
+                                                    std::istreambuf_iterator<char>());
+                                const std::string needle = "\"run_id\":\"" + wg_json_escape(eff_run_id) + "\"";
+                                if (ex_body.find(needle) == std::string::npos) {
+                                    const std::string h8 = wg_sha256_bytes_hex(eff_run_id.data(), eff_run_id.size()).substr(0, 8);
+                                    m_run_path = trace_dir + "/manifest_" + san + "_" + h8 + ".json";
+                                }
+                            }
+                            std::ofstream mf_run(m_run_path, std::ios::out | std::ios::trunc);
                             if (mf_run.is_open()) mf_run << m_body;
                         }
                         const std::string m_def = trace_dir + "/manifest.json";

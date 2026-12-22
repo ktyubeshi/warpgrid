@@ -203,6 +203,12 @@ void run_nvfp4_fast_alu_v3_lut_probe(MuseGlimmerModel& m,
 bool read_df2_aux_taps_snapshot(const MuseGlimmerModel& m, std::vector<uint16_t>& out);
 bool fill_df2_aux_taps_sentinel(MuseGlimmerModel& m, uint16_t bf16_val);
 uint32_t get_df2_aux_stride_test(const MuseGlimmerModel& m);
+void run_post_norm_e41_direct_probe(
+    MuseGlimmerModel& m, bool norm_2bar, bool splitk_kernel, uint32_t D, uint32_t tpg,
+    const uint16_t* sub_in, const uint16_t* post_w_in, const uint16_t* res_in,
+    const uint16_t* next_w_in, const float* partial_in, uint32_t num_splits,
+    int iters, uint16_t* out_res, uint16_t* out_next_norm, uint16_t* out_tap,
+    float post_eps, float next_eps, uint32_t next_centered, bool has_tap);
 } // namespace mg_test_internal
 } // namespace ink
 
@@ -22648,6 +22654,274 @@ int main(int argc, char** argv) {
                             EXPECT_TRUE(got_v == ref_v[mi]);
                         }
                     }
+                }
+            }
+        });
+        run_test("muse_glimmer_wave8_e42_hardening", []() {
+            struct EnvGuard {
+                std::string name;
+                bool had = false;
+                std::string old;
+                explicit EnvGuard(const char* n, const char* val) : name(n) {
+                    if (const char* cur = std::getenv(n)) { had = true; old = cur; }
+                    if (val) setenv(n, val, 1);
+                    else unsetenv(n);
+                }
+                ~EnvGuard() {
+                    if (had) setenv(name.c_str(), old.c_str(), 1);
+                    else unsetenv(name.c_str());
+                }
+            };
+            namespace fs = std::filesystem;
+            const fs::path tmp = fs::temp_directory_path() / "warpgrid_test_mg_w8_e42";
+            std::error_code ec;
+            fs::remove_all(tmp, ec);
+            const fs::path mdir = tmp / "m_i4";
+            const fs::path df2d = tmp / "df2_i4";
+            const fs::path df2d_dup = tmp / "df2_dup";
+            fs::create_directories(mdir);
+            fs::create_directories(df2d);
+            fs::create_directories(df2d_dup);
+            struct Cleanup { fs::path p; ~Cleanup() { std::error_code e; fs::remove_all(p, e); } } cl{tmp};
+
+            const uint32_t sD = 512u, sI = 1024u, sHq = 8u, sHkv = 2u, sHD = 128u, sV = 64u;
+            std::mt19937 rng(4242u);
+            auto f32_to_bf16 = [](float v) -> uint16_t {
+                uint32_t u; std::memcpy(&u, &v, 4);
+                return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            };
+            auto bf16_to_f32 = [](uint16_t b) -> float {
+                uint32_t u = (uint32_t)b << 16; float f; std::memcpy(&f, &u, 4); return f;
+            };
+            auto write_st = [&](const fs::path& dir, const std::string& cfg_json, auto&& fill_fn) {
+                std::ofstream(dir / "config.json") << cfg_json;
+                std::string hdr = "{";
+                std::vector<uint8_t> raw;
+                auto add_t = [&](const std::string& name, const char* dt, const std::vector<size_t>& sh,
+                                 const void* p, size_t nb) {
+                    if (hdr.size() > 1) hdr += ",";
+                    size_t off0 = raw.size();
+                    raw.resize(off0 + nb);
+                    std::memcpy(raw.data() + off0, p, nb);
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                    for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ","; hdr += std::to_string(sh[i]); }
+                    hdr += "],\"data_offsets\":[" + std::to_string(off0) + "," + std::to_string(off0 + nb) + "]}";
+                };
+                auto add_bf16 = [&](const std::string& name, size_t n, float val) {
+                    std::vector<uint16_t> b(n, f32_to_bf16(val));
+                    add_t(name, "BF16", {n}, b.data(), b.size() * 2u);
+                };
+                auto add_bf16_sh = [&](const std::string& name, const std::vector<size_t>& sh) {
+                    size_t n = 1; for (size_t d : sh) n *= d;
+                    std::vector<uint16_t> b(n);
+                    for (auto& x : b) x = f32_to_bf16(((float)(rng() % 2001) - 1000.0f) * 0.0005f);
+                    add_t(name, "BF16", sh, b.data(), b.size() * 2u);
+                };
+                auto add_q = [&](const std::string& p, size_t N, size_t K) {
+                    std::vector<uint8_t> pk(N * (K / 2u));
+                    for (auto& x : pk) x = (uint8_t)(rng() & 0xFFu);
+                    std::vector<uint16_t> sc(N * (K / 256u), (uint16_t)0x211Fu);
+                    std::vector<uint16_t> zp(N * (K / 256u), (uint16_t)0x0000u);
+                    add_t(p + ".weight_packed", "U8", {N, K / 2u}, pk.data(), pk.size());
+                    add_t(p + ".weight_scale", "F16", {N, K / 256u}, sc.data(), sc.size() * 2u);
+                    add_t(p + ".weight_offset", "F16", {N, K / 256u}, zp.data(), zp.size() * 2u);
+                };
+                fill_fn(add_bf16, add_bf16_sh, add_q);
+                hdr += "}";
+                while (hdr.size() % 8 != 0) hdr.push_back(' ');
+                std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                uint64_t hl = (uint64_t)hdr.size();
+                sf.write((const char*)&hl, 8);
+                sf.write(hdr.data(), (std::streamsize)hdr.size());
+                sf.write((const char*)raw.data(), (std::streamsize)raw.size());
+            };
+            const std::string m_cfg =
+                R"({"model_type":"muse_glimmer_text","num_hidden_layers":2,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128,"vocab_size":64,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-5,"layer_types":["sliding_attention","full_attention"]})";
+            auto fill_m = [&](auto& ab, auto&, auto& aq) {
+                aq("model.language_model.embed_tokens", sV, sD);
+                ab("model.language_model.norm.weight", sD, 1.0f);
+                aq("lm_head", sV, sD);
+                for (int l = 0; l < 2; ++l) {
+                    std::string lp = "model.language_model.layers." + std::to_string(l);
+                    ab(lp + ".input_layernorm.weight", sD, 1.0f);
+                    ab(lp + ".post_attention_layernorm.weight", sD, 0.0f);
+                    ab(lp + ".pre_feedforward_layernorm.weight", sD, 1.0f);
+                    ab(lp + ".post_feedforward_layernorm.weight", sD, 0.0f);
+                    aq(lp + ".self_attn.q_proj", sHq * sHD, sD);
+                    aq(lp + ".self_attn.k_proj", sHkv * sHD, sD);
+                    aq(lp + ".self_attn.v_proj", sHkv * sHD, sD);
+                    aq(lp + ".self_attn.gate_proj", sHq * sHD, sD);
+                    aq(lp + ".self_attn.o_proj", sD, sHq * sHD);
+                    aq(lp + ".mlp.gate_proj", sI, sD);
+                    aq(lp + ".mlp.up_proj", sI, sD);
+                    aq(lp + ".mlp.down_proj", sD, sI);
+                }
+            };
+            auto fill_df2 = [&](const fs::path& dst, const char* taps_json) {
+                write_st(dst,
+                    std::string(R"({"num_hidden_layers":2,"hidden_size":512,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128,"intermediate_size":1024,"rms_norm_eps":1e-5,"sliding_window":256,"rope_theta":500000.0,"dflash_config":{"block_size":16,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":)") + taps_json + "}}",
+                    [&](auto& ab, auto& abs, auto& aq) {
+                        aq("fc", sD, 2u * sD); ab("hidden_norm.weight", sD, 1.0f); ab("norm.weight", sD, 1.0f);
+                        abs("candidate_selector.hidden_projection.weight", {16, sD});
+                        abs("candidate_selector.predecessor_codebook", {sV, 16});
+                        abs("candidate_selector.successor_codebook", {sV, 16});
+                        for (int l = 0; l < 2; ++l) {
+                            std::string lp = "layers." + std::to_string(l);
+                            ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 1.0f);
+                            ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                            abs(lp + ".attention_conv.base_kernel", {sD, 4});
+                            abs(lp + ".attention_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            abs(lp + ".mlp_conv.base_kernel", {sD, 4});
+                            abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                            aq(lp + ".self_attn.q_proj", 1024, sD); aq(lp + ".self_attn.k_proj", 256, sD);
+                            aq(lp + ".self_attn.v_proj", 256, sD); aq(lp + ".self_attn.o_proj", sD, 1024);
+                            aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                        }
+                    });
+            };
+            write_st(mdir, m_cfg, fill_m);
+            fill_df2(df2d, "[1,2]");
+            fill_df2(df2d_dup, "[1,1]");
+
+            // 42a: Direct E41 kernel probe across D={6656, 8192, 8196}, tpg={128, 256}, 3 input regimes, 8 iters.
+            {
+                EnvGuard ep("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                ink::MuseGlimmerModel m;
+                m.enable_prefix_snapshots = false;
+                m.load(mdir.string(), 1024, 512, 1);
+                for (uint32_t Dp : {6656u, 8192u, 8196u}) {
+                    for (int pat = 0; pat < 3; ++pat) {
+                        std::vector<uint16_t> sub(Dp), pw(Dp), res(Dp), nw(Dp);
+                        for (uint32_t i = 0; i < Dp; ++i) {
+                            float sv = 0.0f, rv = 0.0f;
+                            if (pat == 1) {
+                                sv = ((float)(rng() % 2001) - 1000.0f) * 0.001f;
+                                rv = ((float)(rng() % 2001) - 1000.0f) * 0.001f;
+                            } else if (pat == 2) {
+                                sv = (i % 64u == 0u) ? 100.0f : 1e-4f;
+                                rv = (i % 128u == 0u) ? -50.0f : 1e-4f;
+                            }
+                            sub[i] = f32_to_bf16(sv);
+                            res[i] = f32_to_bf16(rv);
+                            pw[i] = f32_to_bf16(0.1f * ((float)(int)(i % 5) - 2.0f));
+                            nw[i] = f32_to_bf16(0.05f * ((float)(int)(i % 7) - 3.0f));
+                        }
+                        double ss1 = 0.0;
+                        for (uint32_t i = 0; i < Dp; ++i) { double v = bf16_to_f32(sub[i]); ss1 += v * v; }
+                        double inv1 = 1.0 / std::sqrt(ss1 / (double)Dp + 1e-5);
+                        std::vector<float> ref_r(Dp), ref_n(Dp);
+                        double ss2 = 0.0;
+                        for (uint32_t i = 0; i < Dp; ++i) {
+                            float ur = bf16_to_f32(f32_to_bf16((float)(bf16_to_f32(res[i]) + bf16_to_f32(sub[i]) * inv1 * (bf16_to_f32(pw[i]) + 1.0f))));
+                            ref_r[i] = ur;
+                            ss2 += (double)ur * (double)ur;
+                        }
+                        double inv2 = 1.0 / std::sqrt(ss2 / (double)Dp + 1e-5);
+                        for (uint32_t i = 0; i < Dp; ++i) {
+                            ref_n[i] = bf16_to_f32(f32_to_bf16((float)(ref_r[i] * inv2 * (bf16_to_f32(nw[i]) + 1.0f))));
+                        }
+                        for (uint32_t tpg : {128u, 256u}) {
+                            std::vector<uint16_t> r_off(Dp), n_off(Dp), r_on(Dp), n_on(Dp);
+                            ink::mg_test_internal::run_post_norm_e41_direct_probe(
+                                m, false, false, Dp, tpg, sub.data(), pw.data(), res.data(), nw.data(),
+                                nullptr, 1u, 8, r_off.data(), n_off.data(), nullptr, 1e-5f, 1e-5f, 1u, false);
+                            ink::mg_test_internal::run_post_norm_e41_direct_probe(
+                                m, true, false, Dp, tpg, sub.data(), pw.data(), res.data(), nw.data(),
+                                nullptr, 1u, 8, r_on.data(), n_on.data(), nullptr, 1e-5f, 1e-5f, 1u, false);
+                            for (uint32_t i = 0; i < Dp; ++i) {
+                                float gr = bf16_to_f32(r_on[i]), gn = bf16_to_f32(n_on[i]);
+                                float ro = bf16_to_f32(r_off[i]), no = bf16_to_f32(n_off[i]);
+                                EXPECT_TRUE(std::isfinite(gr) && std::isfinite(gn));
+                                EXPECT_TRUE(std::fabs(gr - ro) <= 1e-2f * (1.0f + std::fabs(ro)));
+                                EXPECT_TRUE(std::fabs(gn - no) <= 1e-2f * (1.0f + std::fabs(no)));
+                                EXPECT_TRUE(std::fabs(gr - ref_r[i]) <= 2e-2f * (1.0f + std::fabs(ref_r[i])));
+                                EXPECT_TRUE(std::fabs(gn - ref_n[i]) <= 2e-2f * (1.0f + std::fabs(ref_n[i])));
+                            }
+                        }
+                        if (Dp <= 8192u) {
+                            std::vector<float> parts(2u * Dp);
+                            for (uint32_t i = 0; i < Dp; ++i) {
+                                float sv = bf16_to_f32(sub[i]);
+                                parts[i] = sv * 0.25f;
+                                parts[Dp + i] = sv * 0.75f;
+                            }
+                            std::vector<uint16_t> r_sk(Dp), n_sk(Dp), tap_sk(Dp + 16u);
+                            ink::mg_test_internal::run_post_norm_e41_direct_probe(
+                                m, true, true, Dp, 256u, sub.data(), pw.data(), res.data(), nw.data(),
+                                parts.data(), 2u, 8, r_sk.data(), n_sk.data(), tap_sk.data(), 1e-5f, 1e-5f, 1u, true);
+                            for (uint32_t i = 0; i < Dp; ++i) {
+                                EXPECT_TRUE(std::isfinite(bf16_to_f32(r_sk[i])) && std::isfinite(bf16_to_f32(n_sk[i])));
+                                EXPECT_TRUE(tap_sk[i] == r_sk[i]);
+                            }
+                            for (uint32_t i = Dp; i < Dp + 16u; ++i) EXPECT_TRUE(tap_sk[i] == 0x5A5Au);
+                        }
+                    }
+                }
+            }
+
+            // 42d: E40 x split-K (4 combos), B={1,2,4}, sentinel check, and multi-tap fallback.
+            {
+                const int32_t bt[4] = {5, 9, 13, 17};
+                const int32_t bslots[4] = {0, 1, 2, 3};
+                const int32_t bpos[4] = {0, 0, 0, 0};
+                const uint16_t kSent = f32_to_bf16(-321.0f);
+                for (int B : {1, 2, 4}) {
+                    std::vector<int32_t> ref_out(B);
+                    std::vector<uint16_t> ref_taps;
+                    for (int sk = 0; sk <= 1; ++sk) {
+                        for (int tn = 0; tn <= 1; ++tn) {
+                            EnvGuard ep("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                            EnvGuard esk("WARPGRID_MG_SPLITK_NORM_FUSION", sk ? "on" : "off");
+                            EnvGuard etn("WARPGRID_MG_TAP_NORM_FUSION", tn ? "on" : "off");
+                            ink::MuseGlimmerModel m;
+                            m.dflash2_dir = df2d.string();
+                            m.draft_k = 7;
+                            m.enable_prefix_snapshots = false;
+                            m.load(mdir.string(), 1024, 512, 4);
+                            EXPECT_TRUE(ink::mg_test_internal::fill_df2_aux_taps_sentinel(m, kSent));
+                            std::vector<int32_t> out(B);
+                            m.begin_bench_trial(false);
+                            m.mark_bench_decode_start();
+                            m.forward_batch_decode_greedy(bt, bslots, bpos, B, out.data());
+                            auto d = m.end_bench_trial();
+                            std::vector<uint16_t> taps;
+                            EXPECT_TRUE(ink::mg_test_internal::read_df2_aux_taps_snapshot(m, taps));
+                            if (sk == 0 && tn == 0) {
+                                ref_out = out;
+                                ref_taps = taps;
+                                EXPECT_TRUE(d.light_tap_copy_calls == 2u);
+                                EXPECT_TRUE(d.light_post_norm_tap_fused_calls == 0u);
+                            } else {
+                                EXPECT_TRUE(out == ref_out);
+                                EXPECT_TRUE(taps == ref_taps);
+                                EXPECT_TRUE(d.light_tap_copy_calls == 0u);
+                                EXPECT_TRUE(d.light_post_norm_tap_fused_calls == 2u);
+                            }
+                            const uint32_t stride = ink::mg_test_internal::get_df2_aux_stride_test(m);
+                            for (size_t ti = 0; ti < 2u; ++ti) {
+                                for (uint32_t r = (uint32_t)B; r < std::min<uint32_t>(stride, (uint32_t)B + 4u); ++r) {
+                                    EXPECT_TRUE(taps[(ti * stride + r) * sD] == kSent);
+                                }
+                            }
+                        }
+                    }
+                }
+                // Multi-tap on same layer must NOT skip copy for either tap
+                {
+                    EnvGuard ep("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+                    EnvGuard etn("WARPGRID_MG_TAP_NORM_FUSION", "on");
+                    ink::MuseGlimmerModel m;
+                    m.dflash2_dir = df2d_dup.string();
+                    m.draft_k = 7;
+                    m.enable_prefix_snapshots = false;
+                    m.load(mdir.string(), 1024, 512, 4);
+                    int32_t out[2] = {};
+                    m.begin_bench_trial(false);
+                    m.mark_bench_decode_start();
+                    m.forward_batch_decode_greedy(bt, bslots, bpos, 2, out);
+                    auto d = m.end_bench_trial();
+                    EXPECT_TRUE(d.light_tap_copy_calls == 2u);
+                    EXPECT_TRUE(d.light_post_norm_tap_fused_calls == 0u);
                 }
             }
         });

@@ -158,22 +158,27 @@ class TestMgWave5Bench(unittest.TestCase):
 
     def test_wave8_p3_nvfp4_v2_v3_and_fast_argmax_counter_checks(self):
         cases = [{"case_id": "c1", "bench_tokens": 256}]
+        z_nv = {"light_nvfp4_fast_alu_decode_calls": 0, "light_nvfp4_alu_v2_decode_calls": 0,
+                "light_nvfp4_alu_v3_decode_calls": 0}
+        v1_nv = {"light_nvfp4_fast_alu_decode_calls": 52, "light_nvfp4_alu_v2_decode_calls": 0,
+                 "light_nvfp4_alu_v3_decode_calls": 0}
         specs = [
-            ("v2_zero_with_common_nonzero", "nvfp4", "off", "v2",
+            ("v2_zero_with_common_nonzero", "nvfp4", "off", "v2", z_nv,
              {"light_nvfp4_fast_alu_decode_calls": 52, "light_nvfp4_alu_v2_decode_calls": 0}),
-            ("v3_zero_with_common_nonzero", "nvfp4", "off", "v3",
-             {"light_nvfp4_fast_alu_decode_calls": 52, "light_nvfp4_alu_v3_decode_calls": 0}),
-            ("v3_from_v1_zero", "nvfp4", "v1", "v3",
-             {"light_nvfp4_fast_alu_decode_calls": 52, "light_nvfp4_alu_v3_decode_calls": 0}),
-            ("fast_argmax_zero", "int4", "off", "on",
+            ("v3_zero_with_common_nonzero", "nvfp4", "off", "v3", z_nv,
+             {"light_nvfp4_fast_alu_decode_calls": 52, "light_nvfp4_alu_v2_decode_calls": 0, "light_nvfp4_alu_v3_decode_calls": 0}),
+            ("v3_from_v1_zero", "nvfp4", "v1", "v3", v1_nv,
+             {"light_nvfp4_fast_alu_decode_calls": 52, "light_nvfp4_alu_v2_decode_calls": 0, "light_nvfp4_alu_v3_decode_calls": 0}),
+            ("fast_argmax_zero", "int4", "off", "on", {},
              {"light_fast_argmax_decode_calls": 0}),
         ]
-        for name, quant, va, vb, db_extra in specs:
+        for name, quant, va, vb, da_extra, db_extra in specs:
             with self.subTest(name=name):
                 invs, rows = _make_pair(quant=quant, b_counter=52)
                 key = "fast_argmax" if name == "fast_argmax_zero" else "nvfp4_fast_alu"
                 rows[0]["flags"][key] = va
                 rows[3]["flags"][key] = vb
+                rows[2].update(da_extra)
                 rows[5].update(db_extra)
                 summary, verdicts = wb.evaluate_ab_run(
                     mode="off", cases_meta=cases, invocations=invs, rows=rows, bootstrap_iters=100,
@@ -181,6 +186,30 @@ class TestMgWave5Bench(unittest.TestCase):
                 self.assertFalse(summary["eligible"], f"{name} unexpectedly eligible")
                 self.assertTrue(any("auto_required_counter_zero" in r for r in verdicts[0]["reasons"]),
                                 f"{name} reasons={verdicts[0]['reasons']}")
+
+    def test_wave8_e42g_nvfp4_alu_symmetric_validation(self):
+        off, on = ({"nvfp4_fast_alu": v} for v in ("off", "v2"))
+        a = dict(light_nvfp4_fast_alu_decode_calls=0, light_nvfp4_alu_v2_decode_calls=0)
+        b = dict(light_nvfp4_fast_alu_decode_calls=10, light_nvfp4_alu_v2_decode_calls=0)
+        for result in (wb._auto_flag_counter_checks(off, on, a, b),
+                       wb._auto_flag_counter_checks(on, off, b, a)):
+            self.assertTrue(any("light_nvfp4_alu_v2_decode_calls" in x for x in result), result)
+        b["light_nvfp4_alu_v2_decode_calls"] = 10
+        self.assertEqual(wb._auto_flag_counter_checks(off, on, a, b), [])
+        self.assertEqual(wb._auto_flag_counter_checks(on, off, b, a), [])
+        # Reject v2 > common, missing counter, negative, NaN, bool, prefill-only
+        self.assertTrue(wb._auto_flag_counter_checks(off, on, a,
+                        dict(light_nvfp4_fast_alu_decode_calls=5, light_nvfp4_alu_v2_decode_calls=6)))
+        self.assertTrue(wb._auto_flag_counter_checks(off, on, {}, b))
+        self.assertTrue(wb._auto_flag_counter_checks(off, on, a,
+                        dict(light_nvfp4_fast_alu_decode_calls=5, light_nvfp4_alu_v2_decode_calls=-1)))
+        self.assertTrue(wb._auto_flag_counter_checks(off, on, a,
+                        dict(light_nvfp4_fast_alu_decode_calls=5, light_nvfp4_alu_v2_decode_calls=float("nan"))))
+        self.assertTrue(wb._auto_flag_counter_checks(off, on, a,
+                        dict(light_nvfp4_fast_alu_decode_calls=True, light_nvfp4_alu_v2_decode_calls=1)))
+        self.assertTrue(wb._auto_flag_counter_checks(off, on, a,
+                        dict(light_nvfp4_fast_alu_calls=10, light_nvfp4_fast_alu_decode_calls=0,
+                             light_nvfp4_alu_v2_calls=10, light_nvfp4_alu_v2_decode_calls=0)))
 
 
 if __name__ == "__main__":
