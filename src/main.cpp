@@ -3317,6 +3317,7 @@ int main(int argc, char** argv) {
                    << ",\"light_fast_argmax_decode_calls\":" << d.light_fast_argmax_decode_calls
                    << ",\"w8_shadow_compared\":" << (w8_st ? w8_st->shadow_compared : 0ull)
                    << ",\"w8_shadow_lcp\":" << (w8_st ? w8_st->shadow_lcp : 0ull)
+                   << ",\"w8_prompt_unavailable\":" << (w8_st ? w8_st->prompt_unavailable : 0ull)
                    << ",\"w8_suffix_rounds\":" << (w8_st ? w8_st->suffix_rounds : 0ull)
                    << ",\"w8_engram_rounds\":" << (w8_st ? w8_st->engram_rounds : 0ull)
                    << ",\"w8_df2_rounds\":" << (w8_st ? w8_st->df2_rounds : 0ull)

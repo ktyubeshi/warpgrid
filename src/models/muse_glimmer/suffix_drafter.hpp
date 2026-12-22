@@ -5,6 +5,7 @@
 // Upstream file SHA-256: 025ed28905873f3b50258f6fbe112098c20e05799af5be2ec44378b48caa974c
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 // MIT License. See LICENSES/Strata-MIT.txt.
+// Wave 14 adds policy-filtered prompt lookup for Cost/Adaptive.
 // Modified for WarpGrid: anchor-before-history adapter, bounded key-bucket cap
 // and eviction counters, snapshot/restore, optional hash-override hook for
 // collision tests, and route telemetry. Upstream exp_race_* helpers are omitted.
@@ -218,6 +219,43 @@ public:
             return res;
         }
         return build_result(best_end, best_len, best_cont, from_cur, from_gen, hlen + 1, true, anchor_tok, eff_max_w);
+    }
+
+    // Cost/Adaptive cannot use generated candidates. Filter each occurrence
+    // before ranking, including a locked cursor. Keep Strata lookup unchanged.
+    template<class Stop>
+    MgSuffixProposal peek_prompt(int32_t anchor, int cap, int min_draft, Stop&& stop) const {
+        const int n = static_cast<int>(hist_.size());
+        if (n < 3 || cap < min_draft) return {};
+        int best = -1, length = 0, count = 0;
+        auto consider = [&](int end, bool cursor) {
+            if (end < 0 || end >= gen_start_ || hist_[end] != anchor) return false;
+            int m = 1;
+            while (m < 64 && end >= m && hist_[end - m] == hist_[n - m]) ++m;
+            if (!cursor && m < 16) return false;
+            const int avail = std::min({gen_start_ - end - 1, cap, kMaxDraft});
+            int len = 0;
+            while (len < avail) {
+                ++len;
+                if (stop(hist_[end + len])) break;
+            }
+            if (len < min_draft) return false;
+            if (m > length || (m == length && len > count)) {
+                best = end;
+                length = m;
+                count = len;
+            }
+            return true;
+        };
+        const bool locked = cursor_locked_ && consider(cursor_pos_, true);
+        if (!locked) {
+            const auto key = gram4_key(hist_[n-3], hist_[n-2], hist_[n-1], anchor);
+            auto it = prompt_index4_.find(key);
+            if (it != prompt_index4_.end())
+                for (auto j = it->second.rbegin(); j != it->second.rend(); ++j) consider(*j, false);
+        }
+        if (best < 0) return {};
+        return build_result(best, length, count, locked, false, n+1, true, anchor, cap+1);
     }
 
     // Commit newly confirmed tokens into Table B (generated output) and update cursor.

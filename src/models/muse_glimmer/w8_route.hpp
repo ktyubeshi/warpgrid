@@ -198,6 +198,7 @@ struct MgW8RoundDecision {
     int verify_w = 0;
     int verify_k = 0;
     MgW8Candidate cand{};
+    bool prompt_unavailable = false;
     bool shadow_suffix_hit = false;
     int shadow_suffix_len = 0;
     int shadow_suffix_match_n = 0;
@@ -209,6 +210,7 @@ struct MgW8RoundDecision {
 
 struct MgW8RouteStats {
     uint64_t total_rounds = 0;
+    uint64_t prompt_unavailable = 0;
     uint64_t suffix_rounds = 0;
     uint64_t engram_rounds = 0;
     uint64_t df2_rounds = 0;
@@ -404,7 +406,14 @@ public:
         };
 
         MgSuffixProposal sp;
-        if (mode_ != MgW8RouteMode::Engram) sp = suffix_.peek_before_anchor(anchor_tok, eff_max_w);
+        if (mode_ == MgW8RouteMode::Adaptive || mode_ == MgW8RouteMode::Cost) {
+            const bool cost = mode_ == MgW8RouteMode::Cost;
+            if (calibrated_ && (cost ? history_size() <= 2048 : !adaptive_.cooldown))
+                sp = suffix_.peek_prompt(anchor_tok, eff_max_d, cost ? 15 : 7, is_stop);
+            dec.prompt_unavailable = !sp.has_draft();
+        } else if (mode_ != MgW8RouteMode::Engram) {
+            sp = suffix_.peek_before_anchor(anchor_tok, eff_max_w);
+        }
         if (sp.has_draft()) {
             dec.shadow_suffix_hit = true;
             dec.shadow_suffix_len = static_cast<int>(sp.draft_tokens.size());
@@ -504,6 +513,7 @@ public:
         auto t0 = std::chrono::steady_clock::now();
         stats_.lookup_ns_sum += static_cast<uint64_t>(std::max<int64_t>(0, dec.lookup_ns));
         ++stats_.total_rounds;
+        if (dec.prompt_unavailable) ++stats_.prompt_unavailable;
         if (mode_ == MgW8RouteMode::Adaptive && has_next_anchor)
             adaptive_.observe(dec.use_cpu_verify ? dec.verify_w : 0, accepted_m, emitted_kv, elapsed_ms);
         if (dec.shadow_suffix_hit) ++stats_.shadow_suffix_hits;

@@ -29166,6 +29166,34 @@ int main(int argc, char** argv) {
         cache.release_slot_blocks(blocks);
         EXPECT_EQ(cache.free_block_count(), 2);
     });
+    run_test("muse_glimmer_wave14_prompt", []() {
+        using namespace ink;
+        for (auto mode : {MgW8RouteMode::Cost, MgW8RouteMode::Adaptive}) {
+            MgW8RouteController rc;
+            EXPECT_TRUE(rc.init(mode, 64, {}, {}, true));
+            std::vector<int32_t> prompt(200);
+            std::iota(prompt.begin(), prompt.end(), 1);
+            for (int scenario : {0, 1, 2, 3}) {
+                auto input = prompt;
+                if (scenario == 2) input.assign(200, 555);
+                if (scenario == 3) {
+                    for (int j=1; j<=16; ++j) input.push_back(j);
+                    input.insert(input.end(), 100, 999);
+                }
+                rc.reset_prompt(input);
+                auto add = [&](int v) { rc.commit_round(v, nullptr, 0, 1, true, v+1, rc.history_size()+1, {}); };
+                if (scenario) for (int j=1; j<=90; ++j) add(j);
+                add(400);
+                for (int j=1; j<16; ++j) add(j);
+                auto d = rc.select_round(16, 128, 128, 64, [](int t){ return t == 999; });
+                EXPECT_EQ(d.use_cpu_verify, scenario != 2);
+                if (scenario == 2) continue;
+                EXPECT_EQ(d.cand.origin, MgMatchOrigin::Prompt);
+                EXPECT_EQ(d.cand.tokens[0], 17);
+                if (mode == MgW8RouteMode::Adaptive) EXPECT_EQ(d.verify_w, 16);
+            }
+        }
+    });
     run_test("muse_glimmer_wave9_adaptive", []() {
         using namespace ink;
         EXPECT_EQ(parse_mg_w8_route_env("adaptive").mode, MgW8RouteMode::Adaptive);
