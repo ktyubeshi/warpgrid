@@ -55,6 +55,8 @@ public:
         std::string sg8_verify;
         std::string gate_up_sg8;
         std::string prefill_gemm;
+        bool w9_direct = false;
+        uint64_t w9_direct_calls = 0;
         std::string prefix_snaps;
         std::string prefix_blit_coalesce;
         std::string kv_only_prefill;

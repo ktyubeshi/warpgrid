@@ -767,6 +767,8 @@ struct MuseGlimmerModel::Impl {
     int sg8_mode = -1;
     MgGateUpSg8Mode gate_up_sg8_mode = MgGateUpSg8Mode::Auto;
     int prefill_gemm_mode = -1;
+    bool w9_direct = false;
+    uint64_t w9_direct_calls = 0;
     int prefix_snaps_mode = -1;
     MgResidentBf16Mode resident_bf16_mode = MgResidentBf16Mode::Off;
     MgResidentBf16Mode resident_bf16_effective = MgResidentBf16Mode::Off;
@@ -1045,6 +1047,7 @@ struct MuseGlimmerModel::Impl {
         light_prepack_weight_bytes = 0;
         light_df2_chained_calls = 0;
         light_target_verify_calls = 0;
+        w9_direct_calls = 0;
         light_qkvg_fused_reduce_calls = 0;
         light_qkvg_fused_reduce_decode_calls = 0;
         light_splitk_norm_fused_calls = 0;
@@ -2606,8 +2609,10 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 31u) / 32u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max &&
+                   (M <= kPrefillMpp64Max || (w9_direct && i4 && M <= 2048u && !resident_bf16_active)) &&
                    W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && k_ok_q && l_gemm64 != nil) {
+            if (M > kPrefillMpp64Max) ++w9_direct_calls;
             record_pso_dispatch(l_gemm64, caller);
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp64, M);
             [enc setComputePipelineState:l_gemm64];
@@ -2904,8 +2909,10 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&qp length:sizeof(qp) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(tgx, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max &&
+                   (M <= kPrefillMpp64Max || (w9_direct && i4 && M <= 2048u && !resident_bf16_active)) &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && l_qkvg64 != nil) {
+            if (M > kPrefillMpp64Max) ++w9_direct_calls;
             record_pso_dispatch(l_qkvg64, LinearCaller::Other);
             if (trace_dispatch) qkvg_mpp64_calls++;
             MgNvfp4QkvgParams qp{
@@ -3125,8 +3132,10 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 63u) / 64u, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max &&
+                   (M <= kPrefillMpp64Max || (w9_direct && i4 && M <= 2048u && !resident_bf16_active)) &&
                    I > 0u && D > 0u && (D & 63u) == 0u && l_gate_up64 != nil) {
+            if (M > kPrefillMpp64Max) ++w9_direct_calls;
             record_pso_dispatch(l_gate_up64, LinearCaller::Other);
             if (trace_dispatch) gate_up_mpp64_calls++;
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
@@ -3898,6 +3907,8 @@ struct MuseGlimmerModel::Impl {
         d.light_prepack_weight_bytes = light_prepack_weight_bytes;
         d.light_df2_chained_calls = light_df2_chained_calls;
         d.light_target_verify_calls = light_target_verify_calls;
+        d.w9_direct = w9_direct;
+        d.w9_direct_calls = w9_direct_calls;
         d.light_qkvg_fused_reduce_calls = light_qkvg_fused_reduce_calls;
         d.light_qkvg_fused_reduce_decode_calls = light_qkvg_fused_reduce_decode_calls;
         d.light_splitk_norm_fused_calls = light_splitk_norm_fused_calls;
@@ -5081,6 +5092,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             }
         }
     }
+    const char* w9_prefill = std::getenv("WARPGRID_MG_W9_PREFILL");
+    impl_->w9_direct = w9_prefill && std::strcmp(w9_prefill, "direct") == 0;
     impl_->prefill_gemm_mode = -1;
     if (const char* pgev = std::getenv("WARPGRID_MG_PREFILL_GEMM"); pgev && pgev[0] != '\0') {
         if (std::strcmp(pgev, "auto") == 0) {

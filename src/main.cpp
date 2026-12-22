@@ -3167,6 +3167,7 @@ int main(int argc, char** argv) {
                    << ",\"df2_attn_gqa\":\"" << wg_json_escape(sd.df2_attn_gqa) << "\""
                    << ",\"sg8_verify\":\"" << wg_json_escape(sd.sg8_verify) << "\""
                    << ",\"gate_up_sg8\":\"" << wg_json_escape(sd.gate_up_sg8) << "\""
+                   << ",\"w9_prefill\":\"" << (sd.w9_direct ? "direct" : "off") << "\""
                    << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
                    << ",\"prefix_snaps\":\"" << wg_json_escape(sd.prefix_snaps) << "\""
                    << ",\"prefix_blit_coalesce\":\"" << wg_json_escape(sd.prefix_blit_coalesce) << "\""
@@ -3286,6 +3287,7 @@ int main(int argc, char** argv) {
                    << ",\"light_prepack_qkvg_calls\":" << d.light_prepack_qkvg_calls
                    << ",\"light_prepack_weight_bytes\":" << d.light_prepack_weight_bytes
                    << ",\"light_df2_chained_calls\":" << d.light_df2_chained_calls
+                   << ",\"w9_direct_calls\":" << d.w9_direct_calls
                    << ",\"light_target_verify_calls\":" << d.light_target_verify_calls
                    << ",\"light_qkvg_fused_reduce_calls\":" << d.light_qkvg_fused_reduce_calls
                    << ",\"light_qkvg_fused_reduce_decode_calls\":" << d.light_qkvg_fused_reduce_decode_calls
