@@ -28572,9 +28572,10 @@ int main(int argc, char** argv) {
                 in.num_layers = 52u; in.D = 6656u; in.I = 19968u;
                 in.Hq = 32u; in.Hkv = 2u; in.HD = 128u;
                 auto p0 = ink::muse_glimmer_resolve_exec_profile(in);
-                EXPECT_TRUE(!p0.qkvg_fused_reduce_enabled);
+                const bool is_m3 = (prof == ink::MgOptProfile::M3Ultra || prof == ink::MgOptProfile::M3UltraFast);
+                EXPECT_EQ(p0.qkvg_fused_reduce_enabled, is_m3);
                 EXPECT_TRUE(!p0.splitk_norm_fusion_enabled);
-                EXPECT_TRUE(!p0.nvfp4_fast_alu_enabled);
+                EXPECT_EQ(p0.nvfp4_fast_alu_enabled, (is_m3 && !is_i4));
 
                 in.qkvg_fused_reduce_mode = 1;
                 in.splitk_norm_fusion_mode = 1;

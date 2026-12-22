@@ -1556,9 +1556,9 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
         p.df2_fused_linear_enabled = true;
         p.packed_unpack_enabled = in.is_int4;
         p.lm_head_bn64_enabled = false;
-        p.qkvg_fused_reduce_enabled = false;
+        p.qkvg_fused_reduce_enabled = true;
         p.splitk_norm_fusion_enabled = false;
-        p.nvfp4_fast_alu_enabled = false;
+        p.nvfp4_fast_alu_enabled = !in.is_int4;
         p.gqa_balanced_split_enabled = false;
         p.df2_attn_gqa_kind = 2;
         p.df2_attn_gqa_enabled = true;
