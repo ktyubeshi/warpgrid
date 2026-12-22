@@ -6,6 +6,7 @@
 #include "prefix_cache.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/w8_route.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
@@ -339,6 +340,21 @@ class OpenAIServer : public HttpServerBase {
                                      mg_spec_policy == MgSpecPolicy::Both);
         const MgM3SpecCostModel mg_m3_cost;
         std::vector<MgM3DraftLengthController> mg_draft_ctrls((size_t)std::max(1, max_slots));
+        const auto w8_env_s = parse_mg_w8_route_env(std::getenv("WARPGRID_MG_W8_ROUTE"));
+        const auto w8_mw_s = parse_mg_w8_max_w_env(std::getenv("WARPGRID_MG_W8_MAX_W"), 8);
+        MgW8RouteController w8_route_s;
+        if (is_mg && w8_env_s.mode != MgW8RouteMode::Off) {
+            const auto l_env_s = parse_mg_lookup_env(std::getenv("WARPGRID_MG_LOOKUP"));
+            const auto w8_res_s = resolve_mg_w8_route(
+                w8_env_s, w8_mw_s, l_env_s.mode, /*is_greedy=*/true,
+                !model_.dflash2_dir.empty(), /*logits_override=*/false, max_slots, model_.draft_k);
+            if (w8_res_s.effective != MgW8RouteMode::Off) {
+                MgSuffixConfig scfg;
+                scfg.upstream_compat = true;
+                scfg.max_width = w8_res_s.max_w;
+                (void)w8_route_s.init(w8_res_s.effective, w8_res_s.max_w, MgDynamicEngramConfig{}, scfg);
+            }
+        }
         (void)eff_mg_spec_policy;
 #else
         const bool env_vcap_enabled = !vcap_explicit_off;
@@ -962,6 +978,11 @@ class OpenAIServer : public HttpServerBase {
                     if (r->grammar) r->grammar->on_token(first_tok);
                     r->generated = 1;
                     r->push_token(first_tok);
+#if defined(WARPGRID_METAL)
+                    if (w8_route_s.active() && r->slot_id == 0 && r->temperature <= 0.0f) {
+                        w8_route_s.reset_prompt(r->prompt_ids);
+                    }
+#endif
                     publish_slot(r);
                     defer_heavy_for_ttft = true;
                     if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
@@ -1050,6 +1071,10 @@ class OpenAIServer : public HttpServerBase {
                 const std::vector<std::vector<std::pair<double, int32_t>>>* q_ptr = nullptr;
                 int verify_k = cur_k;
                 bool did_chained_verify = false;
+                bool did_w8_cpu_verify = false;
+#if defined(WARPGRID_METAL)
+                MgW8RoundDecision w8_dec_s{};
+#endif
                 auto t_vcap0 = std::chrono::steady_clock::now();
 #if defined(WARPGRID_METAL)
                 const bool round_vcap_active = use_m3_vcap || (!use_m3_mg_spec && env_vcap_enabled);
@@ -1059,14 +1084,30 @@ class OpenAIServer : public HttpServerBase {
                 if (is_df2 && r->slot_id == 0 && r->temperature <= 0.0f && !need_logits_verify &&
                     !r->grammar_active() && !r->dry_tracker.enabled() &&
                     force_verify_k == 0 && !round_vcap_active) {
-                    if constexpr (requires(ModelT& m, int32_t a, int p, int k, int32_t* d, int32_t* v, int s) {
-                        { m.draft_and_verify_greedy_round(a, p, k, d, v, s) } -> std::same_as<bool>;
-                    }) {
-                        did_chained_verify = model_.draft_and_verify_greedy_round(
-                            r->last_tok, r->pos, cur_k, drafts, verify_out, 0);
+#if defined(WARPGRID_METAL)
+                    if (w8_route_s.active()) {
+                        w8_dec_s = w8_route_s.select_round(
+                            r->last_tok, ctx_rem, rem, 8,
+                            [&](int32_t t) { return tok_.is_stop_token(t); });
+                        if (w8_dec_s.use_cpu_verify && w8_dec_s.verify_k > 0 && w8_dec_s.verify_k < kMaxDraftTokens) {
+                            verify_k = w8_dec_s.verify_k;
+                            for (int j = 0; j < verify_k; ++j) drafts[j] = w8_dec_s.cand.tokens[(size_t)j];
+                            did_w8_cpu_verify = true;
+                        }
+                    }
+#endif
+                    if (!did_w8_cpu_verify) {
+                        if constexpr (requires(ModelT& m, int32_t a, int p, int k, int32_t* d, int32_t* v, int s) {
+                            { m.draft_and_verify_greedy_round(a, p, k, d, v, s) } -> std::same_as<bool>;
+                        }) {
+                            did_chained_verify = model_.draft_and_verify_greedy_round(
+                                r->last_tok, r->pos, cur_k, drafts, verify_out, 0);
+                        }
                     }
                 }
-                if (did_chained_verify) {
+                if (did_w8_cpu_verify) {
+                    // CPU candidate already staged in drafts[0..verify_k-1]; target verify runs below.
+                } else if (did_chained_verify) {
                     verify_k = cur_k;
                 } else if (is_df2 && r->temperature > 0.0f) {
                     DFlash2SelectParams sel_p{};
@@ -1167,6 +1208,11 @@ class OpenAIServer : public HttpServerBase {
                     else if (acc <= verify_k - 2 && r->dyn_k > 3) r->dyn_k--;
                 }
                 int emitted = std::min(acc + 1, std::max(1, rem));
+                if (did_w8_cpu_verify) {
+                    for (int j = 0; j < acc; ++j) {
+                        if (tok_.is_stop_token(drafts[j])) { emitted = j + 1; break; }
+                    }
+                }
                 if (emitted < verify_k + 1) model_.rollback_conv_states(emitted);
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
                     slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + verify_k + 1);
@@ -1208,6 +1254,12 @@ class OpenAIServer : public HttpServerBase {
                     if (tok_.is_stop_token(r->last_tok)) done = true;
                 }
                 r->pos += emitted;
+#if defined(WARPGRID_METAL)
+                if (w8_route_s.active() && r->slot_id == 0 && r->temperature <= 0.0f) {
+                    const bool has_na = (!done && r->generated < r->max_tokens);
+                    w8_route_s.commit_round(verify_in[0], drafts, acc, emitted, has_na, next_tok, r->pos, w8_dec_s);
+                }
+#endif
                 publish_slot(r);
                 if (done || r->generated >= r->max_tokens) {
                     r->mark_done();

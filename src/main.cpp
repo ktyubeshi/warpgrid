@@ -4,6 +4,7 @@
 #include "models/qwen4/metal/model.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/muse_glimmer/spec_lookup.hpp"
+#include "models/muse_glimmer/w8_route.hpp"
 #include "models/nemochonk/metal/model.hpp"
 #include "metal/deepseek_v41_metal.hpp"
 #include "deepseek_server.hpp"
@@ -3122,7 +3123,11 @@ int main(int argc, char** argv) {
             auto emit_startup_jsonl = [&](std::ofstream& jf, const std::string& run_id_s,
                                           const std::string& lreq = "off",
                                           const std::string& leff = "off",
-                                          const std::string& lreason = "not_gen") {
+                                          const std::string& lreason = "not_gen",
+                                          const std::string& w8_req = "off",
+                                          const std::string& w8_eff = "off",
+                                          const std::string& w8_reason = "disabled",
+                                          int w8_max_w = 8) {
                 if (!jf.is_open()) return;
                 const auto sd = mgmodel.startup_diagnostics();
                 ink::RuntimeProfile rp;
@@ -3178,6 +3183,10 @@ int main(int argc, char** argv) {
                    << ",\"lookup_req\":\"" << wg_json_escape(lreq) << "\""
                    << ",\"lookup_eff\":\"" << wg_json_escape(leff) << "\""
                    << ",\"lookup_reason\":\"" << wg_json_escape(lreason) << "\""
+                   << ",\"w8_route_req\":\"" << wg_json_escape(w8_req) << "\""
+                   << ",\"w8_route_eff\":\"" << wg_json_escape(w8_eff) << "\""
+                   << ",\"w8_route_reason\":\"" << wg_json_escape(w8_reason) << "\""
+                   << ",\"w8_max_w\":" << w8_max_w
                    << ",\"prepack_req\":\"" << wg_json_escape(sd.prepack_req) << "\""
                    << ",\"prepack_eff\":\"" << wg_json_escape(sd.prepack_eff) << "\""
                    << ",\"prepack_scope\":\"" << wg_json_escape(sd.prepack_scope) << "\""
@@ -3212,7 +3221,8 @@ int main(int argc, char** argv) {
             auto emit_diag_jsonl = [&](std::ofstream& jf, const std::string& run_id_s, int pair_id_v,
                                        const std::string& case_id_s, int trial_idx,
                                        const ink::MuseGlimmerModel::BenchDiagnostics& d,
-                                       int m_val, int kv_len_val) {
+                                       int m_val, int kv_len_val,
+                                       const ink::MgW8RouteStats* w8_st = nullptr) {
                 if (!jf.is_open()) return;
                 const char* dom_kernel = d.attn_gqa_devq64 > 0 ? "gqa_devq64"
                                        : d.attn_gqa_sram32 > 0 ? "gqa_sram32"
@@ -3299,6 +3309,17 @@ int main(int argc, char** argv) {
                    << ",\"light_norm_2bar_decode_calls\":" << d.light_norm_2bar_decode_calls
                    << ",\"light_fast_argmax_calls\":" << d.light_fast_argmax_calls
                    << ",\"light_fast_argmax_decode_calls\":" << d.light_fast_argmax_decode_calls
+                   << ",\"w8_shadow_compared\":" << (w8_st ? w8_st->shadow_compared : 0ull)
+                   << ",\"w8_shadow_lcp\":" << (w8_st ? w8_st->shadow_lcp : 0ull)
+                   << ",\"w8_suffix_rounds\":" << (w8_st ? w8_st->suffix_rounds : 0ull)
+                   << ",\"w8_engram_rounds\":" << (w8_st ? w8_st->engram_rounds : 0ull)
+                   << ",\"w8_df2_rounds\":" << (w8_st ? w8_st->df2_rounds : 0ull)
+                   << ",\"w8_suffix_accepted\":" << (w8_st ? w8_st->suffix_accepted : 0ull)
+                   << ",\"w8_engram_accepted\":" << (w8_st ? w8_st->engram_accepted : 0ull)
+                   << ",\"w8_shadow_suffix_hits\":" << (w8_st ? w8_st->shadow_suffix_hits : 0ull)
+                   << ",\"w8_shadow_engram_hits\":" << (w8_st ? w8_st->shadow_engram_hits : 0ull)
+                   << ",\"w8_lookup_ns\":" << (w8_st ? w8_st->lookup_ns_sum : 0ull)
+                   << ",\"w8_update_ns\":" << (w8_st ? w8_st->update_ns_sum : 0ull)
                    << ",\"fallback_reason\":\"" << wg_json_escape(d.attn_fallback_summary) << "\""
                    << ",\"current_allocated_bytes\":" << d.current_allocated_bytes
                    << ",\"rss_max_bytes\":" << rss_bytes
@@ -3441,6 +3462,11 @@ int main(int argc, char** argv) {
                     const auto lookup_res = ink::resolve_mg_lookup_mode(
                         lookup_env, /*is_greedy=*/true, mgmodel.df2.loaded,
                         mgmodel.spec_ngram, mgmodel.max_slots, eff_cfg_k);
+                    const auto w8_env = ink::parse_mg_w8_route_env(std::getenv("WARPGRID_MG_W8_ROUTE"));
+                    const auto w8_mw_env = ink::parse_mg_w8_max_w_env(std::getenv("WARPGRID_MG_W8_MAX_W"), 8);
+                    const auto w8_res = ink::resolve_mg_w8_route(
+                        w8_env, w8_mw_env, lookup_res.effective, /*is_greedy=*/true,
+                        mgmodel.df2.loaded, /*logits_override=*/false, mgmodel.max_slots, eff_cfg_k);
                     const auto engram_gate = ink::parse_mg_engram_gate_env(std::getenv("WARPGRID_MG_ENGRAM_GATE"));
                     bool shadow_active = (lookup_res.effective == ink::MgLookupMode::Shadow);
                     bool active_bypass_mode =
@@ -3498,10 +3524,26 @@ int main(int argc, char** argv) {
                             lookup_reason_str = "engram_init_failed";
                         }
                     }
+                    ink::MgW8RouteController w8_route;
+                    std::string w8_eff_str = ink::mg_w8_route_mode_name(w8_res.effective);
+                    std::string w8_reason_str = w8_res.reason;
+                    if (w8_res.effective != ink::MgW8RouteMode::Off) {
+                        ink::MgSuffixConfig scfg;
+                        scfg.upstream_compat = true;
+                        scfg.max_width = w8_res.max_w;
+                        if (!w8_route.init(w8_res.effective, w8_res.max_w, engram_cfg, scfg)) {
+                            w8_eff_str = "off";
+                            w8_reason_str = "w8_init_failed";
+                        }
+                    }
                     emit_startup_jsonl(jf, eff_run_id,
                                        ink::mg_lookup_mode_name(lookup_env.mode),
                                        lookup_eff_str,
-                                       lookup_reason_str);
+                                       lookup_reason_str,
+                                       ink::mg_w8_route_mode_name(w8_env.mode),
+                                       w8_eff_str,
+                                       w8_reason_str,
+                                       w8_res.max_w);
                     auto ensure_trace_manifest = [&]() {
                         if (manifest_written || trace_mode == ink::MgLookupTraceMode::Off || trace_dir.empty()) return;
                         std::error_code ec;
@@ -3657,6 +3699,12 @@ int main(int argc, char** argv) {
                             auto ti1 = std::chrono::steady_clock::now();
                             index_build_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ti1 - ti0).count();
                         }
+                        if (w8_route.active()) {
+                            auto ti0 = std::chrono::steady_clock::now();
+                            w8_route.reset_prompt(prompt_ids);
+                            auto ti1 = std::chrono::steady_clock::now();
+                            index_build_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(ti1 - ti0).count();
+                        }
                         struct ShadowSummary {
                             int64_t rounds = 0;
                             int64_t ng_hits = 0, ng4_hits = 0, pr_hits = 0, eng1_hits = 0, eng3_hits = 0;
@@ -3700,11 +3748,14 @@ int main(int argc, char** argv) {
                         int spec_rounds = 0;
                         int spec_accepted = 0;
                         std::string stop_reason = "length";
-                        std::string trial_fallback_note = engram_init_failed ? "engram_init_failed" : "";
+                        std::string trial_fallback_note = engram_init_failed ? "engram_init_failed"
+                            : (w8_env.mode != ink::MgW8RouteMode::Off && !w8_route.active() ? w8_reason_str : "");
                         struct RoundRec {
                             int draft_k, verify_k, verify_m, accepted, committed, emitted;
                             double draft_ms, verify_ms, commit_ms, round_ms;
                             std::string stop_r;
+                            const char* source;
+                            int64_t lookup_ns;
                         };
                         std::vector<RoundRec> rounds;
                         if (has_spec_loop) {
@@ -3718,11 +3769,12 @@ int main(int argc, char** argv) {
                             ink::MgM3SpecCostModel m3_cost;
                             ink::MgM3DraftLengthController dctrl;
                             dctrl.reset(std::min(cfg_k, 7));
-                            std::vector<int32_t> drafts((size_t)cfg_k);
+                            const size_t w8_buf_cap = (size_t)std::max(cfg_k, w8_route.active() ? (w8_route.max_w() - 1) : 0);
+                            std::vector<int32_t> drafts(w8_buf_cap);
                             std::vector<ink::DraftTokenDist> q_dists((size_t)cfg_k);
                             std::vector<float> confs((size_t)cfg_k);
-                            std::vector<int32_t> vin((size_t)(cfg_k + 1));
-                            std::vector<int32_t> vout((size_t)(cfg_k + 1));
+                            std::vector<int32_t> vin(w8_buf_cap + 1u);
+                            std::vector<int32_t> vout(w8_buf_cap + 1u);
                             while (gen_steps + 1 < bench_tokens) {
                                 if (tok.is_stop_token(next_tok)) { stop_reason = "eos"; break; }
                                 const int rem_out = std::max(1, bench_tokens - (gen_steps + 1));
@@ -3743,6 +3795,7 @@ int main(int argc, char** argv) {
                                 bool r_anchor_appended_inflight = false;
                                 bool used_bypass = false;
                                 bool used_engram_bypass = false;
+                                ink::MgW8RoundDecision w8_dec{};
                                 ink::MgLookupProposal active_prop;
                                 bool had_pending = false;
                                 ink::MgLookupProposal p_ng, p_ng4, p_pr;
@@ -3839,7 +3892,30 @@ int main(int argc, char** argv) {
                                 const char* r_source = "df2_chained";
                                 auto te0 = e22_enabled ? std::chrono::steady_clock::now() : tr0;
 
-                                if (used_bypass) {
+                                if (w8_route.active() && !used_bypass && diag_verify_only_k == 0) {
+                                    const int model_max_vw = 8;
+                                    w8_dec = w8_route.select_round(
+                                        round_anchor, ctx_rem, rem_out, model_max_vw,
+                                        [&](int32_t t) { return tok.is_stop_token(t); });
+                                    if (w8_dec.use_cpu_verify && w8_dec.verify_k > 0 &&
+                                        w8_dec.verify_k <= (int)drafts.size()) {
+                                        used_bypass = true;
+                                        vk = w8_dec.verify_k;
+                                        nd = vk;
+                                        for (int i = 0; i < vk; ++i) drafts[(size_t)i] = w8_dec.cand.tokens[(size_t)i];
+                                        vin[0] = round_anchor;
+                                        for (int i = 0; i < vk; ++i) vin[(size_t)(i + 1)] = drafts[(size_t)i];
+                                        auto tr_v0 = std::chrono::steady_clock::now();
+                                        mgmodel.forward_verify_greedy(vin.data(), vk + 1, pos, vout.data(), 0);
+                                        auto tr_v1 = std::chrono::steady_clock::now();
+                                        verify_ms = std::chrono::duration<double, std::milli>(tr_v1 - tr_v0).count();
+                                        r_verify_only_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tr_v1 - tr_v0).count();
+                                        r_source = (w8_dec.cand.primary_source == ink::MgW8PrimarySource::Suffix)
+                                            ? "w8_suffix" : "w8_engram";
+                                    }
+                                }
+
+                                if (used_bypass && !w8_dec.use_cpu_verify) {
                                     vk = std::min({active_prop.len, cur_dk, ctx_rem, (int)drafts.size()});
                                     if (vk > 0) {
                                         for (int i = 0; i < vk; ++i) drafts[(size_t)i] = active_prop.tokens[(size_t)i];
@@ -3941,6 +4017,19 @@ int main(int argc, char** argv) {
                                 while (acc < vk && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
                                 int emitted_kv = acc + 1;
                                 auto tr_c0 = std::chrono::steady_clock::now();
+                                int kept_preview = 0;
+                                bool preview_eos = false;
+                                for (int i = 0; i < acc && gen_steps + 1 + kept_preview < bench_tokens; ++i) {
+                                    ++kept_preview;
+                                    if (tok.is_stop_token(drafts[(size_t)i])) { preview_eos = true; break; }
+                                }
+                                if (!preview_eos && gen_steps + 1 + kept_preview < bench_tokens) {
+                                    ++kept_preview;
+                                    if (tok.is_stop_token(vout[(size_t)acc])) preview_eos = true;
+                                }
+                                if (preview_eos || gen_steps + 1 + kept_preview >= bench_tokens) {
+                                    emitted_kv = std::max(1, std::min(emitted_kv, kept_preview));
+                                }
                                 mgmodel.rollback_conv_states(emitted_kv, 0);
                                 mgmodel.commit_dspark_context(emitted_kv, pos, 0, 0);
                                 auto tr_c1 = std::chrono::steady_clock::now();
@@ -3988,6 +4077,12 @@ int main(int argc, char** argv) {
                                         ++gen_steps;
                                         ++kept;
                                     }
+                                    broke_eos = tok.is_stop_token(next_tok);
+                                }
+                                if (w8_route.active()) {
+                                    const bool has_na = (!broke_eos && gen_steps + 1 < bench_tokens);
+                                    w8_route.commit_round(round_anchor, drafts.data(), acc, emitted_kv,
+                                                          has_na, next_tok, (int64_t)(pos + emitted_kv), w8_dec);
                                 }
                                 auto tr1 = std::chrono::steady_clock::now();
                                 const double round_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
@@ -4060,7 +4155,7 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 pos += emitted_kv;
-                                if (log_trial) rounds.push_back({cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop});
+                                if (log_trial) rounds.push_back({cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop, r_source, w8_dec.lookup_ns});
                                 if (broke_eos) break;
                             }
                         } else {
@@ -4140,7 +4235,8 @@ int main(int argc, char** argv) {
                                << ",\"fallback_reason\":\"" << wg_json_escape(eff_trial_fallback) << "\""
                                << "}\n";
                             emit_diag_jsonl(jf, eff_run_id, pid, case_id_s, trial_idx, diag,
-                                            has_spec_loop ? (eff_cfg_k + 1) : 1, pos);
+                                            has_spec_loop ? (eff_cfg_k + 1) : 1, pos,
+                                            w8_route.active() ? &w8_route.stats() : nullptr);
                             for (const auto& rr : rounds) {
                                 jf << "{\"type\":\"spec_round\""
                                    << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
@@ -4149,6 +4245,8 @@ int main(int argc, char** argv) {
                                    << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
                                    << ",\"trial_idx\":" << trial_idx
                                    << ",\"draft_k\":" << rr.draft_k
+                                   << ",\"source\":\"" << rr.source << "\""
+                                   << ",\"w8_lookup_ns\":" << rr.lookup_ns
                                    << ",\"verify_k\":" << rr.verify_k
                                    << ",\"verify_m\":" << rr.verify_m
                                    << ",\"accepted\":" << rr.accepted

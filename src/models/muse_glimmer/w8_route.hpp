@@ -1,0 +1,449 @@
+#pragma once
+// Wave 8 E44/E45/E46 unified CPU route selector (SuffixDrafter + Dynamic Engram + DF2).
+// Pure C++20, zero Metal dependencies. Shared identically by CLI (src/main.cpp) and Server (src/server.hpp).
+
+#include "models/muse_glimmer/spec_lookup.hpp"
+#include "models/muse_glimmer/suffix_drafter.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ink {
+
+inline constexpr int kMgW8MaxVerifyWidth = 64;
+
+enum class MgW8RouteMode : uint8_t {
+    Off = 0,
+    Shadow = 1,
+    Suffix = 2,
+    Hybrid = 3,
+};
+
+inline const char* mg_w8_route_mode_name(MgW8RouteMode m) {
+    switch (m) {
+        case MgW8RouteMode::Off: return "off";
+        case MgW8RouteMode::Shadow: return "shadow";
+        case MgW8RouteMode::Suffix: return "suffix";
+        case MgW8RouteMode::Hybrid: return "hybrid";
+    }
+    return "off";
+}
+
+enum MgW8SourceBit : uint8_t {
+    kMgW8SrcNone = 0,
+    kMgW8SrcSuffix = 1,
+    kMgW8SrcEngram = 2,
+    kMgW8SrcDf2 = 4,
+};
+
+enum class MgW8PrimarySource : uint8_t {
+    Df2 = 0,
+    Suffix = 1,
+    Engram = 2,
+};
+
+inline const char* mg_w8_primary_source_name(MgW8PrimarySource s) {
+    switch (s) {
+        case MgW8PrimarySource::Df2: return "df2";
+        case MgW8PrimarySource::Suffix: return "suffix";
+        case MgW8PrimarySource::Engram: return "engram";
+    }
+    return "df2";
+}
+
+struct MgW8EnvParse {
+    MgW8RouteMode mode = MgW8RouteMode::Off;
+    bool explicit_set = false;
+    bool invalid = false;
+};
+
+inline MgW8EnvParse parse_mg_w8_route_env(const char* raw) {
+    MgW8EnvParse r;
+    if (!raw) return r;
+    std::string s = mg_lookup_trim_lower(raw);
+    if (s.empty()) return r;
+    r.explicit_set = true;
+    if (s == "0" || s == "off") r.mode = MgW8RouteMode::Off;
+    else if (s == "shadow") r.mode = MgW8RouteMode::Shadow;
+    else if (s == "suffix") r.mode = MgW8RouteMode::Suffix;
+    else if (s == "hybrid") r.mode = MgW8RouteMode::Hybrid;
+    else {
+        r.mode = MgW8RouteMode::Off;
+        r.invalid = true;
+    }
+    return r;
+}
+
+struct MgW8MaxWParse {
+    int max_w = 8;
+    bool explicit_set = false;
+    bool valid = true;
+};
+
+inline MgW8MaxWParse parse_mg_w8_max_w_env(const char* raw, int default_max_w = 8) {
+    MgW8MaxWParse r;
+    r.max_w = default_max_w;
+    if (!raw || raw[0] == '\0') return r;
+    std::string s = mg_lookup_trim_lower(raw);
+    if (s.empty()) return r;
+    r.explicit_set = true;
+    if (s == "8") r.max_w = 8;
+    else if (s == "16") r.max_w = 16;
+    else if (s == "32") r.max_w = 32;
+    else if (s == "64") r.max_w = 64;
+    else {
+        r.valid = false;
+        r.max_w = default_max_w;
+    }
+    return r;
+}
+
+struct MgW8RouteResolution {
+    MgW8RouteMode effective = MgW8RouteMode::Off;
+    int max_w = 8;
+    std::string reason = "disabled";
+};
+
+inline MgW8RouteResolution resolve_mg_w8_route(
+    const MgW8EnvParse& route_env,
+    const MgW8MaxWParse& max_w_env,
+    MgLookupMode existing_lookup_eff,
+    bool is_greedy,
+    bool df2_loaded,
+    bool logits_override,
+    int max_slots,
+    int draft_k) {
+    if (route_env.invalid) return {MgW8RouteMode::Off, max_w_env.max_w, "invalid_env"};
+    if (!max_w_env.valid) return {MgW8RouteMode::Off, max_w_env.max_w, "invalid_max_w_env"};
+    if (route_env.mode == MgW8RouteMode::Off) return {MgW8RouteMode::Off, max_w_env.max_w, "disabled"};
+    if (existing_lookup_eff != MgLookupMode::Off) {
+        return {MgW8RouteMode::Off, max_w_env.max_w, "lookup_flag_conflict"};
+    }
+    if (!is_greedy) return {MgW8RouteMode::Off, max_w_env.max_w, "non_greedy"};
+    if (!df2_loaded) return {MgW8RouteMode::Off, max_w_env.max_w, "no_df2"};
+    if (logits_override) return {MgW8RouteMode::Off, max_w_env.max_w, "logits_override"};
+    if (max_slots != 1) return {MgW8RouteMode::Off, max_w_env.max_w, "multi_slot"};
+    if (draft_k <= 0) return {MgW8RouteMode::Off, max_w_env.max_w, "draft_k_disabled"};
+    return {route_env.mode, max_w_env.max_w, "ok"};
+}
+
+struct MgW8Candidate {
+    uint8_t source_mask = kMgW8SrcNone;
+    MgW8PrimarySource primary_source = MgW8PrimarySource::Df2;
+    int stable_rank = 99;
+    std::array<int32_t, kMgW8MaxVerifyWidth - 1> tokens{};
+    int len = 0;                 // unpadded continuation tokens available after clamping
+    int verify_w = 0;            // chosen target verify width W in {4, 8, 16, 32, 64}
+    int match_len = 0;
+    int support = 0;
+    MgMatchOrigin origin = MgMatchOrigin::None;
+    int tentative_cursor = -1;
+    bool from_cursor = false;
+    uint64_t history_epoch = 0;
+    MgLookupProposal engram_prop{};
+};
+
+struct MgW8RoundDecision {
+    bool use_cpu_verify = false;
+    int verify_w = 0;
+    int verify_k = 0;
+    MgW8Candidate cand{};
+    bool shadow_suffix_hit = false;
+    int shadow_suffix_len = 0;
+    int shadow_suffix_match_n = 0;
+    bool shadow_engram_hit = false;
+    int shadow_engram_len = 0;
+    int shadow_engram_match_n = 0;
+    int64_t lookup_ns = 0;
+};
+
+struct MgW8RouteStats {
+    uint64_t total_rounds = 0;
+    uint64_t suffix_rounds = 0;
+    uint64_t engram_rounds = 0;
+    uint64_t df2_rounds = 0;
+    uint64_t suffix_accepted = 0;
+    uint64_t engram_accepted = 0;
+    uint64_t df2_accepted = 0;
+    uint64_t shadow_compared = 0, shadow_lcp = 0;
+    uint64_t shadow_suffix_hits = 0;
+    uint64_t shadow_engram_hits = 0;
+    uint64_t lookup_ns_sum = 0;
+    uint64_t update_ns_sum = 0;
+    uint64_t verify_w_hist[kMgW8MaxVerifyWidth + 1] = {};
+};
+
+inline int mg_w8_select_bucket_width(int unpadded_cont_len, int max_w, int model_max_w, bool from_cursor, int matched_n) noexcept {
+    const int cap_w = std::min({max_w, model_max_w, kMgW8MaxVerifyWidth});
+    if (unpadded_cont_len >= 63 && cap_w >= 64 &&
+        ((matched_n >= 4 && unpadded_cont_len >= 40) || ((from_cursor || matched_n >= 5) && unpadded_cont_len >= 28))) {
+        return 64;
+    }
+    if (unpadded_cont_len >= 31 && cap_w >= 32 &&
+        ((matched_n >= 4 && unpadded_cont_len >= 20) || ((from_cursor || matched_n >= 5) && unpadded_cont_len >= 14))) {
+        return 32;
+    }
+    if (unpadded_cont_len >= 15 && cap_w >= 16) return 16;
+    if (unpadded_cont_len >= 7 && cap_w >= 8) return 8;
+    if (unpadded_cont_len >= 3 && cap_w >= 4) return 4;
+    return 0;
+}
+
+class MgW8RouteController {
+public:
+    MgW8RouteController() = default;
+
+    bool init(MgW8RouteMode mode, int max_w,
+              const MgDynamicEngramConfig& engram_cfg = MgDynamicEngramConfig{},
+              const MgSuffixConfig& suffix_cfg = MgSuffixConfig{}) {
+        mode_ = mode;
+        max_w_ = std::clamp(max_w, 4, kMgW8MaxVerifyWidth);
+        stats_ = MgW8RouteStats{};
+        initialized_ = false;
+        if (mode_ == MgW8RouteMode::Off) return true;
+        MgSuffixConfig sc = suffix_cfg;
+        sc.max_width = max_w_;
+        suffix_.configure(sc);
+        if (mode_ == MgW8RouteMode::Shadow || mode_ == MgW8RouteMode::Hybrid) {
+            MgDynamicEngramConfig ec = engram_cfg;
+            ec.max_k = std::min(std::max(1, max_w_ - 1), kMgLookupMaxCandidate);
+            if (!engram_.init(ec)) {
+                mode_ = MgW8RouteMode::Off;
+                return false;
+            }
+        }
+        initialized_ = true;
+        return true;
+    }
+
+    bool active() const noexcept { return initialized_ && mode_ != MgW8RouteMode::Off; }
+    MgW8RouteMode mode() const noexcept { return mode_; }
+    int max_w() const noexcept { return max_w_; }
+    uint64_t history_epoch() const noexcept { return suffix_.history_epoch(); }
+    int64_t history_size() const noexcept { return static_cast<int64_t>(suffix_.history_size()); }
+    const MgW8RouteStats& stats() const noexcept { return stats_; }
+    const MgSuffixDrafter& suffix() const noexcept { return suffix_; }
+    const MgDynamicEngramIndex& engram() const noexcept { return engram_; }
+
+    void reset_prompt(const std::vector<int32_t>& prompt_ids) {
+        stats_ = MgW8RouteStats{};
+        if (!active()) return;
+        suffix_.reset(prompt_ids);
+        if (engram_.initialized()) {
+            engram_.build_from_prompt(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
+        }
+    }
+
+    void reset() {
+        stats_ = MgW8RouteStats{};
+        if (!active()) return;
+        suffix_.reset({});
+        if (engram_.initialized()) engram_.reset();
+    }
+
+    template <typename StopPred>
+    MgW8RoundDecision select_round(
+        int32_t anchor_tok,
+        int ctx_rem,
+        int rem_out,
+        int model_max_verify_w,
+        StopPred&& is_stop) const {
+        MgW8RoundDecision dec;
+        if (!active() || ctx_rem < 3 || rem_out <= 1 || model_max_verify_w < 4) return dec;
+        const int eff_max_w = std::min({max_w_, model_max_verify_w, kMgW8MaxVerifyWidth});
+        const int eff_max_d = std::min({eff_max_w - 1, ctx_rem, rem_out - 1});
+        if (eff_max_d < 3) return dec;
+
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<MgW8Candidate> cands;
+        cands.reserve(4);
+
+        auto push_or_merge = [&](const MgW8Candidate& nc) {
+            if (nc.len < 3 || nc.verify_w < 4) return;
+            const int cmp_n = nc.verify_w - 1;
+            for (auto& ex : cands) {
+                if (ex.verify_w == nc.verify_w &&
+                    std::equal(ex.tokens.begin(), ex.tokens.begin() + cmp_n, nc.tokens.begin())) {
+                    ex.source_mask |= nc.source_mask;
+                    if (nc.from_cursor && !ex.from_cursor) {
+                        ex.from_cursor = true;
+                        ex.tentative_cursor = nc.tentative_cursor;
+                        ex.primary_source = nc.primary_source;
+                    }
+                    ex.support = std::max(ex.support, nc.support);
+                    ex.match_len = std::max(ex.match_len, nc.match_len);
+                    return;
+                }
+            }
+            cands.push_back(nc);
+        };
+
+        MgSuffixProposal sp = suffix_.peek_before_anchor(anchor_tok, eff_max_w);
+        if (sp.has_draft()) {
+            dec.shadow_suffix_hit = true;
+            dec.shadow_suffix_len = static_cast<int>(sp.draft_tokens.size());
+            dec.shadow_suffix_match_n = sp.matched_n;
+            MgW8Candidate c;
+            c.source_mask = kMgW8SrcSuffix;
+            c.primary_source = MgW8PrimarySource::Suffix;
+            c.stable_rank = 0;
+            c.len = clamp_mg_candidate(
+                sp.draft_tokens.data(), static_cast<int>(sp.draft_tokens.size()),
+                eff_max_d, ctx_rem, rem_out - 1, is_stop, c.tokens.data(), static_cast<int>(c.tokens.size()));
+            c.match_len = sp.matched_n;
+            c.support = std::max(1, sp.support);
+            c.origin = sp.from_gen ? MgMatchOrigin::Generated : MgMatchOrigin::Prompt;
+            c.tentative_cursor = sp.tentative_cursor;
+            c.from_cursor = sp.from_cursor;
+            c.history_epoch = sp.history_epoch;
+            c.verify_w = mg_w8_select_bucket_width(c.len, eff_max_w, model_max_verify_w, c.from_cursor, c.match_len);
+            if (c.verify_w >= 4) push_or_merge(c);
+        }
+
+        if (engram_.initialized() && (mode_ == MgW8RouteMode::Shadow || mode_ == MgW8RouteMode::Hybrid)) {
+            std::array<MgLookupProposal, kMgEngramMaxConts> eps{};
+            const int eng_k = std::min(eff_max_d, kMgLookupMaxCandidate);
+            const int ne = engram_.lookup_top3(anchor_tok, eng_k, eps.data(), kMgEngramMaxConts, /*skip_cooldown=*/true);
+            if (ne > 0) {
+                dec.shadow_engram_hit = true;
+                dec.shadow_engram_len = eps[0].len;
+                dec.shadow_engram_match_n = eps[0].matched_n;
+            }
+            if (mode_ == MgW8RouteMode::Hybrid) {
+                for (int i = 0; i < ne; ++i) {
+                    const auto& ep = eps[static_cast<size_t>(i)];
+                    if (!ep.hit || ep.len < 3) continue;
+                    MgW8Candidate c;
+                    c.source_mask = kMgW8SrcEngram;
+                    c.primary_source = MgW8PrimarySource::Engram;
+                    c.stable_rank = 1 + i;
+                    c.len = clamp_mg_candidate(
+                        ep.tokens.data(), ep.len,
+                        eff_max_d, ctx_rem, rem_out - 1, is_stop, c.tokens.data(), static_cast<int>(c.tokens.size()));
+                    c.match_len = ep.matched_n;
+                    c.support = std::max(1, ep.support);
+                    c.origin = ep.origin;
+                    c.tentative_cursor = -1;
+                    c.from_cursor = false;
+                    c.history_epoch = suffix_.history_epoch();
+                    c.engram_prop = ep;
+                    c.verify_w = mg_w8_select_bucket_width(c.len, eff_max_w, model_max_verify_w, false, c.match_len);
+                    if (c.verify_w >= 4) push_or_merge(c);
+                }
+            }
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        dec.lookup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+
+        if (cands.empty()) return dec;
+        if (mode_ == MgW8RouteMode::Shadow) {
+            dec.cand = cands.front();
+            return dec;
+        }
+
+        // Deterministic E44 rule-based tie-break: cursor continuation > match_len > support > stable ID.
+        std::sort(cands.begin(), cands.end(), [](const MgW8Candidate& a, const MgW8Candidate& b) {
+            if (a.from_cursor != b.from_cursor) return a.from_cursor > b.from_cursor;
+            if (a.match_len != b.match_len) return a.match_len > b.match_len;
+            if (a.support != b.support) return a.support > b.support;
+            return a.stable_rank < b.stable_rank;
+        });
+
+        const auto& best = cands[0];
+        if (best.verify_w < 4) return dec;
+        dec.use_cpu_verify = true;
+        dec.verify_w = best.verify_w;
+        dec.verify_k = best.verify_w - 1;
+        dec.cand = best;
+        return dec;
+    }
+
+    // Commit ONLY confirmed KV inputs `[anchor] + accepted_drafts[0..emitted_kv-2]` (count == emitted_kv).
+    void commit_round(
+        int32_t anchor_tok,
+        const int32_t* draft_ids,
+        int accepted_m,
+        int emitted_kv,
+        bool has_next_anchor,
+        int32_t next_anchor,
+        int64_t pos_after_commit,
+        const MgW8RoundDecision& dec) {
+        if (!active()) return;
+        auto t0 = std::chrono::steady_clock::now();
+        stats_.lookup_ns_sum += static_cast<uint64_t>(std::max<int64_t>(0, dec.lookup_ns));
+        ++stats_.total_rounds;
+        if (dec.shadow_suffix_hit) ++stats_.shadow_suffix_hits;
+        if (dec.shadow_engram_hit) ++stats_.shadow_engram_hits;
+
+        if (mode_ == MgW8RouteMode::Shadow && dec.cand.len > 0 && draft_ids) {
+            // Only the accepted prefix and the target bonus are observable.
+            int n = std::min(dec.cand.len, accepted_m + int(has_next_anchor));
+            int lcp = 0;
+            while (lcp < n && dec.cand.tokens[lcp] == (lcp < accepted_m ? draft_ids[lcp] : next_anchor)) ++lcp;
+            stats_.shadow_compared += n;
+            stats_.shadow_lcp += lcp;
+        }
+        const int kv_n = std::clamp(emitted_kv, 1, kMgW8MaxVerifyWidth);
+        const int n_acc_inputs = std::max(0, std::min(accepted_m, kv_n - 1));
+        std::array<int32_t, kMgW8MaxVerifyWidth> confirmed{};
+        confirmed[0] = anchor_tok;
+        for (int i = 0; i < n_acc_inputs && draft_ids; ++i) {
+            confirmed[static_cast<size_t>(1 + i)] = draft_ids[i];
+        }
+        const int n_conf = 1 + n_acc_inputs;
+
+        if (dec.use_cpu_verify && dec.cand.primary_source == MgW8PrimarySource::Suffix) {
+            ++stats_.suffix_rounds;
+            stats_.suffix_accepted += static_cast<uint64_t>(std::max(0, accepted_m));
+            const int w_idx = std::clamp(dec.verify_w, 0, kMgW8MaxVerifyWidth);
+            ++stats_.verify_w_hist[w_idx];
+            const int next_cur = (accepted_m >= 1 && dec.cand.tentative_cursor >= 0 && has_next_anchor)
+                ? (dec.cand.tentative_cursor + n_conf)
+                : -1;
+            suffix_.commit_warpgrid(n_conf, confirmed.data(), has_next_anchor, next_anchor, next_cur);
+            suffix_.note_suffix_outcome(accepted_m);
+        } else if (dec.use_cpu_verify && dec.cand.primary_source == MgW8PrimarySource::Engram) {
+            ++stats_.engram_rounds;
+            stats_.engram_accepted += static_cast<uint64_t>(std::max(0, accepted_m));
+            const int w_idx = std::clamp(dec.verify_w, 0, kMgW8MaxVerifyWidth);
+            ++stats_.verify_w_hist[w_idx];
+            suffix_.commit_warpgrid(n_conf, confirmed.data(), false, 0, -1);
+            suffix_.tick_dflash_round();
+        } else {
+            ++stats_.df2_rounds;
+            stats_.df2_accepted += static_cast<uint64_t>(std::max(0, accepted_m));
+            suffix_.commit_warpgrid(n_conf, confirmed.data(), false, 0, -1);
+            suffix_.tick_dflash_round();
+        }
+
+        if (engram_.initialized()) {
+            if (dec.use_cpu_verify && dec.cand.primary_source == MgW8PrimarySource::Engram) {
+                engram_.record_outcome(dec.cand.engram_prop, accepted_m, pos_after_commit);
+            }
+            for (int i = 0; i < n_conf; ++i) {
+                engram_.append_token(confirmed[static_cast<size_t>(i)]);
+            }
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        stats_.update_ns_sum += static_cast<uint64_t>(std::max<int64_t>(
+            0, std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()));
+    }
+
+private:
+    MgW8RouteMode mode_ = MgW8RouteMode::Off;
+    int max_w_ = 8;
+    bool initialized_ = false;
+    MgSuffixDrafter suffix_;
+    MgDynamicEngramIndex engram_;
+    MgW8RouteStats stats_;
+};
+
+} // namespace ink

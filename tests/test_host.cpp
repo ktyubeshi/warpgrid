@@ -128,6 +128,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/spec_lookup.hpp"
 #include "models/muse_glimmer/suffix_drafter.hpp"
+#include "models/muse_glimmer/w8_route.hpp"
 #include "models/muse_glimmer/weight_pack.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/ergo/hicache.hpp"
@@ -29020,6 +29021,53 @@ int main(int argc, char** argv) {
             db.reset({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
             EXPECT_TRUE(db.evictions() > 0u);
         }
+    });
+    run_test("muse_glimmer_wave8_e44_route_unit", []() {
+        // Off allocates nothing and stays inactive.
+        ink::MgW8RouteController rc_off;
+        EXPECT_TRUE(rc_off.init(ink::MgW8RouteMode::Off, 8));
+        EXPECT_TRUE(!rc_off.active());
+
+        // Env parsing & lookup_flag_conflict check.
+        EXPECT_EQ(ink::parse_mg_w8_route_env("suffix").mode, ink::MgW8RouteMode::Suffix);
+        EXPECT_EQ(ink::parse_mg_w8_route_env("hybrid").mode, ink::MgW8RouteMode::Hybrid);
+        EXPECT_TRUE(ink::parse_mg_w8_route_env("bogus").invalid);
+        EXPECT_EQ(ink::parse_mg_w8_max_w_env("64").max_w, 64);
+        EXPECT_TRUE(!ink::parse_mg_w8_max_w_env("12").valid);
+        auto rc_conf = ink::resolve_mg_w8_route(
+            ink::parse_mg_w8_route_env("suffix"), ink::parse_mg_w8_max_w_env("8"),
+            ink::MgLookupMode::Dynamic, true, true, false, 1, 7);
+        EXPECT_EQ(rc_conf.effective, ink::MgW8RouteMode::Off);
+        EXPECT_TRUE(rc_conf.reason == "lookup_flag_conflict");
+
+        // Never pad short candidates (len=2 or len=6 -> W=4, never W=8).
+        EXPECT_EQ(ink::mg_w8_select_bucket_width(2, 8, 8, false, 4), 0);
+        EXPECT_EQ(ink::mg_w8_select_bucket_width(3, 8, 8, false, 4), 4);
+        EXPECT_EQ(ink::mg_w8_select_bucket_width(6, 8, 8, false, 4), 4);
+        EXPECT_EQ(ink::mg_w8_select_bucket_width(7, 8, 8, false, 4), 8);
+
+        // DF2 -> Suffix -> Suffix -> DF2 & m=0 cooldown & stop-token truncation.
+        ink::MgW8RouteController rc;
+        EXPECT_TRUE(rc.init(ink::MgW8RouteMode::Hybrid, 8));
+        std::vector<int32_t> prompt = {1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 1, 2, 3};
+        rc.reset_prompt(prompt);
+        auto no_stop = [](int32_t) { return false; };
+        auto d1 = rc.select_round(4, 100, 100, 8, no_stop);
+        EXPECT_TRUE(d1.use_cpu_verify && d1.verify_w == 8 && d1.verify_k == 7);
+        EXPECT_EQ(d1.cand.primary_source, ink::MgW8PrimarySource::Suffix);
+        EXPECT_TRUE((d1.cand.source_mask & ink::kMgW8SrcSuffix) != 0);
+        // Commit partial accept m=3 (next_anchor = 13 locks cursor!)
+        rc.commit_round(4, d1.cand.tokens.data(), 3, 4, true, 13, (int64_t)prompt.size() + 4, d1);
+        auto d2 = rc.select_round(13, 100, 100, 8, no_stop);
+        EXPECT_TRUE(d2.use_cpu_verify && d2.cand.from_cursor && d2.verify_w == 8);
+        // Full reject m=0 unlocks cursor and triggers cooldown.
+        rc.commit_round(13, d2.cand.tokens.data(), 0, 1, true, 99, (int64_t)prompt.size() + 5, d2);
+        EXPECT_TRUE(!rc.suffix().cursor_locked() && rc.suffix().miss_cooldown() == 2);
+        // Stop token at draft[1] truncates len=2 (<3) -> refuses bypass (no padding!).
+        auto stop11 = [](int32_t t) { return t == 11; };
+        rc.reset_prompt(prompt);
+        auto ds = rc.select_round(4, 100, 100, 8, stop11);
+        EXPECT_TRUE(!ds.use_cpu_verify);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

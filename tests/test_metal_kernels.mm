@@ -23,6 +23,7 @@
 #include "metal/metal_smallbox.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/muse_glimmer/w8_route.hpp"
 #include "models/muse_glimmer/spec_lookup.hpp"
 #include "models/muse_glimmer/weight_pack.hpp"
 #include "models/nemochonk/config.hpp"
@@ -22923,6 +22924,185 @@ int main(int argc, char** argv) {
                     EXPECT_TRUE(d.light_tap_copy_calls == 2u);
                     EXPECT_TRUE(d.light_post_norm_tap_fused_calls == 0u);
                 }
+            }
+        });
+        run_test("muse_glimmer_wave8_e44_route_metal", []() {
+            namespace fs = std::filesystem;
+            const fs::path tmp = fs::temp_directory_path() / "warpgrid_test_mg_w8_e44";
+            std::error_code ec;
+            fs::remove_all(tmp, ec);
+            const fs::path mdir = tmp / "m_i4";
+            const fs::path df2d = tmp / "df2_i4";
+            fs::create_directories(mdir);
+            fs::create_directories(df2d);
+            struct Cleanup { fs::path p; ~Cleanup() { std::error_code e; fs::remove_all(p, e); } } cl{tmp};
+            struct EnvGuard {
+                std::string name; bool had = false; std::string old;
+                explicit EnvGuard(const char* n, const char* val) : name(n) {
+                    if (const char* cur = std::getenv(n)) { had = true; old = cur; }
+                    if (val) setenv(n, val, 1); else unsetenv(n);
+                }
+                ~EnvGuard() { if (had) setenv(name.c_str(), old.c_str(), 1); else unsetenv(name.c_str()); }
+            };
+
+            const uint32_t sD = 512u, sI = 1024u, sHq = 8u, sHkv = 2u, sHD = 128u, sV = 64u;
+            std::mt19937 rng(4444u);
+            auto f32_to_bf16 = [](float v) -> uint16_t {
+                uint32_t u; std::memcpy(&u, &v, 4);
+                return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+            };
+            auto write_st = [&](const fs::path& dir, const std::string& cfg_json, auto&& fill_fn) {
+                std::ofstream(dir / "config.json") << cfg_json;
+                std::string hdr = "{";
+                std::vector<uint8_t> raw;
+                auto add_t = [&](const std::string& name, const char* dt, const std::vector<size_t>& sh,
+                                 const void* p, size_t nb) {
+                    if (hdr.size() > 1) hdr += ",";
+                    size_t off0 = raw.size(); raw.resize(off0 + nb);
+                    std::memcpy(raw.data() + off0, p, nb);
+                    hdr += "\"" + name + "\":{\"dtype\":\"" + dt + "\",\"shape\":[";
+                    for (size_t i = 0; i < sh.size(); ++i) { if (i) hdr += ","; hdr += std::to_string(sh[i]); }
+                    hdr += "],\"data_offsets\":[" + std::to_string(off0) + "," + std::to_string(off0 + nb) + "]}";
+                };
+                auto ab = [&](const std::string& n, size_t cnt, float val) {
+                    std::vector<uint16_t> b(cnt, f32_to_bf16(val)); add_t(n, "BF16", {cnt}, b.data(), b.size() * 2u);
+                };
+                auto abs = [&](const std::string& n, const std::vector<size_t>& sh) {
+                    size_t cnt = 1; for (size_t d : sh) cnt *= d;
+                    std::vector<uint16_t> b(cnt);
+                    for (auto& x : b) x = f32_to_bf16(((float)(rng() % 2001) - 1000.0f) * 0.0005f);
+                    add_t(n, "BF16", sh, b.data(), b.size() * 2u);
+                };
+                auto aq = [&](const std::string& p, size_t N, size_t K) {
+                    std::vector<uint8_t> pk(N * (K / 2u));
+                    for (auto& x : pk) x = (uint8_t)(rng() & 0xFFu);
+                    std::vector<uint16_t> sc(N * (K / 256u), (uint16_t)0x211Fu);
+                    std::vector<uint16_t> zp(N * (K / 256u), (uint16_t)0x0000u);
+                    add_t(p + ".weight_packed", "U8", {N, K / 2u}, pk.data(), pk.size());
+                    add_t(p + ".weight_scale", "F16", {N, K / 256u}, sc.data(), sc.size() * 2u);
+                    add_t(p + ".weight_offset", "F16", {N, K / 256u}, zp.data(), zp.size() * 2u);
+                };
+                fill_fn(ab, abs, aq);
+                hdr += "}"; while (hdr.size() % 8 != 0) hdr.push_back(' ');
+                std::ofstream sf(dir / "model.safetensors", std::ios::binary);
+                uint64_t hl = (uint64_t)hdr.size(); sf.write((const char*)&hl, 8);
+                sf.write(hdr.data(), (std::streamsize)hdr.size()); sf.write((const char*)raw.data(), (std::streamsize)raw.size());
+            };
+            write_st(mdir,
+                R"({"model_type":"muse_glimmer_text","num_hidden_layers":2,"hidden_size":512,"intermediate_size":1024,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128,"vocab_size":64,"sliding_window":256,"max_position_embeddings":2048,"rms_norm_eps":1e-5,"post_norm_eps":1e-5,"layer_types":["sliding_attention","full_attention"]})",
+                [&](auto& ab, auto&, auto& aq) {
+                    aq("model.language_model.embed_tokens", sV, sD);
+                    ab("model.language_model.norm.weight", sD, 1.0f);
+                    aq("lm_head", sV, sD);
+                    for (int l = 0; l < 2; ++l) {
+                        std::string lp = "model.language_model.layers." + std::to_string(l);
+                        ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 0.0f);
+                        ab(lp + ".pre_feedforward_layernorm.weight", sD, 1.0f); ab(lp + ".post_feedforward_layernorm.weight", sD, 0.0f);
+                        aq(lp + ".self_attn.q_proj", sHq * sHD, sD); aq(lp + ".self_attn.k_proj", sHkv * sHD, sD);
+                        aq(lp + ".self_attn.v_proj", sHkv * sHD, sD); aq(lp + ".self_attn.gate_proj", sHq * sHD, sD);
+                        aq(lp + ".self_attn.o_proj", sD, sHq * sHD);
+                        aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                    }
+                });
+            write_st(df2d,
+                R"({"num_hidden_layers":2,"hidden_size":512,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":128,"intermediate_size":1024,"rms_norm_eps":1e-5,"sliding_window":256,"rope_theta":500000.0,"dflash_config":{"block_size":16,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1,2]}})",
+                [&](auto& ab, auto& abs, auto& aq) {
+                    aq("fc", sD, 2u * sD); ab("hidden_norm.weight", sD, 1.0f); ab("norm.weight", sD, 1.0f);
+                    abs("candidate_selector.hidden_projection.weight", {16, sD});
+                    abs("candidate_selector.predecessor_codebook", {sV, 16});
+                    abs("candidate_selector.successor_codebook", {sV, 16});
+                    for (int l = 0; l < 2; ++l) {
+                        std::string lp = "layers." + std::to_string(l);
+                        ab(lp + ".input_layernorm.weight", sD, 1.0f); ab(lp + ".post_attention_layernorm.weight", sD, 1.0f);
+                        ab(lp + ".self_attn.q_norm.weight", 128, 1.0f); ab(lp + ".self_attn.k_norm.weight", 128, 1.0f);
+                        abs(lp + ".attention_conv.base_kernel", {sD, 4});
+                        abs(lp + ".attention_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                        abs(lp + ".mlp_conv.base_kernel", {sD, 4});
+                        abs(lp + ".mlp_conv.kernel_projection.weight", {4 * (sD / 16), sD});
+                        aq(lp + ".self_attn.q_proj", 1024, sD); aq(lp + ".self_attn.k_proj", 256, sD);
+                        aq(lp + ".self_attn.v_proj", 256, sD); aq(lp + ".self_attn.o_proj", sD, 1024);
+                        aq(lp + ".mlp.gate_proj", sI, sD); aq(lp + ".mlp.up_proj", sI, sD); aq(lp + ".mlp.down_proj", sD, sI);
+                    }
+                });
+
+            EnvGuard ep("WARPGRID_MG_OPT_PROFILE", "m3_ultra");
+            ink::MuseGlimmerModel m;
+            m.dflash2_dir = df2d.string();
+            m.draft_k = 7;
+            m.enable_prefix_snapshots = false;
+            m.load(mdir.string(), 1024, 512, 1);
+
+            const std::vector<int32_t> prompt = {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 2, 3, 4, 5};
+            const int target_gen = 24;
+            // Reference: sequential T=1 greedy
+            m.reset_cache(0);
+            int32_t tok_ref = m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0, 0);
+            std::vector<int32_t> ref_ids = {tok_ref};
+            int pos_r = (int)prompt.size();
+            for (int i = 1; i < target_gen; ++i) {
+                tok_ref = m.forward_and_greedy(&tok_ref, 1, pos_r++, 0);
+                ref_ids.push_back(tok_ref);
+            }
+
+            // Candidate: DF2 -> forced Suffix bypass -> subsequent DF2 rounds (2x runs testing reset/reuse)
+            for (int run = 0; run < 2; ++run) {
+                m.reset_cache(0);
+                ink::MgW8RouteController rc;
+                EXPECT_TRUE(rc.init(ink::MgW8RouteMode::Suffix, 8));
+                std::vector<int32_t> seeded = prompt;
+                // Ensure prompt matches the reference's first generated token 4-gram suffix too.
+                int32_t first_tok = m.forward_and_greedy(prompt.data(), (int)prompt.size(), 0, 0);
+                seeded.push_back(first_tok);
+                // Build a history that ends right before `first_tok` and definitely triggers Suffix W=8 on round 1.
+                std::vector<int32_t> p_suf = {prompt[0], prompt[1], prompt[2], first_tok, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+                                              prompt[prompt.size() - 3], prompt[prompt.size() - 2], prompt[prompt.size() - 1]};
+                rc.reset_prompt(p_suf);
+                m.commit_dspark_context((int)prompt.size(), 0, 0, 0);
+                EXPECT_TRUE(m.has_pending_dspark_commit());
+
+                int pos = (int)prompt.size();
+                int32_t cur = first_tok;
+                std::vector<int32_t> got_ids = {cur};
+                auto no_stop = [](int32_t) { return false; };
+                bool saw_suffix = false, saw_df2 = false;
+                while ((int)got_ids.size() < target_gen) {
+                    int rem_out = target_gen - (int)got_ids.size();
+                    const int32_t round_anchor = cur;
+                    auto dec = rc.select_round(round_anchor, 512, rem_out, 8, no_stop);
+                    int32_t dr[8] = {}, vin[9] = {}, vo[9] = {};
+                    int vk = 7, acc = 0;
+                    m.begin_bench_trial(true);
+                    m.mark_bench_decode_start();
+                    if (dec.use_cpu_verify) {
+                        saw_suffix = true;
+                        vk = dec.verify_k;
+                        vin[0] = round_anchor;
+                        for (int j = 0; j < vk; ++j) { dr[j] = dec.cand.tokens[(size_t)j]; vin[j + 1] = dr[j]; }
+                        m.forward_verify_greedy(vin, vk + 1, pos, vo, 0);
+                        auto d = m.end_bench_trial();
+                        EXPECT_TRUE(d.df2_chained_round_calls == 0u);
+                        EXPECT_TRUE(d.light_target_verify_calls == 1u);
+                    } else {
+                        saw_df2 = true;
+                        EXPECT_TRUE(m.draft_and_verify_greedy_round(round_anchor, pos, 7, dr, vo, 0));
+                        auto d = m.end_bench_trial();
+                        EXPECT_TRUE(d.df2_chained_round_calls == 1u);
+                    }
+                    while (acc < vk && vo[acc] == dr[acc]) ++acc;
+                    int emit = std::min(acc + 1, rem_out);
+                    m.commit_dspark_context(emit, pos, 0, 0);
+                    for (int j = 0; j < acc && (int)got_ids.size() < target_gen; ++j) got_ids.push_back(dr[j]);
+                    if ((int)got_ids.size() < target_gen) {
+                        cur = vo[acc];
+                        got_ids.push_back(cur);
+                    }
+                    const bool has_na = ((int)got_ids.size() < target_gen);
+                    rc.commit_round(round_anchor, dr, acc, emit, has_na, cur, pos + emit, dec);
+                    pos += emit;
+                }
+                m.flush_pending_dspark_commit();
+                EXPECT_TRUE(saw_suffix && saw_df2);
+                EXPECT_TRUE(got_ids == ref_ids);
             }
         });
         printf("Metal kernel tests: %d passed, %d failed\n", g_passed, g_failed);
