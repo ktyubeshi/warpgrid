@@ -1,7 +1,7 @@
 import unittest
 
 from tools.mg_wave11 import digest, source_at, validate_at
-from tools.mg_wave12 import cases
+from tools.mg_wave12 import cases, revisions
 
 
 class TestMixedEdits(unittest.TestCase):
@@ -18,6 +18,21 @@ class TestMixedEdits(unittest.TestCase):
                 self.assertEqual([i for i, pair in enumerate(zip(old, new)) if pair[0] != pair[1]],
                                  [target + 1])
                 self.assertIn(f"= {target * 17 + edit};", new[target + 1])
+
+    def test_cumulative_edits_change_one_line_and_reset(self):
+        plan = list(revisions(390, 3, cumulative=True))
+        self.assertEqual(plan[0][3], plan[1][3])
+        self.assertEqual(plan[0][3], plan[-1][3])
+        for prev, curr in zip(plan[1:-2], plan[2:-1]):
+            old = prev[3].splitlines()[1:-1]
+            new = curr[3].splitlines()[1:-1]
+            self.assertEqual(len(new), 390)
+            self.assertEqual([i for i in range(390) if old[i] != new[i]], [curr[1]])
+        last = plan[-2][3].splitlines()[1:-1]
+        for index in (58, 214, 319):
+            self.assertEqual(last[index], f"static const int item_{index:04d} = {index * 17 + 3};")
+        for _, target, edit, prompt in revisions(390, 3):
+            self.assertEqual(prompt, source_at(390, target, edit))
 
     def test_reference_and_stale_cache(self):
         row = dict(case="early_2", target=58, edit=2, tokens=4782, cached=832, generated=45,

@@ -17,8 +17,12 @@ def source(lines, edit):
 
 
 def source_at(lines, target, edit):
+    return source_revision(lines, target, {target: edit})
+
+
+def source_revision(lines, target, edits):
     return ("Read this C++ file.\n" +
-            "".join(f"static const int item_{i:04d} = {i * 17 + (edit if i == target else 0)};\n"
+            "".join(f"static const int item_{i:04d} = {i * 17 + edits.get(i, 0)};\n"
                     for i in range(lines)) +
             f"Return only the integer assigned to item_{target:04d}. No explanation.")
 

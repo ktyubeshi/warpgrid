@@ -4,9 +4,9 @@ import json
 from pathlib import Path
 
 if __package__:
-    from .mg_wave11 import source_at, stream, validate_at
+    from .mg_wave11 import source_revision, stream, validate_at
 else:
-    from mg_wave11 import source_at, stream, validate_at
+    from mg_wave11 import source_revision, stream, validate_at
 
 
 def cases(lines, rounds):
@@ -19,8 +19,20 @@ def cases(lines, rounds):
     yield "return", *original[1:]
 
 
+def revisions(lines, rounds, cumulative=False):
+    edits = {}
+    for name, target, edit in cases(lines, rounds):
+        if not cumulative or name == "return":
+            edits.clear()
+        if edit:
+            edits[target] = edit
+        yield name, target, edit, source_revision(lines, target, edits)
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--cumulative", action="store_true",
+                        help="carry all previous edits into each request until returning to the original")
     parser.add_argument("--port", type=int, default=18761)
     parser.add_argument("--lines", type=int, default=390)
     parser.add_argument("--rounds", type=int, default=3)
@@ -33,9 +45,10 @@ def main():
     if ref is not None and len(ref) != args.rounds * 3 + 3:
         raise ValueError("incomplete reference")
     with args.out.open("x") as log:
-        for i, (name, target, edit) in enumerate(cases(args.lines, args.rounds)):
+        plan = revisions(args.lines, args.rounds, args.cumulative)
+        for i, (name, target, edit, prompt) in enumerate(plan):
             row = dict(case=name, target=target, edit=edit,
-                       **stream(args.port, source_at(args.lines, target, edit)))
+                       **stream(args.port, prompt))
             print(json.dumps(row), file=log, flush=True)
             print(name, row["tokens"], row["cached"], row["ttft"], row["total"], row["output_sha"][:8], flush=True)
             validate_at(row, target, edit, ref[i] if ref is not None else None)
