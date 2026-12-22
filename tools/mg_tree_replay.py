@@ -46,7 +46,8 @@ def chain(levels):
 
 
 def tree(anchor, levels, stops, k):
-    require(type(k) is int and 1 <= k <= 63, "invalid node budget")
+    require(type(k) is int and 0 <= k <= 63, "invalid node budget")
+    require(type(anchor) is int and anchor >= 0, "invalid anchor")
     nodes = [Node(anchor, -1, 0, 1, 0.)]
     edges = []
 

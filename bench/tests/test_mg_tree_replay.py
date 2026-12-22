@@ -23,6 +23,9 @@ class TreeOracle(unittest.TestCase):
         levels = [dict(ids=[2, 1], scores=[[0, 0]] * (2 if d else 1)) for d in range(7)]
         validate(levels, 2)
         self.assertEqual(chain(levels), [2]*7)
+        self.assertEqual(tree(0, [], set(), 0), [Node(0, -1, 0, 1, 0)])
+        for budget in (0, 1, 7, 15, 31):
+            self.assertEqual(len(tree(0, levels, set(), budget)), budget+1)
         nodes = tree(0, levels, set(), 63)
         self.assertEqual(nodes[1].token, 1)
         self.assertEqual(nodes[-1].ancestors >> 63, 1)
