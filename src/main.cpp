@@ -3407,13 +3407,34 @@ int main(int argc, char** argv) {
                     engram_cfg.orders = {4, 8, 16, 32};
                     engram_cfg.max_k = std::clamp(eff_cfg_k > 0 ? eff_cfg_k : 7, 1, ink::kMgLookupMaxCandidate);
                     engram_cfg.ring_capacity = 65536;
+                    if (const char* ers = std::getenv("WARPGRID_MG_ENGRAM_RING")) {
+                        char* endp = nullptr;
+                        long rv = std::strtol(ers, &endp, 10);
+                        if (endp != ers && rv >= 16 && rv <= 1048576) engram_cfg.ring_capacity = (int)rv;
+                    }
                     engram_cfg.max_index_bytes = 8u * 1024u * 1024u;
+                    if (const char* ems = std::getenv("WARPGRID_MG_ENGRAM_MAX_MIB")) {
+                        char* endp = nullptr;
+                        long mv = std::strtol(ems, &endp, 10);
+                        if (endp != ems && mv >= 1 && mv <= 2048) engram_cfg.max_index_bytes = (size_t)mv * 1024u * 1024u;
+                    }
                     engram_cfg.cooldown_strikes = 2;
                     engram_cfg.cooldown_tokens = 16;
+                    const std::string lookup_subset_s = []() {
+                        const char* s = std::getenv("WARPGRID_MG_LOOKUP_SUBSET");
+                        return (s && s[0]) ? std::string(s) : std::string("all");
+                    }();
+                    const bool do_ng_full = (lookup_subset_s == "all" || lookup_subset_s == "ngram_full");
+                    const bool do_ng_4x4 = (lookup_subset_s == "all" || lookup_subset_s == "ngram_4x4");
+                    const bool do_prompt_only = (lookup_subset_s == "all" || lookup_subset_s == "prompt_only");
+                    const bool do_engram = (lookup_subset_s == "all" || lookup_subset_s == "engram");
+                    const bool detail_timing = (trace_mode == ink::MgLookupTraceMode::Replay) ||
+                        (std::getenv("WARPGRID_MG_LOOKUP_DETAIL_TIMING") &&
+                         std::strcmp(std::getenv("WARPGRID_MG_LOOKUP_DETAIL_TIMING"), "1") == 0);
                     ink::MgDynamicEngramIndex engram_idx;
                     bool manifest_written = false;
                     std::string bin_sha_cached;
-                    if (e22_enabled && shadow_active) {
+                    if (e22_enabled && shadow_active && do_engram) {
                         (void)engram_idx.init(engram_cfg);
                     }
                     auto ensure_trace_manifest = [&]() {
@@ -3522,7 +3543,7 @@ int main(int argc, char** argv) {
                         if (shadow_ok) {
                             auto ti0 = std::chrono::steady_clock::now();
                             lookup_hist = prompt_ids;
-                            engram_idx.build_from_prompt(prompt_ids.data(), (int)prompt_ids.size());
+                            if (do_engram) engram_idx.build_from_prompt(prompt_ids.data(), (int)prompt_ids.size());
                             auto ti1 = std::chrono::steady_clock::now();
                             index_build_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(ti1 - ti0).count();
                         }
@@ -3548,6 +3569,8 @@ int main(int argc, char** argv) {
                             std::array<int32_t, 16> draft_ids{};
                             std::array<int32_t, 16> verify_out_ids{};
                             int64_t lookup_ns = 0, route_ns = 0;
+                            int64_t ngram_full_ns = 0, ngram_4x4_ns = 0, prompt_only_ns = 0;
+                            int64_t engram_lookup_ns = 0, index_update_ns = 0, draft_ns = 0;
                             int64_t verify_only_ns = -1, chained_ns = -1;
                             int64_t commit_host_ns = 0, round_wall_ns = 0;
                             std::string stop_r = "none";
@@ -3601,6 +3624,8 @@ int main(int argc, char** argv) {
                                 auto tr0 = std::chrono::steady_clock::now();
 
                                 int64_t r_lookup_ns = 0;
+                                int64_t r_ng_full_ns = 0, r_ng_4x4_ns = 0, r_pr_only_ns = 0;
+                                int64_t r_eng_ns = 0, r_upd_ns = 0, r_draft_ns = 0;
                                 bool had_pending = false;
                                 ink::MgLookupProposal p_ng, p_ng4, p_pr;
                                 std::array<ink::MgLookupProposal, 3> p_eng{};
@@ -3609,16 +3634,31 @@ int main(int argc, char** argv) {
                                 if (e22_enabled) {
                                     had_pending = mgmodel.has_pending_dspark_commit();
                                     if (shadow_ok) {
-                                        if (lookup_hist.size() != (size_t)pos || engram_idx.end_pos() != (int64_t)pos) {
+                                        if (lookup_hist.size() != (size_t)pos || (do_engram && engram_idx.end_pos() != (int64_t)pos)) {
                                             shadow_ok = false;
                                             r_fallback = "history_desync";
                                             trial_fallback_note = "history_desync";
+                                        } else if (detail_timing) {
+                                            auto t0 = std::chrono::steady_clock::now();
+                                            if (do_ng_full) p_ng = ink::mg_lookup_ngram_full(lookup_hist, round_anchor, cur_dk, 2, 4, 1, prompt_len_i64);
+                                            auto t1 = std::chrono::steady_clock::now();
+                                            if (do_ng_4x4) p_ng4 = ink::mg_lookup_ngram_full(lookup_hist, round_anchor, cur_dk, 4, 4, 4, prompt_len_i64);
+                                            auto t2 = std::chrono::steady_clock::now();
+                                            if (do_prompt_only) p_pr = ink::mg_lookup_prompt_only(lookup_hist, prompt_len_i64, round_anchor, cur_dk, 2, 4, 1);
+                                            auto t3 = std::chrono::steady_clock::now();
+                                            if (do_engram) n_eng = engram_idx.lookup_top3(round_anchor, cur_dk, p_eng.data(), 3, false);
+                                            auto t4 = std::chrono::steady_clock::now();
+                                            r_ng_full_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+                                            r_ng_4x4_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
+                                            r_pr_only_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t3 - t2).count();
+                                            r_eng_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t4 - t3).count();
+                                            r_lookup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t4 - t0).count();
                                         } else {
                                             auto tl0 = std::chrono::steady_clock::now();
-                                            p_ng = ink::mg_lookup_ngram_full(lookup_hist, round_anchor, cur_dk, 2, 4, 1, prompt_len_i64);
-                                            p_ng4 = ink::mg_lookup_ngram_full(lookup_hist, round_anchor, cur_dk, 4, 4, 4, prompt_len_i64);
-                                            p_pr = ink::mg_lookup_prompt_only(lookup_hist, prompt_len_i64, round_anchor, cur_dk, 2, 4, 1);
-                                            n_eng = engram_idx.lookup_top3(round_anchor, cur_dk, p_eng.data(), 3, false);
+                                            if (do_ng_full) p_ng = ink::mg_lookup_ngram_full(lookup_hist, round_anchor, cur_dk, 2, 4, 1, prompt_len_i64);
+                                            if (do_ng_4x4) p_ng4 = ink::mg_lookup_ngram_full(lookup_hist, round_anchor, cur_dk, 4, 4, 4, prompt_len_i64);
+                                            if (do_prompt_only) p_pr = ink::mg_lookup_prompt_only(lookup_hist, prompt_len_i64, round_anchor, cur_dk, 2, 4, 1);
+                                            if (do_engram) n_eng = engram_idx.lookup_top3(round_anchor, cur_dk, p_eng.data(), 3, false);
                                             auto tl1 = std::chrono::steady_clock::now();
                                             r_lookup_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tl1 - tl0).count();
                                         }
@@ -3673,13 +3713,14 @@ int main(int argc, char** argv) {
                                             nd = mgmodel.try_draft_tokens(round_anchor, pos, cur_dk, drafts.data(), 0);
                                         }
                                         auto tr_d1 = std::chrono::steady_clock::now();
-                                        draft_ms = std::chrono::duration<double, std::milli>(tr_d1 - te0).count();
+                                        r_draft_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tr_d1 - te0).count();
+                                        draft_ms = (double)r_draft_ns / 1e6;
                                         if (nd <= 0) {
                                             next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
                                             mgmodel.commit_dspark_context(1, pos, 0, 0);
                                             if (shadow_ok) {
                                                 lookup_hist.push_back(round_anchor);
-                                                engram_idx.append_token(round_anchor);
+                                                if (do_engram) engram_idx.append_token(round_anchor);
                                             }
                                             pos += 1;
                                             gen_ids.push_back(next_tok);
@@ -3716,11 +3757,16 @@ int main(int argc, char** argv) {
                                 if (shadow_ok) {
                                     // Append committed inputs ONLY: anchor + drafts[0..acc-1].
                                     // Never append rejected drafts or next round's anchor (vout[acc]).
+                                    auto tu0 = detail_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                                     lookup_hist.push_back(round_anchor);
-                                    engram_idx.append_token(round_anchor);
+                                    if (do_engram) engram_idx.append_token(round_anchor);
                                     for (int i = 0; i < acc; ++i) {
                                         lookup_hist.push_back(drafts[(size_t)i]);
-                                        engram_idx.append_token(drafts[(size_t)i]);
+                                        if (do_engram) engram_idx.append_token(drafts[(size_t)i]);
+                                    }
+                                    if (detail_timing) {
+                                        auto tu1 = std::chrono::steady_clock::now();
+                                        r_upd_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tu1 - tu0).count();
                                     }
                                 }
                                 const int round_id_cur = spec_rounds;
@@ -3788,6 +3834,12 @@ int main(int argc, char** argv) {
                                         for (int i = 0; i < std::min(vk, 16); ++i) er.draft_ids[(size_t)i] = drafts[(size_t)i];
                                         for (int i = 0; i < std::min(vk + 1, 16); ++i) er.verify_out_ids[(size_t)i] = vout[(size_t)i];
                                         er.lookup_ns = r_lookup_ns;
+                                        er.ngram_full_ns = r_ng_full_ns;
+                                        er.ngram_4x4_ns = r_ng_4x4_ns;
+                                        er.prompt_only_ns = r_pr_only_ns;
+                                        er.engram_lookup_ns = r_eng_ns;
+                                        er.index_update_ns = r_upd_ns;
+                                        er.draft_ns = r_draft_ns;
                                         er.route_ns = 0;
                                         er.verify_only_ns = r_verify_only_ns;
                                         er.chained_ns = r_chained_ns;
@@ -4016,6 +4068,12 @@ int main(int argc, char** argv) {
                                             rdf << ",\"verify_out_ids\":";
                                             wg_write_int32_array_json(rdf, er.verify_out_ids.data(), (size_t)std::clamp(er.verify_k + 1, 0, 16));
                                             rdf << ",\"lookup_ns\":" << er.lookup_ns
+                                                << ",\"ngram_full_ns\":" << er.ngram_full_ns
+                                                << ",\"ngram_4x4_ns\":" << er.ngram_4x4_ns
+                                                << ",\"prompt_only_ns\":" << er.prompt_only_ns
+                                                << ",\"engram_lookup_ns\":" << er.engram_lookup_ns
+                                                << ",\"index_update_ns\":" << er.index_update_ns
+                                                << ",\"draft_ns\":" << er.draft_ns
                                                 << ",\"route_ns\":" << er.route_ns
                                                 << ",\"verify_only_ns\":";
                                             if (er.verify_only_ns < 0) rdf << "null"; else rdf << er.verify_only_ns;

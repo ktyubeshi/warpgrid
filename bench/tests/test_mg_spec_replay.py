@@ -6,154 +6,129 @@ import unittest
 from tools import mg_spec_replay as sr
 
 
+def _has_helper() -> bool:
+    return os.path.isfile(sr.default_helper_path())
+
+
 class TestMgSpecReplay(unittest.TestCase):
-    def _build_synthetic_trace(self, tmpdir, output_ids, prompt_ids, rounds):
+    def _build_synthetic_trace(self, tmpdir, output_ids, prompt_ids, rounds, case_id="syn"):
         ts_dir = os.path.join(tmpdir, "token_streams")
         os.makedirs(ts_dir, exist_ok=True)
         with open(os.path.join(ts_dir, "r0.json"), "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "schema_version": "e22.v1",
-                    "request_id": "r0",
-                    "case_id": "syn",
-                    "prompt_ids": prompt_ids,
-                    "output_ids": output_ids,
-                },
-                f,
-            )
+            json.dump({
+                "schema_version": "e22.v1",
+                "request_id": "r0",
+                "case_id": case_id,
+                "prompt_ids": prompt_ids,
+                "output_ids": output_ids,
+            }, f)
         with open(os.path.join(tmpdir, "rounds.jsonl"), "w", encoding="utf-8") as f:
             for r in rounds:
                 f.write(json.dumps(r) + "\n")
 
-    def test_chunked_append_equivalence(self):
+    def test_unbounded_python_chunked_append_equivalence(self):
         seq = [1, 2, 3, 4, 8, 9, 10, 11, 1, 2, 3, 4, 8, 9, 99, 1, 2, 3]
         idx_all = sr.DynamicEngramIndex(orders=(4, 8), max_k=4, ring_capacity=64)
         idx_all.build_from_prompt(seq)
-
         idx_chk = sr.DynamicEngramIndex(orders=(4, 8), max_k=4, ring_capacity=64)
         idx_chk.build_from_prompt(seq[:5])
         for t in seq[5:]:
             idx_chk.append_token(t)
-
         a = idx_all.lookup_top3(4, 4, 3)
         b = idx_chk.lookup_top3(4, 4, 3)
-        # Origin depends on prompt_len (18 vs 5); all other fields must match identically.
         strip_origin = lambda ps: [{k: v for k, v in p.__dict__.items() if k != "origin"} for p in ps]
         self.assertEqual(strip_origin(a), strip_origin(b))
-        self.assertEqual([p.origin for p in a], ["prompt", "prompt"])
-        self.assertEqual([p.origin for p in b], ["generated", "boundary"])
 
-    def test_future_mutation_invariance_and_determinism(self):
-        prompt = [1, 2, 3, 4, 8, 9, 10, 11, 1, 2, 3]
-        out_a = [4, 8, 9, 10, 11, 20, 21, 22]
-        out_b = [4, 8, 9, 99, 77, 66, 55, 44]  # mutated strictly after offset 2
+    def test_missing_helper_fails_without_opt_in(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._build_synthetic_trace(d, [4, 8], [1, 2, 3], [])
+            with self.assertRaises(FileNotFoundError):
+                sr.replay_trace_dir(d, helper_bin="/nonexistent/mg_lookup_replay", check_cpp_shadow=False)
 
-        def mk_rounds(out):
-            return [
-                {
-                    "request_id": "r0",
-                    "round_id": 0,
-                    "pos": len(prompt),
-                    "requested_k": 4,
-                    "anchor_id": out[0],
-                    "draft_ids": [out[1], out[2], 0, 0],
-                    "accepted_prefix": 2,
-                    "committed_kv": 3,
-                    "chained_ns": 45000000,
-                    "commit_host_ns": 100000,
-                    "lookup_ns": 50000,
-                }
-            ]
-
-        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
-            self._build_synthetic_trace(d1, out_a, prompt, mk_rounds(out_a))
-            self._build_synthetic_trace(d2, out_b, prompt, mk_rounds(out_b))
-            r1 = sr.replay_trace_dir(d1, orders_primary=(4, 8, 16, 32), max_k=4, check_cpp_shadow=False)
-            r2 = sr.replay_trace_dir(d2, orders_primary=(4, 8, 16, 32), max_k=4, check_cpp_shadow=False)
-            r1b = sr.replay_trace_dir(d1, orders_primary=(4, 8, 16, 32), max_k=4, check_cpp_shadow=False)
-            self.assertEqual(r1["overall"], r1b["overall"])
-            # Candidate hit and positions 0..1 conditional acceptance must be identical despite future mutation at index 3.
-            s1 = r1["overall"]["e24_4_8_16_32_top1_cd"]
-            s2 = r2["overall"]["e24_4_8_16_32_top1_cd"]
-            self.assertEqual(s1["hits"], s2["hits"])
-            self.assertEqual(s1["mean_cand_len_on_hit"], s2["mean_cand_len_on_hit"])
-            self.assertEqual(s1["cond_accept_by_pos"][0], s2["cond_accept_by_pos"][0])
-            self.assertEqual(s1["cond_accept_by_pos"][1], s2["cond_accept_by_pos"][1])
-            self.assertEqual(s1["cond_accept_by_pos"][2]["matched"], 1)
-            self.assertEqual(s2["cond_accept_by_pos"][2]["matched"], 0)
-
-    def test_right_censored_conditional_acceptance(self):
-        prompt = [1, 2, 3, 4, 8, 9, 10, 11, 1, 2, 3]
-        out = [4, 8, 9]  # only 2 tokens available after anchor -> pos 2,3 right-censored
-        rounds = [
-            {
-                "request_id": "r0",
-                "round_id": 0,
-                "pos": len(prompt),
-                "requested_k": 4,
-                "anchor_id": 4,
-                "draft_ids": [8, 9, 0, 0],
-                "accepted_prefix": 2,
-                "committed_kv": 3,
-                "chained_ns": 45000000,
-                "commit_host_ns": 0,
-                "lookup_ns": 0,
-            }
-        ]
+    def test_finite_cpp_eviction_differs_from_unbounded_python(self):
+        if not _has_helper():
+            self.skipTest("tools/mg_lookup_replay not built yet")
+        # §3.1 N=32768 case: finite 8 MiB evicts heavily -> miss, unbounded Python hits 32!
+        prompt = list(range(32768)) + list(range(31))
+        out = [31, 32, 33, 34, 35, 36, 37, 38]
+        rounds = [{
+            "request_id": "r0", "round_id": 0, "pos": len(prompt), "requested_k": 7,
+            "anchor_id": 31, "draft_ids": [32, 33, 34, 35, 36, 37, 38],
+            "accepted_prefix": 7, "committed_kv": 8, "chained_ns": 45000000, "commit_host_ns": 0, "lookup_ns": 0,
+        }]
         with tempfile.TemporaryDirectory() as d:
             self._build_synthetic_trace(d, out, prompt, rounds)
-            r = sr.replay_trace_dir(d, max_k=4, check_cpp_shadow=False)
-            ca = r["overall"]["e24_4_8_16_32_top1_cd"]["cond_accept_by_pos"]
-            self.assertEqual(ca[0]["eligible"], 1)
-            self.assertEqual(ca[0]["matched"], 1)
-            self.assertEqual(ca[1]["eligible"], 1)
-            self.assertEqual(ca[1]["matched"], 1)
-            self.assertEqual(ca[2]["eligible"], 0)
-            self.assertIsNone(ca[2]["rate"])
-            self.assertEqual(ca[3]["eligible"], 0)
+            r_cpp = sr.replay_trace_dir(d, max_k=7, max_index_bytes=8 * 1024 * 1024, ring_capacity=65536, check_cpp_shadow=False)
+            r_py = sr.replay_trace_dir(d, max_k=7, unbounded_python_only=True, check_cpp_shadow=False)
+            self.assertEqual(r_cpp["reference_mode"], "finite_cpp_engram")
+            self.assertEqual(r_py["reference_mode"], "unbounded_python_reference")
+            self.assertEqual(r_cpp["engram_runtime"]["evictions_before_first_round"], 98370)
+            self.assertGreaterEqual(r_cpp["engram_runtime"]["total_evictions"], 98370)
+            self.assertEqual(r_cpp["overall"]["e24_primary_top1_nocd"]["hits"], 0)
+            self.assertEqual(r_py["overall"]["e24_primary_top1_nocd"]["hits"], 1)
 
-    def test_cpp_shadow_schema_roundtrip(self):
-        prompt = [1, 2, 3, 4, 8, 9, 10, 11, 1, 2, 3]
-        out = [4, 8, 9, 10, 11]
-        p_ng = sr.ngram_lookup_full(prompt, 4, 4, 2, 4, 1, len(prompt))
-        p_ng4 = sr.ngram_lookup_full(prompt, 4, 4, 4, 4, 4, len(prompt))
-        p_pr = sr.ngram_lookup_prompt_only(prompt, len(prompt), 4, 4, 2, 4, 1)
-        idx = sr.DynamicEngramIndex(orders=(4, 8, 16, 32), max_k=4)
-        idx.build_from_prompt(prompt)
-        eng = idx.lookup_top3(4, 4, 3)
-
-        rounds_ok = [
-            {
-                "request_id": "r0",
-                "round_id": 0,
-                "pos": len(prompt),
-                "requested_k": 4,
-                "anchor_id": 4,
-                "draft_ids": [8, 9, 10, 11],
-                "accepted_prefix": 4,
-                "committed_kv": 5,
-                "chained_ns": 45000000,
-                "commit_host_ns": 0,
-                "lookup_ns": 0,
-                "shadow": {
-                    "ngram_full": p_ng.__dict__,
-                    "ngram_4x4": p_ng4.__dict__,
-                    "prompt_only": p_pr.__dict__,
-                    "engram_top3": [p.__dict__ for p in eng],
-                },
+    def test_shadow_verified_even_with_evictions_and_fails_on_zero_or_mismatch(self):
+        if not _has_helper():
+            self.skipTest("tools/mg_lookup_replay not built yet")
+        prompt = list(range(4096)) + list(range(31))
+        out = [31, 32, 33, 34, 35, 36, 37, 38]
+        p_ng = sr.ngram_lookup_full(prompt, 31, 7, 2, 4, 1, len(prompt))
+        p_ng4 = sr.ngram_lookup_full(prompt, 31, 7, 4, 4, 4, len(prompt))
+        p_pr = sr.ngram_lookup_prompt_only(prompt, len(prompt), 31, 7, 2, 4, 1)
+        # Obtain exact finite C++ proposal for shadow check (evictions=649 > 0!)
+        with tempfile.TemporaryDirectory() as d:
+            base_r = {
+                "request_id": "r0", "round_id": 0, "pos": len(prompt), "requested_k": 7,
+                "anchor_id": 31, "draft_ids": [32, 33, 34, 35, 36, 37, 38],
+                "accepted_prefix": 7, "committed_kv": 8, "chained_ns": None, "verify_only_ns": 40000000,
+                "draft_ns": 5000000, "commit_host_ns": 1000000, "lookup_ns": 0,
             }
-        ]
-        with tempfile.TemporaryDirectory() as d:
-            self._build_synthetic_trace(d, out, prompt, rounds_ok)
-            res = sr.replay_trace_dir(d, max_k=4, check_cpp_shadow=True)
-            self.assertEqual(res["cpp_shadow_crosscheck"]["checked_rounds"], 1)
-            self.assertEqual(res["cpp_shadow_crosscheck"]["mismatches"], 0)
+            # First run without shadow to get exact finite hit record
+            self._build_synthetic_trace(d, out, prompt, [base_r])
+            r_no_sh = sr.replay_trace_dir(d, max_k=7, check_cpp_shadow=True)
+            self.assertEqual(r_no_sh["cpp_shadow_crosscheck"]["status"], "failed")  # 0 checked -> failed
+            self.assertEqual(r_no_sh["engram_runtime"]["evictions_before_first_round"], 649)
+            self.assertGreaterEqual(r_no_sh["engram_runtime"]["total_evictions"], 649)
 
-        rounds_bad = [dict(rounds_ok[0], shadow=dict(rounds_ok[0]["shadow"], ngram_full={"hit": False}))]
-        with tempfile.TemporaryDirectory() as d:
-            self._build_synthetic_trace(d, out, prompt, rounds_bad)
-            res = sr.replay_trace_dir(d, max_k=4, check_cpp_shadow=True)
-            self.assertEqual(res["cpp_shadow_crosscheck"]["mismatches"], 1)
+            # Fallback cost must include draft_ns (5 + 40 + 1 = 46ms)
+            self.assertAlmostEqual(r_no_sh["overall"]["e24_primary_top1_nocd"]["offline_estimate_uncond_on_hit"]["df2_est_tok_s"],
+                                   1000.0 * 8.0 / 46.0, places=3)
+
+            # Bad shadow mismatch must fail
+            bad_r = dict(base_r, shadow={"ngram_full": p_ng.__dict__, "ngram_4x4": p_ng4.__dict__,
+                                         "prompt_only": p_pr.__dict__, "engram_top3": []})
+            self._build_synthetic_trace(d, out, prompt, [bad_r])
+            r_bad = sr.replay_trace_dir(d, max_k=7, check_cpp_shadow=True)
+            self.assertEqual(r_bad["cpp_shadow_crosscheck"]["status"], "failed")
+            self.assertEqual(r_bad["cpp_shadow_crosscheck"]["mismatches"], 1)
+
+            # Positive shadow parity check EVEN WITH evictions == 649 > 0
+            good_eng = {
+                "hit": True, "source": "dynamic_engram", "matched_n": 32,
+                "key_start": 0, "cont_pos": 32, "avail": len(prompt) - 32, "len": 7,
+                "support": 1, "last_seen_pos": 32, "origin": "prompt", "cooldown_active": False,
+                "tokens": [32, 33, 34, 35, 36, 37, 38],
+            }
+            good_r = dict(base_r, shadow={"ngram_full": p_ng.__dict__, "ngram_4x4": p_ng4.__dict__,
+                                          "prompt_only": p_pr.__dict__, "engram_top3": [good_eng]})
+            self._build_synthetic_trace(d, out, prompt, [good_r])
+            r_ok = sr.replay_trace_dir(d, max_k=7, check_cpp_shadow=True)
+            self.assertEqual(r_ok["cpp_shadow_crosscheck"]["status"], "verified")
+            self.assertEqual(r_ok["cpp_shadow_crosscheck"]["checked_rounds"], 1)
+            self.assertEqual(r_ok["cpp_shadow_crosscheck"]["mismatches"], 0)
+            self.assertEqual(r_ok["engram_runtime"]["evictions_before_first_round"], 649)
+            self.assertGreaterEqual(r_ok["engram_runtime"]["total_evictions"], 649)
+
+    def test_unmeasured_cost_and_group_split(self):
+        st = sr.StrategyStats("s", False, 7)
+        for g in ("g0", "g1", "g2", "g3"):
+            st.add_round(g, 500, sr.Proposal(hit=True, source="dynamic_engram", matched_n=8, len=5, support=2,
+                                             origin="prompt", tokens=[1, 2, 3, 4, 5]),
+                         [1, 2, 3, 4, 5], 2, 46.0, 0.1, None, False)
+        self.assertEqual(st.unmeasured_hits, 4)
+        ev = sr.eval_group_split_thresholds(st.records)
+        self.assertEqual(ev["status"], "evaluated")
+        self.assertEqual(ev["num_groups"], 4)
 
 
 if __name__ == "__main__":

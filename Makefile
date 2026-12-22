@@ -18,7 +18,7 @@ HAS_METAL_CLI := $(shell xcrun -sdk macosx metal --version >/dev/null 2>&1 && ec
 HAS_METAL4 := $(shell echo '' | xcrun -sdk macosx metal -x metal -std=metal4.0 -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
 METAL_STD := $(if $(filter 1,$(HAS_METAL4)),metal4.0,metal3.1)
 
-all: $(TARGET)
+all: $(TARGET) tools/mg_lookup_replay
 
 ifeq ($(HAS_METAL_CLI),1)
 CXXFLAGS += -DWARPGRID_METAL_PRECOMPILED
@@ -82,12 +82,15 @@ tests/test_host: tests/test_host.cpp tests/test_host_coverage.inc tests/test_exp
 tests/test_metal_kernels: tests/test_metal_kernels.mm src/models/muse_glimmer/metal/model.o src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/safetensors.hpp $(METAL_EMBED_HDR)
 	$(CXX) $(OBJCXXFLAGS) -DWARPGRID_TEST_EXPECT_METAL4=$(HAS_METAL4) tests/test_metal_kernels.mm src/models/muse_glimmer/metal/model.o -o tests/test_metal_kernels $(LDFLAGS)
 
-test: tests/test_host tests/test_metal_kernels
+tools/mg_lookup_replay: tools/mg_lookup_replay.cpp src/models/muse_glimmer/spec_lookup.hpp src/json.hpp
+	$(CXX) $(CXXFLAGS) tools/mg_lookup_replay.cpp -o tools/mg_lookup_replay
+
+test: tests/test_host tests/test_metal_kernels tools/mg_lookup_replay
 	./tests/test_host
 	./tests/test_metal_kernels
 
 clean:
-	rm -rf $(TARGET) src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
+	rm -rf $(TARGET) tools/mg_lookup_replay src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)
