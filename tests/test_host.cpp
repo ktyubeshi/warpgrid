@@ -2867,6 +2867,32 @@ static void test_radix_prefix_cache_longctx_tail_checkpoints() {
     EXPECT_EQ(ev_cache.peek_prefix_hit(active_hot), 155 * 64);
 }
 
+static void test_prefill_chunk_checkpoints() {
+    std::vector<int> cps{128, 6848, 7296, 7360};
+    ink::add_prefill_chunk_checkpoints(cps, 0, 2048, 16);
+    EXPECT_TRUE(cps == std::vector<int>({128, 2176, 4224, 6272, 6848, 7296, 7360}));
+    for (int start : {0, 128, 4224, 6272}) {
+        for (int slots : {0, 1, 2, 4, 8, 16, 32}) {
+            for (int chunk : {0, 63, 512, 2048, 2049, 4096}) {
+                auto orig = ink::plan_prefill_checkpoints(65535, 65535, start, 8192, false, slots, 128);
+                auto got = orig;
+                ink::add_prefill_chunk_checkpoints(got, start, chunk, slots);
+                EXPECT_TRUE(std::includes(got.begin(), got.end(), orig.begin(), orig.end()));
+                EXPECT_TRUE(got.size() <= std::max(orig.size(), size_t(slots / 2)));
+                EXPECT_TRUE(got.size() <= orig.size() + 6);
+                EXPECT_TRUE(std::adjacent_find(got.begin(), got.end()) == got.end());
+                if (chunk <= 0 || chunk % ink::kKvBlockSize) EXPECT_TRUE(got == orig);
+                int prev = start;
+                for (int pos : got) {
+                    EXPECT_TRUE(pos > prev && pos < 65535 && pos % ink::kKvBlockSize == 0);
+                    if (std::binary_search(orig.begin(), orig.end(), pos)) prev = pos;
+                    else EXPECT_TRUE(chunk > 0 && (pos - prev) % chunk == 0);
+                }
+            }
+        }
+    }
+}
+
 // Wave 5A: never plan more checkpoints than snapshot slots (extra saves evict earlier ones), and with
 // >= 2 snapshots always keep cp_prev (the boundary BEFORE a short trailing question).
 static void test_prefill_checkpoints_capped_by_num_snapshots() {
@@ -16893,6 +16919,7 @@ int main(int argc, char** argv) {
     run_test("test_bf16x_encode_decode_bit_exact", test_bf16x_encode_decode_bit_exact);
     run_test("test_chat_template_kwargs_reasoning_effort", test_chat_template_kwargs_reasoning_effort);
     run_test("test_radix_prefix_cache_longctx_tail_checkpoints", test_radix_prefix_cache_longctx_tail_checkpoints);
+    run_test("test_prefill_chunk_checkpoints", test_prefill_chunk_checkpoints);
     run_test("test_prefill_checkpoints_capped_by_num_snapshots", test_prefill_checkpoints_capped_by_num_snapshots);
     run_test("test_snapshot_storage_plan_and_split_ptr", test_snapshot_storage_plan_and_split_ptr);
     run_test("test_calibration_median_rejects_spike", test_calibration_median_rejects_spike);

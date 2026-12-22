@@ -923,6 +923,31 @@ inline std::vector<int> plan_prefill_checkpoints(int prompt_len,
     return cps;
 }
 
+// Add snapshots only where a full prefill chunk already ends. The standard
+// planner supplies sorted, block-aligned boundaries (including any system
+// prefix). Leave at least half the slots for a different version of the file.
+inline void add_prefill_chunk_checkpoints(std::vector<int>& cps, int start, int chunk, int slots) {
+    if (cps.empty() || start < 0 || start % kKvBlockSize || chunk < kKvBlockSize ||
+        chunk % kKvBlockSize || slots / 2 <= static_cast<int>(cps.size())) return;
+    const int budget = std::min(6, slots / 2 - static_cast<int>(cps.size()));
+    std::vector<int> candidates;
+    int prev = start;
+    for (int end : cps) {
+        if (end <= prev || end % kKvBlockSize) return;
+        while (end - prev > chunk) {
+            prev += chunk;
+            candidates.push_back(prev);
+        }
+        prev = end;
+    }
+    // Sample across the entire file when there are more chunks than slots.
+    const size_t count = std::min(candidates.size(), static_cast<size_t>(budget));
+    for (size_t i = 0; i < count; ++i) {
+        cps.push_back(candidates[(i + 1) * (candidates.size() + 1) / (count + 1) - 1]);
+    }
+    std::sort(cps.begin(), cps.end());
+}
+
 inline int64_t hash_image_virtual_token(uint64_t content_hash, int token_idx_in_image) {
     uint64_t x = content_hash ^ (static_cast<uint64_t>(token_idx_in_image + 1) * 0x9e3779b97f4a7c15ULL);
     x ^= (x >> 33);
