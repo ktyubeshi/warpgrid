@@ -146,6 +146,58 @@ static std::string wg_sha256_file_hex(const std::string& path) {
     return wg_sha256_bytes_hex(data.data(), data.size());
 }
 
+static std::string wg_sha256_file_head_hex(const std::string& path, size_t max_bytes = 65536u) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return "";
+    std::string buf(max_bytes, '\0');
+    f.read(buf.data(), (std::streamsize)max_bytes);
+    buf.resize((size_t)f.gcount());
+    return wg_sha256_bytes_hex(buf.data(), buf.size());
+}
+
+static std::string wg_model_dir_fingerprint_json(const std::string& dir) {
+    if (dir.empty()) return "null";
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return "null";
+    auto opt_hash = [&](const std::string& name) -> std::string {
+        fs::path p = fs::path(dir) / name;
+        if (!fs::exists(p, ec) || !fs::is_regular_file(p, ec)) return "null";
+        uintmax_t sz = fs::file_size(p, ec);
+        std::string h = (!ec && sz <= (16u * 1024u * 1024u))
+            ? wg_sha256_file_hex(p.string())
+            : wg_sha256_file_head_hex(p.string(), 65536u);
+        return h.empty() ? "null" : ("\"" + h + "\"");
+    };
+    struct ShardInfo { std::string name; uint64_t bytes; std::string head_sha; };
+    std::vector<ShardInfo> shards;
+    for (const auto& ent : fs::directory_iterator(dir, ec)) {
+        if (!ent.is_regular_file(ec)) continue;
+        std::string fn = ent.path().filename().string();
+        if (fn.size() >= 12 && fn.compare(fn.size() - 12, 12, ".safetensors") == 0) {
+            uintmax_t sz = fs::file_size(ent.path(), ec);
+            shards.push_back({fn, ec ? 0u : (uint64_t)sz, wg_sha256_file_head_hex(ent.path().string(), 65536u)});
+        }
+    }
+    std::sort(shards.begin(), shards.end(), [](const ShardInfo& a, const ShardInfo& b) { return a.name < b.name; });
+    std::string out = "{\"config_sha256\":";
+    out += opt_hash("config.json");
+    out += ",\"tokenizer_sha256\":";
+    out += opt_hash("tokenizer.json");
+    out += ",\"index_sha256\":";
+    out += opt_hash("model.safetensors.index.json");
+    out += ",\"shards\":[";
+    for (size_t i = 0; i < shards.size(); ++i) {
+        if (i) out += ',';
+        out += "{\"name\":\""; out += wg_json_escape(shards[i].name);
+        out += "\",\"bytes\":"; out += std::to_string(shards[i].bytes);
+        out += ",\"head_sha256\":\""; out += wg_json_escape(shards[i].head_sha);
+        out += "\"}";
+    }
+    out += "]}";
+    return out;
+}
+
 static std::string wg_macos_os_string() {
 #if defined(__APPLE__)
     auto sysctl_str = [](const char* key) -> std::string {
@@ -1148,6 +1200,7 @@ int main(int argc, char** argv) {
     std::string bench_case_id;
     int bench_pair_id = -1;
     bool bench_trace_diag = false;
+    std::string bench_dump_tokens_dir;
     int draft_k = 0;
     std::string draft_model_path;
     bool spec_ngram = false;
@@ -1245,6 +1298,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-case-id" && i + 1 < argc) bench_case_id = argv[++i];
         else if (a == "--bench-pair-id" && i + 1 < argc) bench_pair_id = std::stoi(argv[++i]);
         else if (a == "--bench-trace-diag") bench_trace_diag = true;
+        else if (a == "--bench-dump-tokens-dir" && i + 1 < argc) bench_dump_tokens_dir = argv[++i];
         else if (a == "--draft-k" && i + 1 < argc) { draft_k = std::stoi(argv[++i]); ink::auto_opt::set_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DraftK); }
         else if (a == "--draft-model" && i + 1 < argc) draft_model_path = argv[++i];
         else if (a == "--spec-ngram") spec_ngram = true;
@@ -3049,7 +3103,10 @@ int main(int argc, char** argv) {
                 }
                 return jf;
             };
-            auto emit_startup_jsonl = [&](std::ofstream& jf, const std::string& run_id_s) {
+            auto emit_startup_jsonl = [&](std::ofstream& jf, const std::string& run_id_s,
+                                          const std::string& lreq = "off",
+                                          const std::string& leff = "off",
+                                          const std::string& lreason = "not_gen") {
                 if (!jf.is_open()) return;
                 const auto sd = mgmodel.startup_diagnostics();
                 ink::RuntimeProfile rp;
@@ -3058,12 +3115,17 @@ int main(int argc, char** argv) {
                 const std::string os_s = wg_macos_os_string();
                 const std::string model_rev = wg_sha256_file_hex(model_dir + "/config.json");
                 const std::string asst_rev = dflash2_dir.empty() ? "" : wg_sha256_file_hex(dflash2_dir + "/config.json");
+                const std::string bin_sha = wg_self_exe_sha256();
+                const std::string model_fp = wg_model_dir_fingerprint_json(model_dir);
+                const std::string asst_fp = dflash2_dir.empty() ? "null" : wg_model_dir_fingerprint_json(dflash2_dir);
                 const uint64_t rss_bytes = wg_peak_rss_bytes();
                 const uint64_t peak_bytes = std::max<uint64_t>(sd.current_allocated_bytes, rss_bytes);
                 jf << "{\"type\":\"startup\""
                    << ",\"run_id\":\"" << wg_json_escape(run_id_s) << "\""
+                   << ",\"trial_uid\":\"" << wg_json_escape(run_id_s + ":startup") << "\""
                    << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
                    << ",\"git_sha\":\"" << wg_json_escape(WARPGRID_VERSION) << "\""
+                   << ",\"binary_sha256\":" << (bin_sha.empty() ? "null" : ("\"" + bin_sha + "\""))
                    << ",\"dirty\":" << (is_dirty ? "true" : "false")
                    << ",\"os\":\"" << wg_json_escape(os_s) << "\""
                    << ",\"gpu\":\"" << wg_json_escape(rp.gpu_name) << "\""
@@ -3071,6 +3133,8 @@ int main(int argc, char** argv) {
                    << ",\"pso_status\":\"" << wg_json_escape(sd.pso_summary) << "\""
                    << ",\"model_revision\":" << (model_rev.empty() ? "null" : ("\"" + model_rev + "\""))
                    << ",\"assistant_revision\":" << (asst_rev.empty() ? "null" : ("\"" + asst_rev + "\""))
+                   << ",\"model_fingerprint\":" << model_fp
+                   << ",\"assistant_fingerprint\":" << asst_fp
                    << ",\"fallback_reason\":\"" << wg_json_escape(sd.fallback_reason) << "\""
                    << ",\"flags\":{\"linear_multi_m_max\":" << sd.linear_multi_m_max
                    << ",\"attn_split_kv\":\"" << wg_json_escape(sd.attn_split_kv) << "\""
@@ -3093,6 +3157,15 @@ int main(int argc, char** argv) {
                    << ",\"opt_profile_req\":\"" << wg_json_escape(sd.opt_profile_req) << "\""
                    << ",\"opt_profile\":\"" << wg_json_escape(sd.opt_profile) << "\""
                    << ",\"gpu_df2_verify\":\"" << wg_json_escape(sd.gpu_df2_verify) << "\""
+                   << ",\"lookup_req\":\"" << wg_json_escape(lreq) << "\""
+                   << ",\"lookup_eff\":\"" << wg_json_escape(leff) << "\""
+                   << ",\"lookup_reason\":\"" << wg_json_escape(lreason) << "\""
+                   << ",\"prepack_req\":\"" << wg_json_escape(sd.prepack_req) << "\""
+                   << ",\"prepack_eff\":\"" << wg_json_escape(sd.prepack_eff) << "\""
+                   << ",\"prepack_scope\":\"" << wg_json_escape(sd.prepack_scope) << "\""
+                   << ",\"prepack_fallback_reason\":\"" << wg_json_escape(sd.prepack_fallback_reason) << "\""
+                   << ",\"prepack_bytes\":" << sd.prepack_bytes
+                   << ",\"prepack_ms\":" << sd.prepack_ms
                    << ",\"trace_diag\":" << (bench_trace_diag ? "true" : "false")
                    << ",\"max_seq_len\":" << mgmodel.max_seq_len
                    << ",\"max_chunk\":" << mgmodel.max_batch_tokens
@@ -3123,8 +3196,11 @@ int main(int argc, char** argv) {
                                        : (d.attn_decode_legacy > 0 ? "legacy_decode" : "trace_off");
                 const uint64_t rss_bytes = wg_peak_rss_bytes();
                 const uint64_t peak_bytes = std::max<uint64_t>(d.current_allocated_bytes, rss_bytes);
+                const std::string tuid = run_id_s + ":" + case_id_s + ":p" + std::to_string(pair_id_v) + ":" +
+                                         (bench_variant.empty() ? "null" : bench_variant) + ":t" + std::to_string(trial_idx);
                 jf << "{\"type\":\"diag\""
                    << ",\"run_id\":\"" << wg_json_escape(run_id_s) << "\""
+                   << ",\"trial_uid\":\"" << wg_json_escape(tuid) << "\""
                    << ",\"pair_id\":" << pair_id_v
                    << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
                    << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
@@ -3164,6 +3240,18 @@ int main(int argc, char** argv) {
                    << ",\"splits_req_max\":" << d.splits_req_max
                    << ",\"splits_act_min\":" << d.splits_act_min
                    << ",\"splits_act_max\":" << d.splits_act_max
+                   << ",\"light_gate_up_sg8_calls\":" << d.light_gate_up_sg8_calls
+                   << ",\"light_gate_up_v2_calls\":" << d.light_gate_up_v2_calls
+                   << ",\"light_linear_sg8_calls\":" << d.light_linear_sg8_calls
+                   << ",\"light_linear_v2_calls\":" << d.light_linear_v2_calls
+                   << ",\"light_qkvg_sg8_calls\":" << d.light_qkvg_sg8_calls
+                   << ",\"light_qkvg_v2_calls\":" << d.light_qkvg_v2_calls
+                   << ",\"light_prepack_gate_up_calls\":" << d.light_prepack_gate_up_calls
+                   << ",\"light_prepack_linear_calls\":" << d.light_prepack_linear_calls
+                   << ",\"light_prepack_qkvg_calls\":" << d.light_prepack_qkvg_calls
+                   << ",\"light_prepack_weight_bytes\":" << d.light_prepack_weight_bytes
+                   << ",\"light_df2_chained_calls\":" << d.light_df2_chained_calls
+                   << ",\"light_target_verify_calls\":" << d.light_target_verify_calls
                    << ",\"fallback_reason\":\"" << wg_json_escape(d.attn_fallback_summary) << "\""
                    << ",\"current_allocated_bytes\":" << d.current_allocated_bytes
                    << ",\"rss_max_bytes\":" << rss_bytes
@@ -3207,8 +3295,11 @@ int main(int argc, char** argv) {
                         const double wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
                         const std::string out_sha = wg_sha256_bytes_hex(&out_tok, sizeof(out_tok));
                         if (jf.is_open()) {
+                            const std::string tuid = eff_run_id + ":" + case_id_s + ":p" + std::to_string(pid) + ":" +
+                                                     (bench_variant.empty() ? "null" : bench_variant) + ":t" + std::to_string(ri);
                             jf << "{\"type\":\"trial\""
                                << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
+                               << ",\"trial_uid\":\"" << wg_json_escape(tuid) << "\""
                                << ",\"pair_id\":" << pid
                                << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
                                << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
@@ -3223,6 +3314,8 @@ int main(int argc, char** argv) {
                                << ",\"slots\":" << mgmodel.max_slots
                                << ",\"phase\":\"prefill\""
                                << ",\"wall_ms\":" << wall_ms
+                               << ",\"index_build_ms\":0"
+                               << ",\"request_total_ms\":" << wall_ms
                                << ",\"ttft_ms\":" << wall_ms
                                << ",\"decode_ms\":null"
                                << ",\"emitted\":1"
@@ -3305,7 +3398,10 @@ int main(int argc, char** argv) {
                     const auto trace_mode = trace_env.invalid ? ink::MgLookupTraceMode::Off : trace_env.mode;
                     const bool e22_enabled = (shadow_active || trace_mode != ink::MgLookupTraceMode::Off || diag_verify_only_k > 0);
                     std::ofstream jf = open_jsonl();
-                    emit_startup_jsonl(jf, eff_run_id);
+                    emit_startup_jsonl(jf, eff_run_id,
+                                       ink::mg_lookup_mode_name(lookup_env.mode),
+                                       ink::mg_lookup_mode_name(lookup_res.effective),
+                                       lookup_res.reason);
 
                     ink::MgDynamicEngramConfig engram_cfg;
                     engram_cfg.orders = {4, 8, 16, 32};
@@ -3410,9 +3506,11 @@ int main(int argc, char** argv) {
                         mgmodel.reset_cache(0);
                         mgmodel.spec_seed_history(0, nullptr, 0, true);
                         if (log_trial) mgmodel.begin_bench_trial(bench_trace_diag);
-                        auto tp0 = std::chrono::steady_clock::now();
+                        auto req_t0 = std::chrono::steady_clock::now();
+                        auto tp0 = req_t0;
                         int32_t next_tok = mgmodel.forward_and_greedy(prompt_ids.data(), (int)prompt_ids.size(), 0, 0);
                         auto tp1 = std::chrono::steady_clock::now();
+                        const int32_t first_gen_tok = next_tok;
                         int pos = (int)prompt_ids.size();
                         const int64_t prompt_len_i64 = (int64_t)prompt_ids.size();
                         std::vector<int32_t> gen_ids;
@@ -3718,18 +3816,41 @@ int main(int argc, char** argv) {
                             }
                         }
                         auto td1 = std::chrono::steady_clock::now();
+                        auto req_t1 = td1;
                         if (!log_trial) return;
                         const auto diag = mgmodel.end_bench_trial();
                         const int64_t p_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tp1 - tp0).count();
                         const int64_t d_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(td1 - td0).count();
+                        const int64_t req_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(req_t1 - req_t0).count();
                         const double p_ms = (double)p_ns / 1e6;
                         const double d_ms = (double)d_ns / 1e6;
+                        const double idx_ms = (double)index_build_ns / 1e6;
+                        const double req_ms = (double)req_ns / 1e6;
                         const double w_ms = p_ms + d_ms;
                         const std::string out_sha = wg_sha256_bytes_hex(
                             gen_ids.data(), gen_ids.size() * sizeof(int32_t));
+                        const std::string tuid = eff_run_id + ":" + case_id_s + ":p" + std::to_string(pid) + ":" +
+                                                 (bench_variant.empty() ? "null" : bench_variant) + ":t" + std::to_string(trial_idx);
+                        if (!bench_dump_tokens_dir.empty()) {
+                            std::error_code ec;
+                            std::filesystem::create_directories(bench_dump_tokens_dir, ec);
+                            const std::string fn = wg_sanitize_id(eff_run_id + "_" + case_id_s + "_p" + std::to_string(pid) + "_" + (bench_variant.empty() ? "null" : bench_variant) + "_t" + std::to_string(trial_idx)) + ".json";
+                            std::ofstream tf(bench_dump_tokens_dir + "/" + fn, std::ios::out | std::ios::trunc);
+                            if (tf.is_open()) {
+                                tf << "{\"trial_uid\":\"" << wg_json_escape(tuid) << "\""
+                                   << ",\"prompt_sha256\":\"" << prompt_sha << "\""
+                                   << ",\"output_sha256\":\"" << out_sha << "\""
+                                   << ",\"prompt_ids\":";
+                                wg_write_int32_array_json(tf, prompt_ids.data(), prompt_ids.size());
+                                tf << ",\"gen_ids\":";
+                                wg_write_int32_array_json(tf, gen_ids.data(), gen_ids.size());
+                                tf << "}\n";
+                            }
+                        }
                         if (jf.is_open()) {
                             jf << "{\"type\":\"trial\""
                                << ",\"run_id\":\"" << wg_json_escape(eff_run_id) << "\""
+                               << ",\"trial_uid\":\"" << wg_json_escape(tuid) << "\""
                                << ",\"pair_id\":" << pid
                                << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
                                << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
@@ -3738,11 +3859,14 @@ int main(int argc, char** argv) {
                                << ",\"prompt_tokens\":" << prompt_ids.size()
                                << ",\"prompt_sha256\":\"" << prompt_sha << "\""
                                << ",\"output_sha256\":\"" << out_sha << "\""
+                               << ",\"first_token\":" << first_gen_tok
                                << ",\"cached_tokens\":0"
                                << ",\"chunk\":" << mgmodel.max_batch_tokens
                                << ",\"slots\":" << mgmodel.max_slots
                                << ",\"phase\":\"gen\""
                                << ",\"wall_ms\":" << w_ms
+                               << ",\"index_build_ms\":" << idx_ms
+                               << ",\"request_total_ms\":" << req_ms
                                << ",\"ttft_ms\":" << p_ms
                                << ",\"decode_ms\":" << d_ms
                                << ",\"emitted\":" << gen_steps

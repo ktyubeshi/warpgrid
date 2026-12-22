@@ -827,6 +827,18 @@ struct MuseGlimmerModel::Impl {
     uint64_t df2_chained_round_calls = 0;
     uint64_t df2_attn_gqa_calls = 0;
     uint64_t df2_attn_legacy_calls = 0;
+    uint64_t light_gate_up_sg8_calls = 0;
+    uint64_t light_gate_up_v2_calls = 0;
+    uint64_t light_linear_sg8_calls = 0;
+    uint64_t light_linear_v2_calls = 0;
+    uint64_t light_qkvg_sg8_calls = 0;
+    uint64_t light_qkvg_v2_calls = 0;
+    uint64_t light_prepack_gate_up_calls = 0;
+    uint64_t light_prepack_linear_calls = 0;
+    uint64_t light_prepack_qkvg_calls = 0;
+    uint64_t light_prepack_weight_bytes = 0;
+    uint64_t light_df2_chained_calls = 0;
+    uint64_t light_target_verify_calls = 0;
     double gpu_cb_ms = 0.0;
     bool saved_trace_dispatch = false;
     bool bench_trial_active = false;
@@ -912,6 +924,18 @@ struct MuseGlimmerModel::Impl {
         df2_chained_round_calls = 0;
         df2_attn_gqa_calls = 0;
         df2_attn_legacy_calls = 0;
+        light_gate_up_sg8_calls = 0;
+        light_gate_up_v2_calls = 0;
+        light_linear_sg8_calls = 0;
+        light_linear_v2_calls = 0;
+        light_qkvg_sg8_calls = 0;
+        light_qkvg_v2_calls = 0;
+        light_prepack_gate_up_calls = 0;
+        light_prepack_linear_calls = 0;
+        light_prepack_qkvg_calls = 0;
+        light_prepack_weight_bytes = 0;
+        light_df2_chained_calls = 0;
+        light_target_verify_calls = 0;
         gpu_cb_ms = 0.0;
         verify_calls = 0;
         std::memset(verify_L_hist, 0, sizeof(verify_L_hist));
@@ -1470,6 +1494,7 @@ struct MuseGlimmerModel::Impl {
         const uint32_t off_v = off_k + splits * stk;
         const uint32_t off_g = off_v + splits * stv;
         if (splits > 1u) ensure_splitk_floats((size_t)off_g + (size_t)splits * (size_t)stg);
+        light_qkvg_v2_calls++;
         if (trace_dispatch) {
             if (is_df2) df2_qkv_v2_calls++;
             else if (is_sg16) qkvg_v2_sg16_calls++;
@@ -1591,6 +1616,7 @@ struct MuseGlimmerModel::Impl {
         const uint32_t half_st = (M * I + 3u) & ~3u;
         const uint32_t split_stride = 2u * half_st;
         if (splits > 1u) ensure_splitk_floats((size_t)splits * (size_t)split_stride);
+        light_gate_up_v2_calls++;
         if (trace_dispatch) {
             if (is_df2) df2_gate_up_v2_calls++;
             else if (is_sg16) gate_up_v2_sg16_calls++;
@@ -1664,6 +1690,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&gup length:sizeof(gup) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake((sg8_var == MgGateUpSg8Mode::EightSg) ? 256 : 128, 1, 1)];
+                light_gate_up_sg8_calls++;
                 if (trace_dispatch) {
                     df2_gate_up_v2_calls++;
                     gate_up_sg8_variant_calls[(size_t)sg8_var]++;
@@ -1880,6 +1907,7 @@ struct MuseGlimmerModel::Impl {
             if (splits > 1u && p_splitk_reduce == nil) splits = 1u;
             const uint32_t st = (M * W.N + 3u) & ~3u;
             if (splits > 1u) ensure_splitk_floats((size_t)splits * (size_t)st);
+            light_linear_v2_calls++;
             if (trace_dispatch) {
                 LinearPath lp = is_sg16
                     ? (splits > 1u ? LinearPath::V2Sg16SplitK : LinearPath::V2Sg16)
@@ -1913,6 +1941,7 @@ struct MuseGlimmerModel::Impl {
             if (splits > 1u && p_splitk_reduce == nil) splits = 1u;
             const uint32_t st = (M * W.N + 3u) & ~3u;
             if (splits > 1u) ensure_splitk_floats((size_t)splits * (size_t)st);
+            light_linear_sg8_calls++;
             if (trace_dispatch) {
                 record_linear_trace(caller, splits > 1u ? LinearPath::Sg8SplitK : LinearPath::Sg8, M);
             }
@@ -2154,6 +2183,7 @@ struct MuseGlimmerModel::Impl {
             const uint32_t off_v = off_k + splits * stk;
             const uint32_t off_g = off_v + splits * stk;
             if (splits > 1u) ensure_splitk_floats((size_t)off_g + (size_t)splits * (size_t)stq);
+            light_qkvg_sg8_calls++;
             if (trace_dispatch) qkvg_sg8_calls++;
             MgSg8QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
@@ -2386,6 +2416,7 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (const MgGateUpSg8Mode sg8_var = resolve_gate_up_sg8_variant(i4);
                    sg8_var != MgGateUpSg8Mode::Off && M <= 8u && I > 0u && D > 0u && (D & 15u) == 0u) {
+            light_gate_up_sg8_calls++;
             if (trace_dispatch) {
                 gate_up_sg8_calls++;
                 gate_up_sg8_variant_calls[(size_t)sg8_var]++;
@@ -3065,6 +3096,18 @@ struct MuseGlimmerModel::Impl {
         d.df2_fused_conv_calls = df2_fused_conv_calls;
         d.df2_fused_k_ring_calls = df2_fused_k_ring_calls;
         d.lm_head_bn64_sg8_calls = lm_head_bn64_sg8_calls;
+        d.light_gate_up_sg8_calls = light_gate_up_sg8_calls;
+        d.light_gate_up_v2_calls = light_gate_up_v2_calls;
+        d.light_linear_sg8_calls = light_linear_sg8_calls;
+        d.light_linear_v2_calls = light_linear_v2_calls;
+        d.light_qkvg_sg8_calls = light_qkvg_sg8_calls;
+        d.light_qkvg_v2_calls = light_qkvg_v2_calls;
+        d.light_prepack_gate_up_calls = light_prepack_gate_up_calls;
+        d.light_prepack_linear_calls = light_prepack_linear_calls;
+        d.light_prepack_qkvg_calls = light_prepack_qkvg_calls;
+        d.light_prepack_weight_bytes = light_prepack_weight_bytes;
+        d.light_df2_chained_calls = light_df2_chained_calls;
+        d.light_target_verify_calls = light_target_verify_calls;
         d.gpu_cb_ms = gpu_cb_ms;
         d.attn_gqa_sram32 = attn_gqa_sram32_calls;
         d.attn_gqa_devq64 = attn_gqa_devq64_calls;
@@ -6424,6 +6467,7 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
         }
         std::memcpy(h_out_drafts, impl_->df2_sel_drafts.contents, (size_t)nd * sizeof(int32_t));
         std::memcpy(h_out_verify, impl_->d_out_ids.contents, (size_t)(nd + 1) * sizeof(int32_t));
+        impl_->light_df2_chained_calls++;
         if (impl_->trace_dispatch) {
             impl_->df2_gpu_selector_calls++;
             impl_->df2_chained_round_calls++;
@@ -6445,6 +6489,7 @@ void MuseGlimmerModel::forward_verify_greedy(
         h.insert(h.end(), h_tokens, h_tokens + L);
     }
     std::memcpy(impl_->d_tokens.contents, h_tokens, (size_t)L * sizeof(int32_t));
+    impl_->light_target_verify_calls++;
     if (impl_->trace_dispatch) {
         auto vt0 = std::chrono::steady_clock::now();
         impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)start_pos, (uint32_t)slot_id,
