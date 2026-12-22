@@ -196,6 +196,76 @@ class TestMgSpecReplay(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sr.replay_trace_dir(d, check_cpp_shadow=True)
 
+    def test_wave8_empty_partial_shadow_multi_manifest_and_unmeasured_lookup(self):
+        if not _has_helper():
+            self.skipTest("tools/mg_lookup_replay not built yet")
+        # P1-2: {"shadow": {}} and partial shadow MUST NOT verify.
+        base_r = {
+            "request_id": "r0", "round_id": 0, "pos": 3, "anchor_id": 4, "requested_k": 7,
+            "draft_ids": [90], "accepted_prefix": 0, "committed_kv": 1, "rem_out": 1,
+            "emitted_new": 1, "verify_k": 1, "verify_out_ids": [5, 91],
+            "chained_ns": 10_000_000, "commit_host_ns": 0, "lookup_ns": 0,
+        }
+        for sh_obj in ({}, {"ngram_full": {"hit": False}}):
+            with self.subTest(shadow=sh_obj):
+                with tempfile.TemporaryDirectory() as d:
+                    self._build_synthetic_trace(d, [4, 5], [1, 2, 3], [dict(base_r, shadow=sh_obj)])
+                    res = sr.replay_trace_dir(d, check_cpp_shadow=True)
+                    self.assertNotEqual(res["cpp_shadow_crosscheck"]["status"], "verified")
+
+        # P2-3: Per-run manifest_*.json resolves distinct quant formats per request.
+        prompt = list(range(1, 12)) + [1, 2, 3]
+        drafts = list(range(5, 12))
+        with tempfile.TemporaryDirectory() as d:
+            ts_dir = os.path.join(d, "token_streams")
+            os.makedirs(ts_dir, exist_ok=True)
+            with open(os.path.join(d, "manifest_run_i4.json"), "w", encoding="utf-8") as f:
+                json.dump({"run_id": "run_i4", "quant_format": "int4", "flags": {"prepack_eff": "off"}}, f)
+            with open(os.path.join(d, "manifest_run_fp4.json"), "w", encoding="utf-8") as f:
+                json.dump({"run_id": "run_fp4", "quant_format": "nvfp4", "flags": {"prepack_eff": "off"}}, f)
+            for rid, run_id in (("r_i4", "run_i4"), ("r_fp4", "run_fp4")):
+                with open(os.path.join(ts_dir, f"{rid}.json"), "w", encoding="utf-8") as f:
+                    json.dump({"schema_version": "e22.v1", "request_id": rid, "run_id": run_id,
+                               "case_id": rid, "prompt_ids": prompt, "output_ids": [4] + drafts + [12]}, f)
+            with open(os.path.join(d, "rounds.jsonl"), "w", encoding="utf-8") as f:
+                for rid, run_id in (("r_i4", "run_i4"), ("r_fp4", "run_fp4")):
+                    f.write(json.dumps({
+                        "request_id": rid, "run_id": run_id, "round_id": 0, "pos": len(prompt),
+                        "anchor_id": 4, "requested_k": 7, "draft_ids": drafts, "accepted_prefix": 7,
+                        "committed_kv": 8, "rem_out": 9, "emitted_new": 8, "verify_k": 7,
+                        "verify_out_ids": drafts + [12], "chained_ns": 20_000_000, "commit_host_ns": 0,
+                        "lookup_ns": 100_000, "ngram_full_ns": 25_000, "ngram_4x4_ns": 25_000,
+                        "prompt_only_ns": 25_000, "engram_lookup_ns": 25_000, "index_update_ns": 0,
+                    }) + "\n")
+            ct = {"stratified": {"int4|row_major|<1k": {8: 10.0}, "nvfp4|row_major|<1k": {8: 30.0}}}
+            res_m = sr.replay_trace_dir(d, check_cpp_shadow=False, cost_table=ct)
+            # int4 round uses 10.025ms, nvfp4 round uses 30.025ms => total 40.05ms for 16 emitted toks.
+            en = res_m["overall"]["e24_primary_top1_nocd"]
+            self.assertEqual(en["hits"], 2)
+            self.assertEqual(en["unmeasured_hits"], 0)
+            self.assertAlmostEqual(en["offline_estimate_uncond_on_hit"]["est_tok_s"],
+                                   16000.0 / 40.05, places=3)
+
+        # P2-4: Missing per-method *_ns with lookup_ns=0 must NOT be treated as measured.
+        with tempfile.TemporaryDirectory() as d:
+            rr = {
+                "request_id": "r0", "round_id": 0, "pos": len(prompt), "anchor_id": 4, "requested_k": 7,
+                "draft_ids": drafts, "accepted_prefix": 7, "committed_kv": 8, "rem_out": 8,
+                "emitted_new": 8, "verify_k": 7, "verify_out_ids": drafts + [12],
+                "chained_ns": 20_000_000, "commit_host_ns": 0, "lookup_ns": 0,
+            }
+            self._build_synthetic_trace(d, [4] + drafts, prompt, [rr])
+            res_u = sr.replay_trace_dir(d, check_cpp_shadow=False, cost_table={8: 10.0})
+            en_u = res_u["overall"]["e24_primary_top1_nocd"]
+            self.assertNotEqual(en_u["lookup_timing_status"], "measured")
+            est = en_u["offline_estimate_uncond_on_hit"]
+            self.assertTrue(est["unmeasured_lookup_cost"])
+            self.assertIsNone(est["est_tok_s"])
+            self.assertIsNone(est["est_gain_vs_df2"])
+            self.assertEqual(sr.eval_group_split_thresholds(
+                [("g0", True, 8, 5, 2, "prompt", 500, 20.0, 8, 10.0, 6, 0.0, False)]
+            )["status"], "unmeasured_lookup_overhead")
+
 
 if __name__ == "__main__":
     unittest.main()

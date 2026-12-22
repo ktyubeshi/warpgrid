@@ -169,6 +169,57 @@ inline MgLookupResolution resolve_mg_e22_lookup_mode(
     return {MgLookupMode::Shadow, "ok"};
 }
 
+// Wave 8 E44: active lookup resolution permitting Prompt/Dynamic/Hybrid DF2-bypass when preconditions hold.
+inline MgLookupResolution resolve_mg_lookup_mode(
+    const MgLookupEnvParse& parsed,
+    bool is_greedy,
+    bool df2_loaded,
+    bool spec_ngram,
+    int max_slots,
+    int draft_k) {
+    if (parsed.invalid) return {MgLookupMode::Off, "invalid_env"};
+    if (parsed.mode == MgLookupMode::Off) return {MgLookupMode::Off, "disabled"};
+    if (!is_greedy) return {MgLookupMode::Off, "non_greedy"};
+    if (!df2_loaded) return {MgLookupMode::Off, "no_df2"};
+    if (spec_ngram) return {MgLookupMode::Off, "spec_ngram_conflict"};
+    if (max_slots != 1) return {MgLookupMode::Off, "multi_slot"};
+    if (draft_k <= 0) return {MgLookupMode::Off, "draft_k_disabled"};
+    return {parsed.mode, "ok"};
+}
+
+struct MgEngramGateConfig {
+    int min_matched_n = 8;
+    int min_support = 2;
+    int min_cand_len = 4;
+    bool prompt_only = false;
+};
+
+// Parse comma-separated WARPGRID_MG_ENGRAM_GATE overrides, e.g. "n=8,sup=2,len=4,prompt_only=0".
+inline MgEngramGateConfig parse_mg_engram_gate_env(const char* raw) {
+    MgEngramGateConfig cfg;
+    if (!raw || raw[0] == '\0') return cfg;
+    std::string_view sv(raw);
+    while (!sv.empty()) {
+        size_t comma = sv.find(',');
+        std::string_view tok = (comma == std::string_view::npos) ? sv : sv.substr(0, comma);
+        if (comma == std::string_view::npos) sv = {};
+        else sv.remove_prefix(comma + 1);
+        size_t eq = tok.find('=');
+        if (eq == std::string_view::npos) continue;
+        std::string_view k = tok.substr(0, eq);
+        std::string_view v = tok.substr(eq + 1);
+        std::string vs(v);
+        char* endp = nullptr;
+        long iv = std::strtol(vs.c_str(), &endp, 10);
+        if (endp == vs.c_str()) continue;
+        if (k == "n" || k == "min_n") cfg.min_matched_n = std::clamp<int>((int)iv, 2, 64);
+        else if (k == "sup" || k == "min_sup") cfg.min_support = std::clamp<int>((int)iv, 1, 16);
+        else if (k == "len" || k == "min_len") cfg.min_cand_len = std::clamp<int>((int)iv, 1, kMgLookupMaxCandidate);
+        else if (k == "prompt_only") cfg.prompt_only = (iv != 0);
+    }
+    return cfg;
+}
+
 // Classify a match spanning [key_start, cont_end_exclusive) against [0, prompt_len).
 inline MgMatchOrigin classify_mg_match_origin(int64_t key_start, int64_t cont_end_exclusive, int64_t prompt_len) {
     if (key_start < 0 || cont_end_exclusive <= key_start) return MgMatchOrigin::None;

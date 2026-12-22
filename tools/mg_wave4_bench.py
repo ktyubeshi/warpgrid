@@ -257,10 +257,14 @@ def _auto_flag_counter_checks(
                   "light_int4_subnorm_alu_decode_calls", "light_int4_subnorm_alu_calls")
     _check_toggle("norm_2bar", ("off",), ("on",),
                   "light_norm_2bar_decode_calls", "light_norm_2bar_calls")
-    _check_toggle("nvfp4_fast_alu", ("off",), ("on", "v1", "v2"),
+    _check_toggle("nvfp4_fast_alu", ("off",), ("on", "v1", "v2", "v3"),
                   "light_nvfp4_fast_alu_decode_calls", "light_nvfp4_fast_alu_calls")
-    _check_toggle("nvfp4_fast_alu", ("v1", "on"), ("v2",),
+    _check_toggle("nvfp4_fast_alu", ("off", "v1", "on", "v3"), ("v2",),
                   "light_nvfp4_alu_v2_decode_calls", "light_nvfp4_alu_v2_calls")
+    _check_toggle("nvfp4_fast_alu", ("off", "v1", "on", "v2"), ("v3",),
+                  "light_nvfp4_alu_v3_decode_calls", "light_nvfp4_alu_v3_calls")
+    _check_toggle("fast_argmax", ("off",), ("on",),
+                  "light_fast_argmax_decode_calls", "light_fast_argmax_calls")
 
     pa, pb = fa.get("prepack_eff"), fb.get("prepack_eff")
     if pa is not None and pb is not None and str(pa) != str(pb):

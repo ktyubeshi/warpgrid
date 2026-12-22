@@ -323,6 +323,22 @@ class DynamicEngramIndex:
             e.consecutive_full_rejects = 0
 
 
+def _is_valid_shadow_prop(d: object) -> bool:
+    if not isinstance(d, dict):
+        return False
+    hit = d.get("hit")
+    if not isinstance(hit, bool):
+        return False
+    if not hit:
+        return True
+    req_keys = ("matched_n", "key_start", "cont_pos", "len", "support", "origin", "tokens")
+    return all(k in d for k in req_keys) and isinstance(d.get("tokens"), list)
+
+
+def _is_valid_shadow_top3(lst: object) -> bool:
+    return isinstance(lst, list) and all(_is_valid_shadow_prop(x) for x in lst)
+
+
 def _props_match(cpp_p: dict, ref_p: Proposal) -> bool:
     if bool(cpp_p.get("hit", False)) != ref_p.hit:
         return False
@@ -485,7 +501,8 @@ class StrategyStats:
         self.df2_acc_sum += df2_acc
         self.df2_committed_kv_sum += df2_acc + 1
         self.df2_ms_sum += df2_ms
-        if lookup_ms is not None:
+        lk_is_meas = (lookup_ms is not None)
+        if lk_is_meas:
             self.lookup_ms_sum += lookup_ms
             self.lookup_measured_rounds += 1
         elif lookup_unmeasured_reason:
@@ -508,7 +525,7 @@ class StrategyStats:
         if prop is None or not prop.hit or prop.len <= 0:
             self.est_uncond_ms_sum += df2_ms + eff_overhead_ms
             self.est_uncond_comm_sum += df2_emit
-            self.records.append((case_group, False, 0, 0, 0, "none", kv_len, df2_ms, df2_emit, None, df2_emit, eff_overhead_ms))
+            self.records.append((case_group, False, 0, 0, 0, "none", kv_len, df2_ms, df2_emit, None, df2_emit, eff_overhead_ms, lk_is_meas))
             return -1
 
         self.hits += 1
@@ -551,12 +568,19 @@ class StrategyStats:
             self.est_uncond_ms_sum += df2_ms + eff_overhead_ms
             self.est_uncond_comm_sum += df2_emit
         self.records.append((case_group, True, prop.matched_n, prop.len, prop.support, prop.origin, kv_len,
-                             df2_ms, df2_emit, verify_ms_for_len, virt_emit, eff_overhead_ms))
+                             df2_ms, df2_emit, verify_ms_for_len, virt_emit, eff_overhead_ms, lk_is_meas))
         return match_n
 
     def to_dict(self) -> dict:
         df2_tok_s = (1000.0 * self.est_df2_comm_sum / self.df2_ms_sum) if self.df2_ms_sum > 0 else None
-        uncond_tok_s = (1000.0 * self.est_uncond_comm_sum / self.est_uncond_ms_sum) if self.est_uncond_ms_sum > 0 else None
+        uncens = self.hits - self.censored_hits
+        lk_status = "measured" if (self.rounds > 0 and self.lookup_measured_rounds == self.rounds) else (
+            "partial" if self.lookup_measured_rounds > 0 else (
+                sorted(self.lookup_unmeasured_reasons)[0] if self.lookup_unmeasured_reasons else "unmeasured"
+            )
+        )
+        lk_all_measured = (lk_status == "measured")
+        uncond_tok_s = (1000.0 * self.est_uncond_comm_sum / self.est_uncond_ms_sum) if (lk_all_measured and self.est_uncond_ms_sum > 0) else None
         uncond_gain = ((uncond_tok_s / df2_tok_s - 1.0) if (uncond_tok_s and df2_tok_s) else None)
         cond = [{"pos": j, "eligible": self.cond_elig[j], "matched": self.cond_match[j],
                  "rate": (self.cond_match[j] / self.cond_elig[j]) if self.cond_elig[j] > 0 else None}
@@ -570,12 +594,6 @@ class StrategyStats:
                 "wins": self.origin_wins.get(o, 0),
                 "losses": self.origin_losses.get(o, 0),
             }
-        uncens = self.hits - self.censored_hits
-        lk_status = "measured" if (self.rounds > 0 and self.lookup_measured_rounds == self.rounds) else (
-            "partial" if self.lookup_measured_rounds > 0 else (
-                sorted(self.lookup_unmeasured_reasons)[0] if self.lookup_unmeasured_reasons else "unmeasured"
-            )
-        )
         return {
             "name": self.name,
             "is_oracle_upper_bound": self.is_oracle,
@@ -601,6 +619,7 @@ class StrategyStats:
             "by_origin": by_origin,
             "offline_estimate_uncond_on_hit": {
                 "note": "OFFLINE_ESTIMATE_ONLY",
+                "unmeasured_lookup_cost": not lk_all_measured,
                 "df2_est_tok_s": df2_tok_s,
                 "est_tok_s": uncond_tok_s,
                 "est_gain_vs_df2": uncond_gain,
@@ -610,6 +629,8 @@ class StrategyStats:
 
 def eval_group_split_thresholds(records: List[tuple]) -> dict:
     """Deterministic group-aware train/val/test threshold sweep using only causal lookup-time features."""
+    if records and any((len(r) >= 13 and not r[12]) for r in records):
+        return {"status": "unmeasured_lookup_overhead", "num_groups": len({r[0] for r in records}), "splits": {}}
     groups = sorted({r[0] for r in records})
     if len(groups) < 3:
         return {"status": "insufficient_groups", "num_groups": len(groups), "splits": {}}
@@ -632,7 +653,7 @@ def eval_group_split_thresholds(records: List[tuple]) -> dict:
     def eval_rule(split: str, min_n: int, min_sup: int, min_len: int, prompt_only_ok: bool) -> dict:
         ms_df2 = ms_rt = comm_df2 = comm_rt = 0.0
         n_rnd = n_adopt = n_unm = 0
-        for grp, is_hit, mn, clen, sup, orig, _kv, d_ms, d_c, v_ms, h_c, l_ms in records:
+        for grp, is_hit, mn, clen, sup, orig, _kv, d_ms, d_c, v_ms, h_c, l_ms, *_rest in records:
             if assign[grp] != split:
                 continue
             n_rnd += 1
@@ -709,18 +730,53 @@ def replay_trace_dir(
                 f"C++ replay helper not found at {hbin}. Build `make tools/mg_lookup_replay` or pass --unbounded-python-only explicitly."
             )
 
-    trace_quant = "default"
-    trace_layout = "default"
+    def _extract_manifest_meta(mobj: dict) -> Tuple[str, str]:
+        mq = str(mobj.get("quant_format") or "default")
+        pe = (mobj.get("flags") or {}).get("prepack_eff")
+        ml = "row_major" if pe == "off" else (str(pe) if pe else "default")
+        return mq, ml
+
+    default_manifest_meta: Tuple[str, str] = ("default", "default")
+    manifest_by_run_id: Dict[str, Tuple[str, str]] = {}
     manifest_path = os.path.join(trace_dir, "manifest.json")
     if os.path.isfile(manifest_path):
         try:
             with open(manifest_path, "r", encoding="utf-8") as mf:
                 mobj = json.load(mf)
-            trace_quant = str(mobj.get("quant_format") or "default")
-            pe = (mobj.get("flags") or {}).get("prepack_eff")
-            trace_layout = "row_major" if pe == "off" else (str(pe) if pe else "default")
+            default_manifest_meta = _extract_manifest_meta(mobj)
+            if mobj.get("run_id"):
+                manifest_by_run_id[str(mobj["run_id"])] = default_manifest_meta
         except (OSError, json.JSONDecodeError):
             pass
+    for mp in sorted(glob.glob(os.path.join(trace_dir, "manifest_*.json"))):
+        try:
+            with open(mp, "r", encoding="utf-8") as mf:
+                mobj = json.load(mf)
+            meta = _extract_manifest_meta(mobj)
+            if mobj.get("run_id"):
+                manifest_by_run_id[str(mobj["run_id"])] = meta
+            stem = os.path.basename(mp)[len("manifest_"):-len(".json")]
+            if stem:
+                manifest_by_run_id[stem] = meta
+        except (OSError, json.JSONDecodeError):
+            continue
+
+    def _resolve_req_manifest_meta(req_id: str, st_obj: dict, rlist_obj: List[dict]) -> Tuple[str, str]:
+        for cand in (
+            req_meta.get(req_id, {}).get("run_id"),
+            st_obj.get("run_id"),
+            rlist_obj[0].get("run_id") if rlist_obj else None,
+        ):
+            if cand and str(cand) in manifest_by_run_id:
+                return manifest_by_run_id[str(cand)]
+        # Prefix match on sanitized run_id_<case_id>_...
+        best_key = ""
+        for k in manifest_by_run_id:
+            if (req_id == k or req_id.startswith(k + "_")) and len(k) > len(best_key):
+                best_key = k
+        if best_key:
+            return manifest_by_run_id[best_key]
+        return default_manifest_meta
 
     req_meta: Dict[str, dict] = {}
     if os.path.isfile(reqs_path):
@@ -765,6 +821,8 @@ def replay_trace_dir(
         "checked_rounds": 0,
         "mismatches": 0,
         "by_field": collections.Counter(),
+        "method_checked_rounds": collections.Counter(),
+        "method_missing_rounds": collections.Counter(),
         "excluded_reasons": collections.Counter(),
         "samples": [],
     }
@@ -866,6 +924,7 @@ def replay_trace_dir(
                 })
                 hist_check.extend(committed_toks)
 
+            req_quant, req_layout = _resolve_req_manifest_meta(req_id, st, rlist)
             total_requests += 1
             if use_cpp:
                 pri_resp = call_helper({
@@ -951,67 +1010,104 @@ def replay_trace_dir(
                     if alt_top3_cd:
                         eng_alt.record_outcome(alt_top3_cd[0], lcp_len(alt_top3_cd[0].tokens, gt_after), pos + len(ct))
 
-                # Cross-check EVERY shadow round — NO `evictions == 0` guard!
+                # Cross-check EVERY shadow round — NO empty-dict pass and NO `evictions == 0` guard!
                 if check_cpp_shadow:
                     sh = r.get("shadow")
+                    engram_chk_this = (list(orders_primary) == [4, 8, 16, 32] and use_cpp)
                     if sh is None:
                         shadow_checks["excluded_reasons"]["no_shadow_record"] += 1
+                        for fn in ("ngram_full", "ngram_4x4", "prompt_only"):
+                            shadow_checks["method_missing_rounds"][fn] += 1
+                        if engram_chk_this:
+                            shadow_checks["method_missing_rounds"]["engram_top3"] += 1
+                    elif not isinstance(sh, dict):
+                        shadow_checks["excluded_reasons"]["empty_or_malformed_shadow"] += 1
+                        for fn in ("ngram_full", "ngram_4x4", "prompt_only"):
+                            shadow_checks["method_missing_rounds"][fn] += 1
+                        if engram_chk_this:
+                            shadow_checks["method_missing_rounds"]["engram_top3"] += 1
                     else:
-                        shadow_checks["eligible_rounds"] += 1
-                        shadow_checks["checked_rounds"] += 1
-                        if not _props_match(sh.get("ngram_full", {}), p_ng):
-                            shadow_checks["mismatches"] += 1
-                            shadow_checks["by_field"]["ngram_full"] += 1
-                        if not _props_match(sh.get("ngram_4x4", {}), p_ng4):
-                            shadow_checks["mismatches"] += 1
-                            shadow_checks["by_field"]["ngram_4x4"] += 1
-                        if not _props_match(sh.get("prompt_only", {}), p_pr):
-                            shadow_checks["mismatches"] += 1
-                            shadow_checks["by_field"]["prompt_only"] += 1
-                        if list(orders_primary) == [4, 8, 16, 32] and use_cpp:
-                            cpp_eng = sh.get("engram_top3", [])
-                            if len(cpp_eng) != len(pri_top3_nocd) or any(
-                                not _props_match(cp, pp) for cp, pp in zip(cpp_eng, pri_top3_nocd)
+                        ng_ok = ("ngram_full" in sh and _is_valid_shadow_prop(sh.get("ngram_full")))
+                        ng4_ok = ("ngram_4x4" in sh and _is_valid_shadow_prop(sh.get("ngram_4x4")))
+                        pr_ok = ("prompt_only" in sh and _is_valid_shadow_prop(sh.get("prompt_only")))
+                        eng_ok = (engram_chk_this and "engram_top3" in sh and _is_valid_shadow_top3(sh.get("engram_top3")))
+                        if not (ng_ok or ng4_ok or pr_ok or eng_ok):
+                            shadow_checks["excluded_reasons"]["empty_or_malformed_shadow"] += 1
+                            for fn in ("ngram_full", "ngram_4x4", "prompt_only"):
+                                shadow_checks["method_missing_rounds"][fn] += 1
+                            if engram_chk_this:
+                                shadow_checks["method_missing_rounds"]["engram_top3"] += 1
+                        else:
+                            shadow_checks["eligible_rounds"] += 1
+                            shadow_checks["checked_rounds"] += 1
+                            for fn, ok_f, ref_p in (
+                                ("ngram_full", ng_ok, p_ng),
+                                ("ngram_4x4", ng4_ok, p_ng4),
+                                ("prompt_only", pr_ok, p_pr),
                             ):
-                                shadow_checks["mismatches"] += 1
-                                shadow_checks["by_field"]["engram_top3"] += 1
-                                if len(shadow_checks["samples"]) < 5:
-                                    shadow_checks["samples"].append({
-                                        "req_id": req_id, "round_id": r["round_id"], "field": "engram_top3",
-                                        "cpp": cpp_eng, "ref": [p.__dict__ for p in pri_top3_nocd],
-                                    })
+                                if ok_f:
+                                    shadow_checks["method_checked_rounds"][fn] += 1
+                                    if not _props_match(sh[fn], ref_p):
+                                        shadow_checks["mismatches"] += 1
+                                        shadow_checks["by_field"][fn] += 1
+                                else:
+                                    shadow_checks["method_missing_rounds"][fn] += 1
+                                    shadow_checks["excluded_reasons"][f"missing_{fn}"] += 1
+                            if engram_chk_this:
+                                if eng_ok:
+                                    shadow_checks["method_checked_rounds"]["engram_top3"] += 1
+                                    cpp_eng = sh["engram_top3"]
+                                    if len(cpp_eng) != len(pri_top3_nocd) or any(
+                                        not _props_match(cp, pp) for cp, pp in zip(cpp_eng, pri_top3_nocd)
+                                    ):
+                                        shadow_checks["mismatches"] += 1
+                                        shadow_checks["by_field"]["engram_top3"] += 1
+                                        if len(shadow_checks["samples"]) < 5:
+                                            shadow_checks["samples"].append({
+                                                "req_id": req_id, "round_id": r["round_id"], "field": "engram_top3",
+                                                "cpp": cpp_eng, "ref": [p.__dict__ for p in pri_top3_nocd],
+                                            })
+                                else:
+                                    shadow_checks["method_missing_rounds"]["engram_top3"] += 1
+                                    shadow_checks["excluded_reasons"]["missing_engram_top3"] += 1
 
                 def pick_oracle(props: Sequence[Proposal]) -> Optional[Proposal]:
                     if not props:
                         return None
                     return max(props, key=lambda p: (lcp_len(p.tokens, gt_after), p.support, p.last_seen_pos))
 
-                agg_lookup_ns = int(r.get("lookup_ns", 0) or 0)
-                has_per_method_ns = any(k in r for k in ("engram_lookup_ns", "ngram_full_ns", "ngram_4x4_ns", "prompt_only_ns"))
+                agg_lookup_raw = r.get("lookup_ns")
 
                 def _strategy_overhead(sname: str) -> Tuple[Optional[float], Optional[float], Optional[str]]:
-                    if has_per_method_ns:
-                        if sname == "e23b_ngram_full_uncond":
-                            v = r.get("ngram_full_ns")
-                            return (float(v) / 1e6, 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
-                        if sname == "e23b_ngram_full_n4c4":
-                            v = r.get("ngram_4x4_ns")
-                            return (float(v) / 1e6, 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
-                        if sname.startswith("e23c_prompt_only"):
-                            v = r.get("prompt_only_ns")
-                            return (float(v) / 1e6, 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
-                        if sname.startswith("e24_primary_"):
-                            v = r.get("engram_lookup_ns")
-                            u = r.get("index_update_ns", 0)
-                            return (float(v) / 1e6, float(u) / 1e6 if u is not None else 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
-                        if list(orders_alt) == list(orders_primary):
-                            v = r.get("engram_lookup_ns")
-                            u = r.get("index_update_ns", 0)
-                            return (float(v) / 1e6, float(u) / 1e6 if u is not None else 0.0, None) if v is not None else (None, 0.0, "unmeasured_method_missing")
+                    if sname == "e23b_ngram_full_uncond":
+                        v = r.get("ngram_full_ns")
+                        if v is not None:
+                            return (float(v) / 1e6, 0.0, None)
+                    elif sname == "e23b_ngram_full_n4c4":
+                        v = r.get("ngram_4x4_ns")
+                        if v is not None:
+                            return (float(v) / 1e6, 0.0, None)
+                    elif sname.startswith("e23c_prompt_only"):
+                        v = r.get("prompt_only_ns")
+                        if v is not None:
+                            return (float(v) / 1e6, 0.0, None)
+                    elif sname.startswith("e24_primary_"):
+                        v = r.get("engram_lookup_ns")
+                        u = r.get("index_update_ns")
+                        if v is not None and u is not None:
+                            return (float(v) / 1e6, float(u) / 1e6, None)
+                        if v is not None:
+                            return (float(v) / 1e6, 0.0, None)
+                    elif list(orders_alt) == list(orders_primary):
+                        v = r.get("engram_lookup_ns")
+                        u = r.get("index_update_ns")
+                        if v is not None:
+                            return (float(v) / 1e6, float(u) / 1e6 if u is not None else 0.0, None)
+                    else:
                         return (None, None, "unmeasured_alt_orders")
-                    if agg_lookup_ns == 0:
-                        return (0.0, 0.0, None)
-                    return (None, None, "unmeasured_aggregate_only")
+                    if agg_lookup_raw is not None and int(agg_lookup_raw) > 0:
+                        return (None, None, "unmeasured_aggregate_only")
+                    return (None, None, "unmeasured_missing_timing")
 
                 r_emitted_opt = int(r["emitted_new"]) if r.get("emitted_new") is not None else None
                 r_rem_opt = int(r["rem_out"]) if r.get("rem_out") is not None else None
@@ -1027,8 +1123,8 @@ def replay_trace_dir(
                     ("e24_alt_oracle3", pick_oracle(alt_top3_nocd), False),
                 ]:
                     l_ms, u_ms, u_rsn = _strategy_overhead(sname)
-                    vms, _meas = lookup_verify_ms(cost_table, prop.len, quant=trace_quant,
-                                                  layout=trace_layout, kv_len=pos) if (prop and prop.hit) else (None, False)
+                    vms, _meas = lookup_verify_ms(cost_table, prop.len, quant=req_quant,
+                                                  layout=req_layout, kv_len=pos) if (prop and prop.hit) else (None, False)
                     overall[sname].add_round(case_id, pos, prop, gt_after, df2_acc, df2_ms, l_ms, vms, cd_skip,
                                              df2_emitted=r_emitted_opt, rem_out=r_rem_opt, update_ms=u_ms,
                                              lookup_unmeasured_reason=u_rsn)
@@ -1066,16 +1162,6 @@ def replay_trace_dir(
 
     engram_checked = (list(orders_primary) == [4, 8, 16, 32] and use_cpp)
     expected_total_rounds = sum(len(v) for v in rounds_by_req.values())
-    shadow_status = "unverified"
-    if check_cpp_shadow:
-        if structural_errors or shadow_checks["mismatches"] > 0 or shadow_checks["checked_rounds"] == 0:
-            shadow_status = "failed"
-        elif shadow_checks["checked_rounds"] != expected_total_rounds or any(v > 0 for v in shadow_checks["excluded_reasons"].values()):
-            shadow_status = "incomplete"
-        elif not engram_checked:
-            shadow_status = "partial"
-        else:
-            shadow_status = "verified"
     per_method_status = {}
     for fn in ("ngram_full", "ngram_4x4", "prompt_only", "engram_top3"):
         if not check_cpp_shadow:
@@ -1084,10 +1170,26 @@ def replay_trace_dir(
             per_method_status[fn] = "unverified_non_default_orders_or_python"
         elif shadow_checks["by_field"].get(fn, 0) > 0:
             per_method_status[fn] = "failed"
-        elif shadow_status == "incomplete" or shadow_checks["checked_rounds"] == 0:
+        elif (expected_total_rounds == 0 or
+              shadow_checks["method_missing_rounds"].get(fn, 0) > 0 or
+              shadow_checks["method_checked_rounds"].get(fn, 0) != expected_total_rounds):
             per_method_status[fn] = "incomplete"
         else:
             per_method_status[fn] = "verified"
+
+    shadow_status = "unverified"
+    if check_cpp_shadow:
+        if structural_errors or shadow_checks["mismatches"] > 0 or shadow_checks["checked_rounds"] == 0:
+            shadow_status = "failed"
+        elif (shadow_checks["checked_rounds"] != expected_total_rounds or
+              any(v > 0 for v in shadow_checks["excluded_reasons"].values()) or
+              any(per_method_status[fn] == "incomplete" for fn in ("ngram_full", "ngram_4x4", "prompt_only")) or
+              (engram_checked and per_method_status["engram_top3"] != "verified")):
+            shadow_status = "incomplete"
+        elif not engram_checked:
+            shadow_status = "partial"
+        else:
+            shadow_status = "verified"
 
     return {
         "schema_version": "w5b.replay.v2",

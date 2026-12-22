@@ -1362,6 +1362,8 @@ inline MgEnvParseResult parse_mg_nvfp4_fast_alu_env(const char* raw) {
         r.mode = 1;
     } else if (std::strcmp(raw, "2") == 0 || std::strcmp(raw, "v2") == 0) {
         r.mode = 2;
+    } else if (std::strcmp(raw, "3") == 0 || std::strcmp(raw, "v3") == 0) {
+        r.mode = 3;
     } else {
         r.mode = -1;
         r.valid = false;
@@ -1370,6 +1372,7 @@ inline MgEnvParseResult parse_mg_nvfp4_fast_alu_env(const char* raw) {
 }
 
 inline const char* mg_nvfp4_fast_alu_mode_name(int mode) {
+    if (mode == 3) return "v3";
     if (mode == 2) return "v2";
     if (mode == 1) return "on";
     return "off";
@@ -1384,6 +1387,10 @@ inline MgEnvParseResult parse_mg_tap_norm_fusion_env(const char* raw) {
 }
 
 inline MgEnvParseResult parse_mg_norm_2bar_env(const char* raw) {
+    return muse_glimmer_parse_gqa_attn_env(raw);
+}
+
+inline MgEnvParseResult parse_mg_fast_argmax_env(const char* raw) {
     return muse_glimmer_parse_gqa_attn_env(raw);
 }
 
@@ -1527,6 +1534,7 @@ struct MgExecProfileInput {
     int int4_subnorm_alu_mode = -1;
     int tap_norm_fusion_mode = -1;
     int norm_2bar_mode = -1;
+    int fast_argmax_mode = -1;
 };
 
 struct MgExecProfilePlan {
@@ -1550,11 +1558,64 @@ struct MgExecProfilePlan {
     bool splitk_norm_fusion_enabled = false;
     bool nvfp4_fast_alu_enabled = false;
     bool nvfp4_alu_v2_enabled = false;
+    bool nvfp4_alu_v3_enabled = false;
     bool int4_subnorm_alu_enabled = false;
     bool tap_norm_fusion_enabled = false;
     bool norm_2bar_enabled = false;
+    bool fast_argmax_enabled = false;
     bool prefers_fixed_spec_k = false;
 };
+
+enum MgPsoTelemetryBit : uint16_t {
+    kMgTelInt4SubnormAlu = 1u << 0,
+    kMgTelNvfp4FastAlu   = 1u << 1,
+    kMgTelNvfp4AluV2     = 1u << 2,
+    kMgTelNvfp4AluV3     = 1u << 3,
+    kMgTelNorm2Bar       = 1u << 4,
+    kMgTelFastArgmax     = 1u << 5,
+};
+
+struct MgFcSpec {
+    bool has_fc0 = false;
+    uint32_t fc0_m = 0u;
+    bool fc1_is_int4 = false;
+    bool fc2_int4_fast = false;
+    bool fc3_int4_magic = false;
+    uint32_t fc4_weight_layout = 0u;
+    bool fc5_nvfp4_fast_alu = false;
+    bool fc6_int4_subnorm_alu = false;
+    bool fc7_nvfp4_alu_v2 = false;
+    bool fc8_norm_2bar = false;
+    bool fc9_nvfp4_alu_v3 = false;
+    bool fc10_lm_head_argmax_only = false;
+    uint16_t expected_tel_bits = 0u;
+};
+
+inline MgFcSpec mg_resolve_fc_spec(const MgExecProfilePlan& plan, bool is_int4,
+                                   uint32_t weight_layout = 0u,
+                                   bool has_fixed_m = false, uint32_t fixed_m = 0u,
+                                   bool lm_head_argmax_only = false) {
+    MgFcSpec s;
+    s.has_fc0 = has_fixed_m;
+    s.fc0_m = fixed_m;
+    s.fc1_is_int4 = is_int4;
+    s.fc2_int4_fast = is_int4 && plan.int4_fast_enabled;
+    s.fc3_int4_magic = s.fc2_int4_fast && plan.packed_unpack_enabled;
+    s.fc4_weight_layout = weight_layout;
+    s.fc5_nvfp4_fast_alu = !is_int4 && plan.nvfp4_fast_alu_enabled;
+    s.fc6_int4_subnorm_alu = s.fc3_int4_magic && plan.int4_subnorm_alu_enabled;
+    s.fc7_nvfp4_alu_v2 = s.fc5_nvfp4_fast_alu && plan.nvfp4_alu_v2_enabled;
+    s.fc8_norm_2bar = plan.norm_2bar_enabled;
+    s.fc9_nvfp4_alu_v3 = s.fc5_nvfp4_fast_alu && !s.fc7_nvfp4_alu_v2 && plan.nvfp4_alu_v3_enabled;
+    s.fc10_lm_head_argmax_only = lm_head_argmax_only;
+    if (s.fc6_int4_subnorm_alu) s.expected_tel_bits |= kMgTelInt4SubnormAlu;
+    if (s.fc5_nvfp4_fast_alu) s.expected_tel_bits |= kMgTelNvfp4FastAlu;
+    if (s.fc7_nvfp4_alu_v2) s.expected_tel_bits |= kMgTelNvfp4AluV2;
+    if (s.fc9_nvfp4_alu_v3) s.expected_tel_bits |= kMgTelNvfp4AluV3;
+    if (s.fc8_norm_2bar) s.expected_tel_bits |= kMgTelNorm2Bar;
+    if (s.fc10_lm_head_argmax_only) s.expected_tel_bits |= kMgTelFastArgmax;
+    return s;
+}
 
 inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileInput& in) {
     MgExecProfilePlan p;
@@ -1600,9 +1661,11 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
         p.splitk_norm_fusion_enabled = false;
         p.nvfp4_fast_alu_enabled = !in.is_int4;
         p.nvfp4_alu_v2_enabled = false;
+        p.nvfp4_alu_v3_enabled = !in.is_int4;
         p.int4_subnorm_alu_enabled = in.is_int4;
         p.tap_norm_fusion_enabled = false;
         p.norm_2bar_enabled = true;
+        p.fast_argmax_enabled = true;
         p.gqa_balanced_split_enabled = false;
         p.df2_attn_gqa_kind = 2;
         p.df2_attn_gqa_enabled = true;
@@ -1664,6 +1727,7 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
     if (in.nvfp4_fast_alu_mode != -1) {
         p.nvfp4_fast_alu_enabled = (in.nvfp4_fast_alu_mode >= 1);
         p.nvfp4_alu_v2_enabled = (in.nvfp4_fast_alu_mode == 2);
+        p.nvfp4_alu_v3_enabled = (in.nvfp4_fast_alu_mode == 3);
     }
     if (in.int4_subnorm_alu_mode != -1) {
         p.int4_subnorm_alu_enabled = (in.int4_subnorm_alu_mode == 1);
@@ -1673,6 +1737,21 @@ inline MgExecProfilePlan muse_glimmer_resolve_exec_profile(const MgExecProfileIn
     }
     if (in.norm_2bar_mode != -1) {
         p.norm_2bar_enabled = (in.norm_2bar_mode == 1);
+    }
+    if (in.fast_argmax_mode != -1) {
+        p.fast_argmax_enabled = (in.fast_argmax_mode == 1);
+    }
+    // Single-source-of-truth prerequisite gating (Wave 8 P2-1 + §6):
+    // effective flags MUST match Metal FC prerequisites.
+    if (!p.int4_fast_enabled || !p.packed_unpack_enabled) {
+        p.int4_subnorm_alu_enabled = false;
+    }
+    if (!p.nvfp4_fast_alu_enabled) {
+        p.nvfp4_alu_v2_enabled = false;
+        p.nvfp4_alu_v3_enabled = false;
+    }
+    if (p.nvfp4_alu_v2_enabled) {
+        p.nvfp4_alu_v3_enabled = false;
     }
     return p;
 }

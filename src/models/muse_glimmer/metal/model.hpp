@@ -6,6 +6,7 @@
 #include "safetensors.hpp"
 #include "sampling.hpp"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -75,6 +76,7 @@ public:
         std::string nvfp4_fast_alu = "off";
         std::string int4_subnorm_alu = "off";
         std::string norm_2bar = "off";
+        std::string fast_argmax = "off";
         uint64_t prepack_bytes = 0;
         double prepack_ms = 0.0;
         std::string pso_summary;
@@ -126,6 +128,7 @@ public:
         uint64_t light_splitk_norm_fused_decode_calls = 0;
         uint64_t light_post_norm_tap_fused_calls = 0;
         uint64_t light_post_norm_tap_fused_decode_calls = 0;
+        uint64_t light_tap_copy_calls = 0;
         uint64_t light_nvfp4_fast_alu_calls = 0;
         uint64_t light_nvfp4_fast_alu_prefill_calls = 0;
         uint64_t light_nvfp4_fast_alu_decode_calls = 0;
@@ -133,10 +136,14 @@ public:
         uint64_t light_nvfp4_fast_alu_target_decode_calls = 0;
         uint64_t light_nvfp4_alu_v2_calls = 0;
         uint64_t light_nvfp4_alu_v2_decode_calls = 0;
+        uint64_t light_nvfp4_alu_v3_calls = 0;
+        uint64_t light_nvfp4_alu_v3_decode_calls = 0;
         uint64_t light_int4_subnorm_alu_calls = 0;
         uint64_t light_int4_subnorm_alu_decode_calls = 0;
         uint64_t light_norm_2bar_calls = 0;
         uint64_t light_norm_2bar_decode_calls = 0;
+        uint64_t light_fast_argmax_calls = 0;
+        uint64_t light_fast_argmax_decode_calls = 0;
         uint32_t splits_req_min = 0;
         uint32_t splits_req_max = 0;
         uint32_t splits_act_min = 0;
@@ -152,6 +159,7 @@ public:
     void begin_bench_trial(bool count_dispatches);
     void mark_bench_decode_start();
     void flush_pending_dspark_commit();
+    void set_inflight_hook(std::function<void()> fn);
     BenchDiagnostics end_bench_trial();
     BenchDiagnostics startup_diagnostics() const;
     int prefill_mega_chunk_size() const { return max_batch_tokens; }

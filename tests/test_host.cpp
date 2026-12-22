@@ -28651,7 +28651,7 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!p_leg.tap_norm_fusion_enabled);
         EXPECT_TRUE(!p_leg.norm_2bar_enabled);
 
-        // Explicit overrides still work for all Wave 7 flags.
+        // Explicit overrides still work; P2-1 prerequisite gating enforces is_int4 && int4_fast && packed_unpack.
         in.is_int4 = false;
         in.nvfp4_fast_alu_mode = 2;
         in.int4_subnorm_alu_mode = 1;
@@ -28660,9 +28660,106 @@ int main(int argc, char** argv) {
         auto p = ink::muse_glimmer_resolve_exec_profile(in);
         EXPECT_TRUE(p.nvfp4_fast_alu_enabled);
         EXPECT_TRUE(p.nvfp4_alu_v2_enabled);
-        EXPECT_TRUE(p.int4_subnorm_alu_enabled);
+        EXPECT_TRUE(!p.int4_subnorm_alu_enabled);
         EXPECT_TRUE(p.tap_norm_fusion_enabled);
         EXPECT_TRUE(p.norm_2bar_enabled);
+        in.is_int4 = true;
+        auto pi = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(pi.int4_subnorm_alu_enabled);
+        auto pi_fc = ink::mg_resolve_fc_spec(pi, true);
+        EXPECT_TRUE(pi_fc.fc6_int4_subnorm_alu);
+        EXPECT_TRUE(!pi_fc.fc5_nvfp4_fast_alu);
+        EXPECT_TRUE(!pi_fc.fc7_nvfp4_alu_v2);
+    });
+    run_test("muse_glimmer_wave8_fc_spec_and_lookup_resolution", []() {
+        EXPECT_EQ(ink::parse_mg_nvfp4_fast_alu_env("v3").mode, 3);
+        EXPECT_EQ(ink::parse_mg_nvfp4_fast_alu_env("3").mode, 3);
+        EXPECT_TRUE(std::strcmp(ink::mg_nvfp4_fast_alu_mode_name(3), "v3") == 0);
+        EXPECT_EQ(ink::parse_mg_fast_argmax_env("auto").mode, -1);
+        EXPECT_EQ(ink::parse_mg_fast_argmax_env("off").mode, 0);
+        EXPECT_EQ(ink::parse_mg_fast_argmax_env("on").mode, 1);
+        EXPECT_TRUE(!ink::parse_mg_fast_argmax_env("bogus").valid);
+
+        ink::MgExecProfileInput in;
+        in.profile_req = ink::MgOptProfile::M3Ultra;
+        in.is_m3_ultra = true;
+        in.metal4_lib = true;
+        in.num_layers = 52u; in.D = 6656u; in.I = 19968u;
+        in.Hq = 32u; in.Hkv = 2u; in.HD = 128u;
+
+        // Promoted M3Ultra defaults (NVFP4): E45 v3 on, E43 fast_argmax on.
+        in.is_int4 = false;
+        auto pdef = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(pdef.nvfp4_fast_alu_enabled);
+        EXPECT_TRUE(!pdef.nvfp4_alu_v2_enabled);
+        EXPECT_TRUE(pdef.nvfp4_alu_v3_enabled);
+        EXPECT_TRUE(pdef.fast_argmax_enabled);
+        // Promoted M3Ultra defaults (INT4): v3 off, E43 fast_argmax on.
+        in.is_int4 = true;
+        auto pdef_i4 = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(!pdef_i4.nvfp4_alu_v3_enabled);
+        EXPECT_TRUE(pdef_i4.fast_argmax_enabled);
+        // Legacy defaults keep v3 and fast_argmax off.
+        ink::MgExecProfileInput in_leg = in;
+        in_leg.profile_req = ink::MgOptProfile::Legacy;
+        in_leg.is_int4 = false;
+        auto pdef_leg = ink::muse_glimmer_resolve_exec_profile(in_leg);
+        EXPECT_TRUE(!pdef_leg.nvfp4_alu_v3_enabled);
+        EXPECT_TRUE(!pdef_leg.fast_argmax_enabled);
+
+        // P2-1 prerequisite gating: INT4 subnorm requires int4_fast && packed_unpack
+        in.is_int4 = true;
+        in.int4_subnorm_alu_mode = 1;
+        in.packed_unpack_mode = 0;
+        auto p_nopk = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(!p_nopk.int4_subnorm_alu_enabled);
+        EXPECT_EQ(ink::mg_resolve_fc_spec(p_nopk, true).fc6_int4_subnorm_alu, false);
+        EXPECT_EQ(ink::mg_resolve_fc_spec(p_nopk, true).expected_tel_bits & ink::kMgTelInt4SubnormAlu, 0u);
+
+        in.packed_unpack_mode = 1;
+        in.int4_fast_mode = 0;
+        auto p_nofast = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(!p_nofast.int4_subnorm_alu_enabled);
+
+        in.int4_fast_mode = 1;
+        in.fast_argmax_mode = 1;
+        auto p_ok = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(p_ok.int4_subnorm_alu_enabled);
+        EXPECT_TRUE(p_ok.fast_argmax_enabled);
+        auto fc_i4 = ink::mg_resolve_fc_spec(p_ok, true, 0u, false, 0u, true);
+        EXPECT_TRUE(fc_i4.fc6_int4_subnorm_alu && fc_i4.fc10_lm_head_argmax_only);
+        EXPECT_TRUE((fc_i4.expected_tel_bits & ink::kMgTelInt4SubnormAlu) != 0u);
+        EXPECT_TRUE((fc_i4.expected_tel_bits & ink::kMgTelFastArgmax) != 0u);
+        EXPECT_TRUE((fc_i4.expected_tel_bits & ink::kMgTelNvfp4FastAlu) == 0u);
+
+        // NVFP4 v3 mutually exclusive with v2 and disabled when nvfp4_fast_alu=off
+        in.is_int4 = false;
+        in.nvfp4_fast_alu_mode = 3;
+        auto p_v3 = ink::muse_glimmer_resolve_exec_profile(in);
+        EXPECT_TRUE(p_v3.nvfp4_fast_alu_enabled && !p_v3.nvfp4_alu_v2_enabled && p_v3.nvfp4_alu_v3_enabled);
+        auto fc_v3 = ink::mg_resolve_fc_spec(p_v3, false);
+        EXPECT_TRUE(fc_v3.fc5_nvfp4_fast_alu && !fc_v3.fc7_nvfp4_alu_v2 && fc_v3.fc9_nvfp4_alu_v3);
+        EXPECT_TRUE((fc_v3.expected_tel_bits & ink::kMgTelNvfp4AluV3) != 0u);
+        EXPECT_TRUE((fc_v3.expected_tel_bits & ink::kMgTelNvfp4AluV2) == 0u);
+
+        // E44 resolve_mg_lookup_mode + parse_mg_engram_gate_env
+        auto r_sh = ink::resolve_mg_lookup_mode(ink::parse_mg_lookup_env("shadow"), true, true, false, 1, 7);
+        EXPECT_EQ(r_sh.effective, ink::MgLookupMode::Shadow);
+        auto r_pr = ink::resolve_mg_lookup_mode(ink::parse_mg_lookup_env("prompt"), true, true, false, 1, 7);
+        EXPECT_EQ(r_pr.effective, ink::MgLookupMode::Prompt);
+        auto r_dy = ink::resolve_mg_lookup_mode(ink::parse_mg_lookup_env("dynamic"), true, true, false, 1, 7);
+        EXPECT_EQ(r_dy.effective, ink::MgLookupMode::Dynamic);
+        auto r_hy = ink::resolve_mg_lookup_mode(ink::parse_mg_lookup_env("hybrid"), true, true, false, 1, 7);
+        EXPECT_EQ(r_hy.effective, ink::MgLookupMode::Hybrid);
+        auto r_ng = ink::resolve_mg_lookup_mode(ink::parse_mg_lookup_env("dynamic"), false, true, false, 1, 7);
+        EXPECT_EQ(r_ng.effective, ink::MgLookupMode::Off);
+        auto r_ms = ink::resolve_mg_lookup_mode(ink::parse_mg_lookup_env("dynamic"), true, true, false, 4, 7);
+        EXPECT_EQ(r_ms.effective, ink::MgLookupMode::Off);
+        auto gate = ink::parse_mg_engram_gate_env("n=12,sup=3,len=5,prompt_only=1");
+        EXPECT_EQ(gate.min_matched_n, 12);
+        EXPECT_EQ(gate.min_support, 3);
+        EXPECT_EQ(gate.min_cand_len, 5);
+        EXPECT_TRUE(gate.prompt_only);
     });
     if (g_matched == 0) {
         fprintf(stderr, "no host tests matched filter '%s'\n", g_filter.c_str());

@@ -9,6 +9,7 @@
 #include "metal/kernels_source_embed.hpp"
 #endif
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -338,6 +339,13 @@ struct MgArgmaxParams {
     uint32_t V;
 };
 
+struct MgArgmaxSplitParams {
+    uint32_t B;
+    uint32_t V;
+    uint32_t num_splits;
+    uint32_t pad0;
+};
+
 struct MetalNvfp4Weight {
     id<MTLBuffer> fp4 = nil;
     id<MTLBuffer> sc = nil;
@@ -474,6 +482,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_gate_up_splitk_reduce = nil;
     id<MTLComputePipelineState> p_lm_v2_sg8 = nil;
     id<MTLComputePipelineState> p_lm_v2_sg16 = nil;
+    id<MTLComputePipelineState> p_lm_sg8_argmax = nil;
+    id<MTLComputePipelineState> p_lm_v2_sg8_argmax = nil;
     struct Int4PsoBank {
         id<MTLComputePipelineState> p_embed = nil;
         id<MTLComputePipelineState> p_gemv1 = nil;
@@ -517,6 +527,8 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> p_gate_up_v2_sg16 = nil;
         id<MTLComputePipelineState> p_lm_v2_sg8 = nil;
         id<MTLComputePipelineState> p_lm_v2_sg16 = nil;
+        id<MTLComputePipelineState> p_lm_sg8_argmax = nil;
+        id<MTLComputePipelineState> p_lm_v2_sg8_argmax = nil;
     } int4_psos;
     struct PrepackPsoBank {
         id<MTLComputePipelineState> p_linear_sg8 = nil;
@@ -551,6 +563,11 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_lmm[9] = {};
     id<MTLComputePipelineState> p_lm_mpp32 = nil;
     id<MTLComputePipelineState> p_argmax = nil;
+    id<MTLComputePipelineState> p_argmax_split = nil;
+    id<MTLComputePipelineState> p_argmax_pairs = nil;
+    id<MTLBuffer> d_argmax_vals = nil;
+    id<MTLBuffer> d_argmax_idxs = nil;
+    size_t d_argmax_cap_elems = 0;
 
     id<MTLComputePipelineState> p_bf16_gemv = nil;
     id<MTLComputePipelineState> p_bf16_gemm32 = nil;
@@ -785,10 +802,18 @@ struct MuseGlimmerModel::Impl {
     int nvfp4_fast_alu_mode = -1;
     bool nvfp4_fast_alu_enabled = false;
     bool nvfp4_alu_v2_enabled = false;
+    bool nvfp4_alu_v3_enabled = false;
     int int4_subnorm_alu_mode = -1;
     bool int4_subnorm_alu_enabled = false;
     int norm_2bar_mode = -1;
     bool norm_2bar_enabled = false;
+    int fast_argmax_mode = -1;
+    bool fast_argmax_enabled = false;
+    MgExecProfilePlan prof_plan;
+    std::function<void()> inflight_hook;
+    static constexpr size_t kPsoTelSlots = 512u;
+    std::array<uintptr_t, kPsoTelSlots> pso_tel_keys = {};
+    std::array<uint16_t, kPsoTelSlots> pso_tel_bits = {};
     bool in_decode_phase = false;
     struct DeferredSplitK {
         bool deferred = false;
@@ -906,6 +931,7 @@ struct MuseGlimmerModel::Impl {
     uint64_t light_splitk_norm_fused_decode_calls = 0;
     uint64_t light_post_norm_tap_fused_calls = 0;
     uint64_t light_post_norm_tap_fused_decode_calls = 0;
+    uint64_t light_tap_copy_calls = 0;
     uint64_t light_nvfp4_fast_alu_calls = 0;
     uint64_t light_nvfp4_fast_alu_prefill_calls = 0;
     uint64_t light_nvfp4_fast_alu_decode_calls = 0;
@@ -913,10 +939,14 @@ struct MuseGlimmerModel::Impl {
     uint64_t light_nvfp4_fast_alu_target_decode_calls = 0;
     uint64_t light_nvfp4_alu_v2_calls = 0;
     uint64_t light_nvfp4_alu_v2_decode_calls = 0;
+    uint64_t light_nvfp4_alu_v3_calls = 0;
+    uint64_t light_nvfp4_alu_v3_decode_calls = 0;
     uint64_t light_int4_subnorm_alu_calls = 0;
     uint64_t light_int4_subnorm_alu_decode_calls = 0;
     uint64_t light_norm_2bar_calls = 0;
     uint64_t light_norm_2bar_decode_calls = 0;
+    uint64_t light_fast_argmax_calls = 0;
+    uint64_t light_fast_argmax_decode_calls = 0;
     double gpu_cb_ms = 0.0;
     bool saved_trace_dispatch = false;
     bool bench_trial_active = false;
@@ -1020,6 +1050,7 @@ struct MuseGlimmerModel::Impl {
         light_splitk_norm_fused_decode_calls = 0;
         light_post_norm_tap_fused_calls = 0;
         light_post_norm_tap_fused_decode_calls = 0;
+        light_tap_copy_calls = 0;
         light_nvfp4_fast_alu_calls = 0;
         light_nvfp4_fast_alu_prefill_calls = 0;
         light_nvfp4_fast_alu_decode_calls = 0;
@@ -1027,10 +1058,14 @@ struct MuseGlimmerModel::Impl {
         light_nvfp4_fast_alu_target_decode_calls = 0;
         light_nvfp4_alu_v2_calls = 0;
         light_nvfp4_alu_v2_decode_calls = 0;
+        light_nvfp4_alu_v3_calls = 0;
+        light_nvfp4_alu_v3_decode_calls = 0;
         light_int4_subnorm_alu_calls = 0;
         light_int4_subnorm_alu_decode_calls = 0;
         light_norm_2bar_calls = 0;
         light_norm_2bar_decode_calls = 0;
+        light_fast_argmax_calls = 0;
+        light_fast_argmax_decode_calls = 0;
         in_decode_phase = false;
         gpu_cb_ms = 0.0;
         verify_calls = 0;
@@ -1042,32 +1077,92 @@ struct MuseGlimmerModel::Impl {
         snapshot_restore_ms = 0.0;
     }
 
-    void record_quant_alu_dispatch(bool is_int4, LinearCaller caller) {
-        if (!is_int4) {
-            if (!nvfp4_fast_alu_enabled) return;
+    int nvfp4_fast_alu_eff_mode() const {
+        if (!nvfp4_fast_alu_enabled) return 0;
+        if (nvfp4_alu_v2_enabled) return 2;
+        if (nvfp4_alu_v3_enabled) return 3;
+        return 1;
+    }
+
+    MgFcSpec current_fc_spec(bool is_int4, uint32_t weight_layout = 0u,
+                             bool has_fc0 = false, uint32_t fc0_m = 0u,
+                             bool lm_head_argmax_only = false) const {
+        MgExecProfilePlan live = prof_plan;
+        live.int4_fast_enabled = int4_fast_enabled;
+        live.packed_unpack_enabled = packed_unpack_enabled;
+        live.nvfp4_fast_alu_enabled = nvfp4_fast_alu_enabled;
+        live.nvfp4_alu_v2_enabled = nvfp4_alu_v2_enabled;
+        live.nvfp4_alu_v3_enabled = nvfp4_alu_v3_enabled;
+        live.int4_subnorm_alu_enabled = int4_subnorm_alu_enabled;
+        live.norm_2bar_enabled = norm_2bar_enabled;
+        live.fast_argmax_enabled = fast_argmax_enabled;
+        return mg_resolve_fc_spec(live, is_int4, weight_layout, has_fc0, fc0_m, lm_head_argmax_only);
+    }
+
+    void clear_pso_telemetry() {
+        pso_tel_keys.fill(0u);
+        pso_tel_bits.fill(0u);
+    }
+
+    void register_pso_telemetry(id<MTLComputePipelineState> pso, uint16_t bits) {
+        if (pso == nil || bits == 0u) return;
+        const uintptr_t k = reinterpret_cast<uintptr_t>((__bridge const void*)pso);
+        const size_t idx = ((k >> 4u) ^ (k >> 13u)) & (kPsoTelSlots - 1u);
+        for (size_t probe = 0; probe < kPsoTelSlots; ++probe) {
+            const size_t slot = (idx + probe) & (kPsoTelSlots - 1u);
+            if (pso_tel_keys[slot] == 0u || pso_tel_keys[slot] == k) {
+                pso_tel_keys[slot] = k;
+                pso_tel_bits[slot] = bits;
+                return;
+            }
+        }
+        throw std::runtime_error("PSO telemetry table full (>512 specialized PSOs)");
+    }
+
+    uint16_t lookup_pso_telemetry(id<MTLComputePipelineState> pso) const {
+        if (pso == nil) return 0u;
+        const uintptr_t k = reinterpret_cast<uintptr_t>((__bridge const void*)pso);
+        const size_t idx = ((k >> 4u) ^ (k >> 13u)) & (kPsoTelSlots - 1u);
+        for (size_t probe = 0; probe < kPsoTelSlots; ++probe) {
+            const size_t slot = (idx + probe) & (kPsoTelSlots - 1u);
+            if (pso_tel_keys[slot] == 0u) return 0u;
+            if (pso_tel_keys[slot] == k) return pso_tel_bits[slot];
+        }
+        return 0u;
+    }
+
+    void record_pso_dispatch(id<MTLComputePipelineState> pso, LinearCaller caller = LinearCaller::Other) {
+        const uint16_t bits = lookup_pso_telemetry(pso);
+        if (bits == 0u) return;
+        if (bits & kMgTelNvfp4FastAlu) {
             light_nvfp4_fast_alu_calls++;
-            if (nvfp4_alu_v2_enabled) light_nvfp4_alu_v2_calls++;
+            if (bits & kMgTelNvfp4AluV2) light_nvfp4_alu_v2_calls++;
+            if (bits & kMgTelNvfp4AluV3) light_nvfp4_alu_v3_calls++;
             if (!in_decode_phase) {
                 light_nvfp4_fast_alu_prefill_calls++;
             } else {
                 light_nvfp4_fast_alu_decode_calls++;
-                if (nvfp4_alu_v2_enabled) light_nvfp4_alu_v2_decode_calls++;
+                if (bits & kMgTelNvfp4AluV2) light_nvfp4_alu_v2_decode_calls++;
+                if (bits & kMgTelNvfp4AluV3) light_nvfp4_alu_v3_decode_calls++;
                 if (caller == LinearCaller::Df2Draft || caller == LinearCaller::Df2Ctx) {
                     light_nvfp4_fast_alu_df2_calls++;
                 } else {
                     light_nvfp4_fast_alu_target_decode_calls++;
                 }
             }
-        } else if (int4_subnorm_alu_enabled) {
+        }
+        if (bits & kMgTelInt4SubnormAlu) {
             light_int4_subnorm_alu_calls++;
             if (in_decode_phase) light_int4_subnorm_alu_decode_calls++;
         }
-    }
-
-    void record_norm_2bar_dispatch() {
-        if (!norm_2bar_enabled) return;
-        light_norm_2bar_calls++;
-        if (in_decode_phase) light_norm_2bar_decode_calls++;
+        if (bits & kMgTelNorm2Bar) {
+            light_norm_2bar_calls++;
+            if (in_decode_phase) light_norm_2bar_decode_calls++;
+        }
+        if (bits & kMgTelFastArgmax) {
+            light_fast_argmax_calls++;
+            if (in_decode_phase) light_fast_argmax_decode_calls++;
+        }
     }
 
     void record_linear_trace(LinearCaller caller, LinearPath path, uint32_t M) {
@@ -1247,200 +1342,154 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
-    id<MTLComputePipelineState> make_pso(const char* name) {
-        NSString* ns = [NSString stringWithUTF8String:name];
-        id<MTLFunction> fn = [lib newFunctionWithName:ns];
-        if (!fn) throw std::runtime_error(std::string("Missing Metal kernel: ") + name);
-        NSError* err = nil;
-        if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
-            MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-            bool need_spec = false;
-            bool b_false = false;
-            bool b5 = nvfp4_fast_alu_enabled;
-            bool b6 = int4_subnorm_alu_enabled;
-            bool b7 = nvfp4_alu_v2_enabled;
-            bool b8 = norm_2bar_enabled;
-            for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                if (c.index == 1 || c.index == 2 || c.index == 3) {
-                    [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
-                    need_spec = true;
-                } else if (c.index == 5) {
-                    [cv setConstantValue:&b5 type:MTLDataTypeBool atIndex:5];
-                    need_spec = true;
-                } else if (c.index == 6) {
-                    [cv setConstantValue:&b6 type:MTLDataTypeBool atIndex:6];
-                    need_spec = true;
-                } else if (c.index == 7) {
-                    [cv setConstantValue:&b7 type:MTLDataTypeBool atIndex:7];
-                    need_spec = true;
-                } else if (c.index == 8) {
-                    [cv setConstantValue:&b8 type:MTLDataTypeBool atIndex:8];
-                    need_spec = true;
-                }
-            }
-            if (need_spec) {
-                fn = [lib newFunctionWithName:ns constantValues:cv error:&err];
-                if (!fn) throw std::runtime_error(std::string("Metal specialized function failed for ") + name + ": " +
-                                                  (err ? err.localizedDescription.UTF8String : "unknown"));
-            }
+    id<MTLComputePipelineState> compile_specialized_pso(const char* name, const MgFcSpec& spec,
+                                                        bool optional_ok, bool record_opt_status) {
+        if (!lib) {
+            if (record_opt_status) optional_pso_status.push_back({name, false, "no_library"});
+            if (optional_ok) return nil;
+            throw std::runtime_error(std::string("No Metal library for kernel: ") + name);
         }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) {
-            throw std::runtime_error(std::string("Metal PSO failed for ") + name + ": " +
-                                     (err ? err.localizedDescription.UTF8String : "unknown"));
-        }
-        return pso;
-    }
-
-    id<MTLComputePipelineState> make_pso_optional(const char* name) {
         NSString* ns = [NSString stringWithUTF8String:name];
         id<MTLFunction> fn = [lib newFunctionWithName:ns];
         if (!fn) {
-            optional_pso_status.push_back({name, false, "missing_function"});
-            return nil;
+            if (record_opt_status) optional_pso_status.push_back({name, false, "missing_function"});
+            if (optional_ok) return nil;
+            throw std::runtime_error(std::string("Missing Metal kernel: ") + name);
         }
         NSError* err = nil;
+        uint16_t tel_bits = 0u;
         if (fn.functionConstantsDictionary != nil && fn.functionConstantsDictionary.count > 0) {
             MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
             bool need_spec = false;
-            bool b_false = false;
-            bool b5 = nvfp4_fast_alu_enabled;
-            bool b6 = int4_subnorm_alu_enabled;
-            bool b7 = nvfp4_alu_v2_enabled;
-            bool b8 = norm_2bar_enabled;
             for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                if (c.index == 1 || c.index == 2 || c.index == 3) {
-                    [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:c.index];
-                    need_spec = true;
-                } else if (c.index == 5) {
-                    [cv setConstantValue:&b5 type:MTLDataTypeBool atIndex:5];
-                    need_spec = true;
-                } else if (c.index == 6) {
-                    [cv setConstantValue:&b6 type:MTLDataTypeBool atIndex:6];
-                    need_spec = true;
-                } else if (c.index == 7) {
-                    [cv setConstantValue:&b7 type:MTLDataTypeBool atIndex:7];
-                    need_spec = true;
-                } else if (c.index == 8) {
-                    [cv setConstantValue:&b8 type:MTLDataTypeBool atIndex:8];
-                    need_spec = true;
+                switch (c.index) {
+                    case 0:
+                        if (spec.has_fc0) {
+                            uint32_t v = spec.fc0_m;
+                            [cv setConstantValue:&v type:MTLDataTypeUInt atIndex:0];
+                            need_spec = true;
+                        }
+                        break;
+                    case 1: {
+                        bool v = spec.fc1_is_int4;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:1];
+                        need_spec = true;
+                        break;
+                    }
+                    case 2: {
+                        bool v = spec.fc2_int4_fast;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:2];
+                        need_spec = true;
+                        break;
+                    }
+                    case 3: {
+                        bool v = spec.fc3_int4_magic;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:3];
+                        need_spec = true;
+                        break;
+                    }
+                    case 4: {
+                        uint32_t v = spec.fc4_weight_layout;
+                        [cv setConstantValue:&v type:MTLDataTypeUInt atIndex:4];
+                        need_spec = true;
+                        break;
+                    }
+                    case 5: {
+                        bool v = spec.fc5_nvfp4_fast_alu;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:5];
+                        need_spec = true;
+                        if (v) tel_bits |= kMgTelNvfp4FastAlu;
+                        break;
+                    }
+                    case 6: {
+                        bool v = spec.fc6_int4_subnorm_alu;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:6];
+                        need_spec = true;
+                        if (v) tel_bits |= kMgTelInt4SubnormAlu;
+                        break;
+                    }
+                    case 7: {
+                        bool v = spec.fc7_nvfp4_alu_v2;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:7];
+                        need_spec = true;
+                        if (v) tel_bits |= kMgTelNvfp4AluV2;
+                        break;
+                    }
+                    case 8: {
+                        bool v = spec.fc8_norm_2bar;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:8];
+                        need_spec = true;
+                        if (v) tel_bits |= kMgTelNorm2Bar;
+                        break;
+                    }
+                    case 9: {
+                        bool v = spec.fc9_nvfp4_alu_v3;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:9];
+                        need_spec = true;
+                        if (v) tel_bits |= kMgTelNvfp4AluV3;
+                        break;
+                    }
+                    case 10: {
+                        bool v = spec.fc10_lm_head_argmax_only;
+                        [cv setConstantValue:&v type:MTLDataTypeBool atIndex:10];
+                        need_spec = true;
+                        if (v) tel_bits |= kMgTelFastArgmax;
+                        break;
+                    }
+                    default:
+                        break;
                 }
             }
             if (need_spec) {
                 fn = [lib newFunctionWithName:ns constantValues:cv error:&err];
                 if (!fn) {
-                    optional_pso_status.push_back({name, false,
-                                                   err ? err.localizedDescription.UTF8String : "specialize_error"});
-                    return nil;
+                    if (record_opt_status) {
+                        optional_pso_status.push_back({name, false,
+                                                       err ? err.localizedDescription.UTF8String : "specialize_error"});
+                    }
+                    if (optional_ok) return nil;
+                    throw std::runtime_error(std::string("Metal specialized function failed for ") + name + ": " +
+                                             (err ? err.localizedDescription.UTF8String : "unknown"));
                 }
             }
         }
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) {
-            optional_pso_status.push_back({name, false,
-                                           err ? err.localizedDescription.UTF8String : "pso_error"});
-            return nil;
-        }
-        optional_pso_status.push_back({name, true, "ok"});
-        return pso;
-    }
-
-    id<MTLComputePipelineState> make_pso_u32(const char* name, uint32_t c0) {
-        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-        [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:0];
-        bool b_false = false;
-        bool b5 = nvfp4_fast_alu_enabled;
-        bool b6 = int4_subnorm_alu_enabled;
-        bool b7 = nvfp4_alu_v2_enabled;
-        bool b8 = norm_2bar_enabled;
-        [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:1];
-        [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:2];
-        [cv setConstantValue:&b_false type:MTLDataTypeBool atIndex:3];
-        [cv setConstantValue:&b5 type:MTLDataTypeBool atIndex:5];
-        [cv setConstantValue:&b6 type:MTLDataTypeBool atIndex:6];
-        [cv setConstantValue:&b7 type:MTLDataTypeBool atIndex:7];
-        [cv setConstantValue:&b8 type:MTLDataTypeBool atIndex:8];
-        NSError* err = nil;
-        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
-                                       constantValues:cv
-                                                error:&err];
-        if (!fn) throw std::runtime_error(std::string("Missing Metal kernel: ") + name);
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) {
+            if (record_opt_status) {
+                optional_pso_status.push_back({name, false,
+                                               err ? err.localizedDescription.UTF8String : "pso_error"});
+            }
+            if (optional_ok) return nil;
             throw std::runtime_error(std::string("Metal PSO failed for ") + name + ": " +
                                      (err ? err.localizedDescription.UTF8String : "unknown"));
         }
+        if (record_opt_status) optional_pso_status.push_back({name, true, "ok"});
+        register_pso_telemetry(pso, tel_bits);
         return pso;
     }
 
-    id<MTLComputePipelineState> make_pso_fc1(const char* name, bool is_int4, bool optional_ok = false) {
-        if (!is_int4) return optional_ok ? make_pso_optional(name) : make_pso(name);
-        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-        bool b1 = true;
-        bool b2 = int4_fast_enabled;
-        bool b3 = int4_fast_enabled && packed_unpack_enabled;
-        bool b5 = false;
-        bool b6 = int4_subnorm_alu_enabled;
-        bool b7 = false;
-        bool b8 = norm_2bar_enabled;
-        [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
-        [cv setConstantValue:&b2 type:MTLDataTypeBool atIndex:2];
-        [cv setConstantValue:&b3 type:MTLDataTypeBool atIndex:3];
-        [cv setConstantValue:&b5 type:MTLDataTypeBool atIndex:5];
-        [cv setConstantValue:&b6 type:MTLDataTypeBool atIndex:6];
-        [cv setConstantValue:&b7 type:MTLDataTypeBool atIndex:7];
-        [cv setConstantValue:&b8 type:MTLDataTypeBool atIndex:8];
-        NSError* err = nil;
-        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
-                                       constantValues:cv
-                                                error:&err];
-        if (!fn) {
-            if (optional_ok) return nil;
-            throw std::runtime_error(std::string("Missing INT4 Metal kernel: ") + name);
-        }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) {
-            if (optional_ok) return nil;
-            throw std::runtime_error(std::string("INT4 Metal PSO failed for ") + name + ": " +
-                                     (err ? err.localizedDescription.UTF8String : "unknown"));
-        }
-        return pso;
+    id<MTLComputePipelineState> make_pso(const char* name) {
+        return compile_specialized_pso(name, current_fc_spec(false), false, false);
+    }
+
+    id<MTLComputePipelineState> make_pso_optional(const char* name, bool lm_head_argmax_only = false) {
+        return compile_specialized_pso(name, current_fc_spec(false, 0u, false, 0u, lm_head_argmax_only), true, true);
+    }
+
+    id<MTLComputePipelineState> make_pso_u32(const char* name, uint32_t c0) {
+        return compile_specialized_pso(name, current_fc_spec(false, 0u, true, c0), false, false);
+    }
+
+    id<MTLComputePipelineState> make_pso_fc1(const char* name, bool is_int4, bool optional_ok = false,
+                                             bool lm_head_argmax_only = false) {
+        if (!is_int4) return optional_ok ? make_pso_optional(name, lm_head_argmax_only)
+                                         : compile_specialized_pso(name, current_fc_spec(false, 0u, false, 0u, lm_head_argmax_only), false, false);
+        return compile_specialized_pso(name, current_fc_spec(true, 0u, false, 0u, lm_head_argmax_only), optional_ok, false);
     }
 
     id<MTLComputePipelineState> make_pso_prepack(const char* name, bool is_int4, uint32_t layout_u32,
                                                  bool optional_ok = true) {
-        if (!lib) return nil;
-        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-        bool b1 = is_int4;
-        bool b2 = is_int4 && int4_fast_enabled;
-        bool b3 = is_int4 && int4_fast_enabled && packed_unpack_enabled;
-        bool b5 = !is_int4 && nvfp4_fast_alu_enabled;
-        bool b6 = is_int4 && int4_subnorm_alu_enabled;
-        bool b7 = !is_int4 && nvfp4_alu_v2_enabled;
-        bool b8 = norm_2bar_enabled;
-        [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
-        [cv setConstantValue:&b2 type:MTLDataTypeBool atIndex:2];
-        [cv setConstantValue:&b3 type:MTLDataTypeBool atIndex:3];
-        [cv setConstantValue:&layout_u32 type:MTLDataTypeUInt atIndex:4];
-        [cv setConstantValue:&b5 type:MTLDataTypeBool atIndex:5];
-        [cv setConstantValue:&b6 type:MTLDataTypeBool atIndex:6];
-        [cv setConstantValue:&b7 type:MTLDataTypeBool atIndex:7];
-        [cv setConstantValue:&b8 type:MTLDataTypeBool atIndex:8];
-        NSError* err = nil;
-        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
-                                       constantValues:cv
-                                                error:&err];
-        if (!fn) {
-            if (optional_ok) return nil;
-            throw std::runtime_error(std::string("Missing prepack Metal kernel: ") + name);
-        }
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) {
-            if (optional_ok) return nil;
-            throw std::runtime_error(std::string("Prepack Metal PSO failed for ") + name + ": " +
-                                     (err ? err.localizedDescription.UTF8String : "unknown"));
-        }
-        return pso;
+        return compile_specialized_pso(name, current_fc_spec(is_int4, layout_u32), optional_ok, false);
     }
 
     PrepackPsoBank build_prepack_pso_bank(bool is_int4, MgPrepackMode mode) {
@@ -1713,34 +1762,7 @@ struct MuseGlimmerModel::Impl {
     }
 
     id<MTLComputePipelineState> make_pso_u32_fc1(const char* name, uint32_t c0, bool is_int4) {
-        if (!is_int4) return make_pso_u32(name, c0);
-        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
-        [cv setConstantValue:&c0 type:MTLDataTypeUInt atIndex:0];
-        bool b1 = true;
-        bool b2 = int4_fast_enabled;
-        bool b3 = int4_fast_enabled && packed_unpack_enabled;
-        bool b5 = false;
-        bool b6 = int4_subnorm_alu_enabled;
-        bool b7 = false;
-        bool b8 = norm_2bar_enabled;
-        [cv setConstantValue:&b1 type:MTLDataTypeBool atIndex:1];
-        [cv setConstantValue:&b2 type:MTLDataTypeBool atIndex:2];
-        [cv setConstantValue:&b3 type:MTLDataTypeBool atIndex:3];
-        [cv setConstantValue:&b5 type:MTLDataTypeBool atIndex:5];
-        [cv setConstantValue:&b6 type:MTLDataTypeBool atIndex:6];
-        [cv setConstantValue:&b7 type:MTLDataTypeBool atIndex:7];
-        [cv setConstantValue:&b8 type:MTLDataTypeBool atIndex:8];
-        NSError* err = nil;
-        id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]
-                                       constantValues:cv
-                                                error:&err];
-        if (!fn) throw std::runtime_error(std::string("Missing INT4 Metal kernel: ") + name);
-        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) {
-            throw std::runtime_error(std::string("INT4 Metal PSO failed for ") + name + ": " +
-                                     (err ? err.localizedDescription.UTF8String : "unknown"));
-        }
-        return pso;
+        return compile_specialized_pso(name, current_fc_spec(is_int4, 0u, true, c0), false, false);
     }
 
     void ensure_int4_psos() {
@@ -1775,6 +1797,7 @@ struct MuseGlimmerModel::Impl {
             int4_psos.p_qkvg_sg8 = make_pso_fc1("mg_nvfp4_qkvg_sg8", true, true);
             int4_psos.p_lm_sg8 = make_pso_fc1("mg_nvfp4_lm_head_sg8", true, true);
             int4_psos.p_lm_bn64_sg8 = make_pso_fc1("mg_nvfp4_lm_head_bn64_sg8", true, true);
+            int4_psos.p_lm_sg8_argmax = make_pso_fc1("mg_nvfp4_lm_head_sg8_argmax", true, true, true);
         }
         if (verify_v2_enabled || df2_fused_linear_enabled) {
             int4_psos.p_linear_v2_sg8 = make_pso_fc1("mg_nvfp4_linear_v2_sg8", true, true);
@@ -1787,6 +1810,7 @@ struct MuseGlimmerModel::Impl {
         if (verify_v2_enabled) {
             int4_psos.p_lm_v2_sg8 = make_pso_fc1("mg_nvfp4_lm_head_v2_sg8", true, true);
             int4_psos.p_lm_v2_sg16 = make_pso_fc1("mg_nvfp4_lm_head_v2_sg16", true, true);
+            int4_psos.p_lm_v2_sg8_argmax = make_pso_fc1("mg_nvfp4_lm_head_v2_sg8_argmax", true, true, true);
         }
         if (prefill_gemm_mode != 0) {
             int4_psos.p_qkvg32 = make_pso_fc1("mg_nvfp4_qkvg_mpp32", true, true);
@@ -1988,7 +2012,7 @@ struct MuseGlimmerModel::Impl {
         const uint32_t off_g = off_v + splits * stv;
         if (splits > 1u) ensure_splitk_floats((size_t)off_g + (size_t)splits * (size_t)stg);
         light_qkvg_v2_calls++;
-        record_quant_alu_dispatch(i4, is_df2 ? LinearCaller::Df2Draft : LinearCaller::Other);
+        record_pso_dispatch(pso, is_df2 ? LinearCaller::Df2Draft : LinearCaller::Other);
         id<MTLBuffer> fq = use_pk ? wq.fp4_packed : wq.fp4;
         id<MTLBuffer> fk = use_pk ? wk.fp4_packed : wk.fp4;
         id<MTLBuffer> fv = use_pk ? wv.fp4_packed : wv.fp4;
@@ -2095,7 +2119,7 @@ struct MuseGlimmerModel::Impl {
         uint32_t total_N = Nq + Nk + Nv;
         uint32_t tg_x = (M == 1u) ? ((total_N + 7u) / 8u) : ((total_N + 3u) / 4u);
         [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        record_quant_alu_dispatch(i4, LinearCaller::Df2Draft);
+        record_pso_dispatch(pso, LinearCaller::Df2Draft);
         if (trace_dispatch) df2_qkv_v2_calls++;
         return true;
     }
@@ -2133,7 +2157,7 @@ struct MuseGlimmerModel::Impl {
         const uint32_t split_stride = 2u * half_st;
         if (splits > 1u) ensure_splitk_floats((size_t)splits * (size_t)split_stride);
         light_gate_up_v2_calls++;
-        record_quant_alu_dispatch(i4, is_df2 ? LinearCaller::Df2Draft : LinearCaller::Other);
+        record_pso_dispatch(pso, is_df2 ? LinearCaller::Df2Draft : LinearCaller::Other);
         if (use_pk) {
             light_prepack_gate_up_calls++;
             light_prepack_weight_bytes += pk_bytes;
@@ -2194,7 +2218,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:y_buf offset:0 atIndex:5];
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            record_quant_alu_dispatch(i4, LinearCaller::Df2Draft);
+            record_pso_dispatch(pso, LinearCaller::Df2Draft);
             if (trace_dispatch) df2_gate_up_v2_calls++;
             return true;
         }
@@ -2223,7 +2247,7 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((I + 31u) / 32u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake((sg8_var == MgGateUpSg8Mode::EightSg) ? 256 : 128, 1, 1)];
                 light_gate_up_sg8_calls++;
-                record_quant_alu_dispatch(i4, LinearCaller::Df2Draft);
+                record_pso_dispatch(pso, LinearCaller::Df2Draft);
                 if (use_pk) {
                     light_prepack_gate_up_calls++;
                     light_prepack_weight_bytes += pk_bytes;
@@ -2412,7 +2436,7 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> l_gemm = i4 ? int4_psos.p_gemm : p_gemm;
         MgNvfp4GemvParams gp{M, W.N, W.K, W.gscale};
         if (M == 1u) {
-            record_quant_alu_dispatch(i4, caller);
+            record_pso_dispatch(l_gemv1, caller);
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Gemv1, M);
             [enc setComputePipelineState:l_gemv1];
             [enc setBuffer:A offset:0 atIndex:0];
@@ -2423,7 +2447,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 7u) / 8u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M >= 2u && M <= linear_multi_m_max && M <= 8u && l_gemvm != nil) {
-            record_quant_alu_dispatch(i4, caller);
+            record_pso_dispatch(l_gemvm, caller);
             if (trace_dispatch) record_linear_trace(caller, LinearPath::MultiM, M);
             [enc setComputePipelineState:l_gemvm];
             [enc setBuffer:A offset:0 atIndex:0];
@@ -2439,7 +2463,6 @@ struct MuseGlimmerModel::Impl {
                    (W.K & 15u) == 0u && k_ok_q &&
                    ((M > 8u ? (i4 ? int4_psos.p_linear_v2_sg16 : p_linear_v2_sg16)
                             : (i4 ? int4_psos.p_linear_v2_sg8 : p_linear_v2_sg8)) != nil)) {
-            record_quant_alu_dispatch(i4, caller);
             const bool is_sg16 = (M > 8u);
             id<MTLComputePipelineState> pk_pso = i4 ? int4_prepack_psos.p_linear_v2_sg8 : prepack_psos.p_linear_v2_sg8;
             const bool use_pk = !is_sg16 &&
@@ -2449,6 +2472,7 @@ struct MuseGlimmerModel::Impl {
             id<MTLComputePipelineState> pso = is_sg16
                 ? (i4 ? int4_psos.p_linear_v2_sg16 : p_linear_v2_sg16)
                 : (use_pk ? pk_pso : (i4 ? int4_psos.p_linear_v2_sg8 : p_linear_v2_sg8));
+            record_pso_dispatch(pso, caller);
             const uint32_t tg_n = (W.N + 31u) / 32u;
             uint32_t splits = mg_select_v2_linear_tg_splits(M, tg_n, W.K);
             const bool can_defer = (defer_out != nullptr && splitk_norm_fusion_enabled &&
@@ -2506,11 +2530,11 @@ struct MuseGlimmerModel::Impl {
             const uint32_t st = (M * W.N + 3u) & ~3u;
             if (splits > 1u) ensure_splitk_floats((size_t)splits * (size_t)st);
             light_linear_sg8_calls++;
-            record_quant_alu_dispatch(i4, caller);
             id<MTLComputePipelineState> pk_pso = i4 ? int4_prepack_psos.p_linear_sg8 : prepack_psos.p_linear_sg8;
             const bool use_pk = (prepack_eff == MgPrepackMode::Sg8_32x64 ||
                                  prepack_eff == MgPrepackMode::Sg8_32x64_Sc) &&
                                 W.prepack_layout == prepack_eff && W.fp4_packed != nil && pk_pso != nil;
+            record_pso_dispatch((use_pk ? pk_pso : l_linear_sg8), caller);
             id<MTLBuffer> w_buf = use_pk ? W.fp4_packed : W.fp4;
             if (use_pk) {
                 light_prepack_linear_calls++;
@@ -2547,10 +2571,10 @@ struct MuseGlimmerModel::Impl {
             }
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
                    W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && k_ok_q && l_gemm32 != nil) {
-            record_quant_alu_dispatch(i4, caller);
             if (M <= kPrefillMpp32SplitkMax && W.K >= 16384u && W.N <= 8192u &&
                 (((size_t)M * (size_t)W.N) & 3u) == 0u &&
                 l_gemm32_splitk4 != nil && p_splitk4_reduce != nil) {
+                record_pso_dispatch(l_gemm32_splitk4, caller);
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp32SplitK, M);
                 ensure_splitk_floats(4u * (size_t)M * (size_t)W.N);
                 [enc setComputePipelineState:l_gemm32_splitk4];
@@ -2570,6 +2594,7 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
+                record_pso_dispatch(l_gemm32, caller);
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp32, M);
                 [enc setComputePipelineState:l_gemm32];
                 [enc setBuffer:A offset:0 atIndex:0];
@@ -2582,7 +2607,7 @@ struct MuseGlimmerModel::Impl {
             }
         } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
                    W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && k_ok_q && l_gemm64 != nil) {
-            record_quant_alu_dispatch(i4, caller);
+            record_pso_dispatch(l_gemm64, caller);
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp64, M);
             [enc setComputePipelineState:l_gemm64];
             [enc setBuffer:A offset:0 atIndex:0];
@@ -2607,7 +2632,7 @@ struct MuseGlimmerModel::Impl {
                     if (caller == LinearCaller::TargetMlpDn) dequant_ffn_calls++;
                     else dequant_other_calls++;
                 }
-                record_quant_alu_dispatch(i4, caller);
+                record_pso_dispatch(l_dequant_bf16, caller);
                 ensure_w_deq_bytes(need_bytes);
                 const uint64_t nblks = (uint64_t)W.N * (uint64_t)(W.K >> 4u);
                 [enc setComputePipelineState:l_dequant_bf16];
@@ -2620,8 +2645,8 @@ struct MuseGlimmerModel::Impl {
                 encode_bf16_gemm_adaptive(enc, A, d_w_deq, C, M, W.N, W.K);
             }
         } else if (M <= 32u && l_gemm16 != nil) {
-            record_quant_alu_dispatch(i4, caller);
             if (W.K >= 16384u && W.N <= 8192u && l_gemm16_splitk != nil && p_splitk4_reduce != nil) {
+                record_pso_dispatch(l_gemm16_splitk, caller);
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp16SplitK, M);
                 const size_t need = 4u * (size_t)M * (size_t)W.N * sizeof(float);
                 if (need > d_splitk_cap) {
@@ -2645,6 +2670,7 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             } else {
+                record_pso_dispatch(l_gemm16, caller);
                 if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp16, M);
                 [enc setComputePipelineState:l_gemm16];
                 [enc setBuffer:A offset:0 atIndex:0];
@@ -2656,7 +2682,7 @@ struct MuseGlimmerModel::Impl {
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         } else if (M < 96u) {
-            record_quant_alu_dispatch(i4, caller);
+            record_pso_dispatch(l_gemm32, caller);
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp32, M);
             [enc setComputePipelineState:l_gemm32];
             [enc setBuffer:A offset:0 atIndex:0];
@@ -2667,7 +2693,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (M >= 256u && l_dequant_bf16 != nil && p_bf16_gemm128 != nil) {
-            record_quant_alu_dispatch(i4, caller);
+            record_pso_dispatch(l_dequant_bf16, caller);
             if (trace_dispatch) {
                 record_linear_trace(caller, LinearPath::DeqBf16Mpp128, M);
                 dequant_calls++;
@@ -2696,7 +2722,7 @@ struct MuseGlimmerModel::Impl {
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 127u) / 128u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else {
-            record_quant_alu_dispatch(i4, caller);
+            record_pso_dispatch(l_gemm, caller);
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Mpp128, M);
             [enc setComputePipelineState:l_gemm];
             [enc setBuffer:A offset:0 atIndex:0];
@@ -2730,7 +2756,7 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> l_qkvg16 = i4 ? int4_psos.p_qkvg16 : p_qkvg16;
         const uint32_t multi_m_lim = std::clamp<uint32_t>(linear_multi_m_max, 3u, 8u);
         if (M <= multi_m_lim) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch((M == 1u ? l_qkvg1 : l_qkvgm), LinearCaller::Other);
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
                 lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
@@ -2775,7 +2801,6 @@ struct MuseGlimmerModel::Impl {
             const uint32_t off_g = off_v + splits * stk;
             if (splits > 1u) ensure_splitk_floats((size_t)off_g + (size_t)splits * (size_t)stq);
             light_qkvg_sg8_calls++;
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
             id<MTLComputePipelineState> pk_pso = i4 ? int4_prepack_psos.p_qkvg_sg8 : prepack_psos.p_qkvg_sg8;
             const bool use_pk = (prepack_eff == MgPrepackMode::Sg8_32x64 ||
                                  prepack_eff == MgPrepackMode::Sg8_32x64_Sc) &&
@@ -2784,6 +2809,7 @@ struct MuseGlimmerModel::Impl {
                                 lw.k_proj.prepack_layout == prepack_eff && lw.k_proj.fp4_packed != nil &&
                                 lw.v_proj.prepack_layout == prepack_eff && lw.v_proj.fp4_packed != nil &&
                                 lw.gate_proj.prepack_layout == prepack_eff && lw.gate_proj.fp4_packed != nil;
+            record_pso_dispatch((use_pk ? pk_pso : l_qkvg_sg8), LinearCaller::Other);
             id<MTLBuffer> fq = use_pk ? lw.q_proj.fp4_packed : lw.q_proj.fp4;
             id<MTLBuffer> fk = use_pk ? lw.k_proj.fp4_packed : lw.k_proj.fp4;
             id<MTLBuffer> fv = use_pk ? lw.v_proj.fp4_packed : lw.v_proj.fp4;
@@ -2852,7 +2878,7 @@ struct MuseGlimmerModel::Impl {
             }
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && l_qkvg32 != nil) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(l_qkvg32, LinearCaller::Other);
             if (trace_dispatch) qkvg_mpp32_calls++;
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
@@ -2879,7 +2905,7 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && l_qkvg64 != nil) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(l_qkvg64, LinearCaller::Other);
             if (trace_dispatch) qkvg_mpp64_calls++;
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
@@ -2917,7 +2943,7 @@ struct MuseGlimmerModel::Impl {
                     dequant_calls++;
                     dequant_qkvg_calls++;
                 }
-                record_quant_alu_dispatch(i4, LinearCaller::Other);
+                record_pso_dispatch(l_dequant_qkvg, LinearCaller::Other);
                 ensure_w_deq_bytes(qkvg_bytes);
                 const uint64_t nblks = total_n * (uint64_t)(D >> 4u);
                 MgBf16QkvgParams qp{
@@ -2940,7 +2966,7 @@ struct MuseGlimmerModel::Impl {
                 encode_bf16_qkvg_adaptive(enc, M, Qdim, KVdim, D, lw, d_w_deq);
             }
         } else if (M <= 32u && l_qkvg16 != nil) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(l_qkvg16, LinearCaller::Other);
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
                 lw.q_proj.gscale, lw.k_proj.gscale, lw.v_proj.gscale, lw.gate_proj.gscale
@@ -3033,7 +3059,7 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> l_gate_up16 = i4 ? int4_psos.p_gate_up16 : p_gate_up16;
         const uint32_t multi_m_lim = std::clamp<uint32_t>(linear_multi_m_max, 3u, 8u);
         if (M <= multi_m_lim) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch((M == 1u ? l_gu1 : l_gum), LinearCaller::Other);
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
             [enc setComputePipelineState:(M == 1u ? l_gu1 : l_gum)];
             [enc setBuffer:d_norm offset:0 atIndex:0];
@@ -3058,7 +3084,7 @@ struct MuseGlimmerModel::Impl {
                                              pso, bind_wg_fp4, bind_wu_fp4, use_pk, pk_bytes);
             }
             light_gate_up_sg8_calls++;
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(pso, LinearCaller::Other);
             if (use_pk) {
                 light_prepack_gate_up_calls++;
                 light_prepack_weight_bytes += pk_bytes;
@@ -3085,7 +3111,7 @@ struct MuseGlimmerModel::Impl {
             return;
         } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
                    I > 0u && D > 0u && (D & 63u) == 0u && l_gate_up32 != nil) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(l_gate_up32, LinearCaller::Other);
             if (trace_dispatch) gate_up_mpp32_calls++;
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
             [enc setComputePipelineState:l_gate_up32];
@@ -3100,7 +3126,7 @@ struct MuseGlimmerModel::Impl {
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max && M <= kPrefillMpp64Max &&
                    I > 0u && D > 0u && (D & 63u) == 0u && l_gate_up64 != nil) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(l_gate_up64, LinearCaller::Other);
             if (trace_dispatch) gate_up_mpp64_calls++;
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
             [enc setComputePipelineState:l_gate_up64];
@@ -3127,8 +3153,8 @@ struct MuseGlimmerModel::Impl {
                     dequant_calls += 2u;
                     dequant_ffn_calls += 2u;
                 }
-                record_quant_alu_dispatch(i4, LinearCaller::Other);
-                record_quant_alu_dispatch(i4, LinearCaller::Other);
+                record_pso_dispatch(l_dequant_bf16, LinearCaller::Other);
+                record_pso_dispatch(l_dequant_bf16, LinearCaller::Other);
                 ensure_w_deq_bytes(need_bytes);
                 const uint64_t nblks = (uint64_t)I * (uint64_t)(D >> 4u);
                 MgNvfp4GemvParams gp_g{M, I, D, lw.mlp_gate_proj.gscale};
@@ -3152,7 +3178,7 @@ struct MuseGlimmerModel::Impl {
                 encode_bf16_swiglu_ep_adaptive(enc, d_norm, d_w_deq, d_mlp_gate, d_mlp_act, M, I, D);
             }
         } else if (M <= 32u && l_gate_up16 != nil) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(l_gate_up16, LinearCaller::Other);
             MgNvfp4GateUpParams gup{M, I, D, lw.mlp_gate_proj.gscale, lw.mlp_up_proj.gscale};
             [enc setComputePipelineState:l_gate_up16];
             [enc setBuffer:d_norm offset:0 atIndex:0];
@@ -3218,7 +3244,7 @@ struct MuseGlimmerModel::Impl {
         const uint32_t multi_m_lim = std::clamp<uint32_t>(linear_multi_m_max, 3u, 8u);
         if (lm_head_bn64_enabled && n_logits > multi_m_lim && n_logits >= 4u && n_logits <= 8u && V > 0u && D > 0u &&
             (D & 15u) == 0u && k_ok_q && l_lm_bn64_sg8 != nil) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(l_lm_bn64_sg8, LinearCaller::Other);
             if (trace_dispatch) lm_head_bn64_sg8_calls++;
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
             [enc setComputePipelineState:l_lm_bn64_sg8];
@@ -3238,7 +3264,7 @@ struct MuseGlimmerModel::Impl {
                 ? (i4 ? int4_psos.p_lm_v2_sg16 : p_lm_v2_sg16)
                 : (i4 ? int4_psos.p_lm_v2_sg8 : p_lm_v2_sg8);
             if (pso != nil) {
-                record_quant_alu_dispatch(i4, LinearCaller::Other);
+                record_pso_dispatch(pso, LinearCaller::Other);
                 if (trace_dispatch) {
                     if (is_sg16) lm_head_v2_sg16_calls++;
                     else lm_head_v2_sg8_calls++;
@@ -3257,7 +3283,7 @@ struct MuseGlimmerModel::Impl {
         }
         if (sg8_mode != 0 && n_logits > multi_m_lim && n_logits >= 4u && n_logits <= 8u && V > 0u && D > 0u &&
             (D & 15u) == 0u && k_ok_q && l_lm_sg8 != nil) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(l_lm_sg8, LinearCaller::Other);
             if (trace_dispatch) lm_head_sg8_calls++;
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
             [enc setComputePipelineState:l_lm_sg8];
@@ -3271,7 +3297,7 @@ struct MuseGlimmerModel::Impl {
             return;
         }
         if (n_logits > multi_m_lim && n_logits >= 4u) {
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(l_lm_mpp32, LinearCaller::Other);
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
             [enc setComputePipelineState:l_lm_mpp32];
             [enc setBuffer:x_buf offset:0 atIndex:0];
@@ -3286,8 +3312,9 @@ struct MuseGlimmerModel::Impl {
         uint32_t off = 0u;
         while (off < n_logits) {
             uint32_t bm = std::min<uint32_t>(8u, n_logits - off);
+            id<MTLComputePipelineState> lm_pso = (bm == 1u ? l_lm1 : (i4 ? int4_psos.p_lmm[bm] : p_lmm[bm]));
             MgLmHeadParams lp{bm, V, D, lm_head.gscale, om, sc};
-            [enc setComputePipelineState:(bm == 1u ? l_lm1 : (i4 ? int4_psos.p_lmm[bm] : p_lmm[bm]))];
+            [enc setComputePipelineState:lm_pso];
             [enc setBuffer:x_buf offset:(size_t)off * (size_t)D * 2u atIndex:0];
             [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
             [enc setBuffer:lm_head.sc offset:0 atIndex:2];
@@ -3296,7 +3323,7 @@ struct MuseGlimmerModel::Impl {
             uint32_t tg_x = (bm == 1u) ? ((V + 15u) / 16u) : ((V + 3u) / 4u);
             [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            record_quant_alu_dispatch(i4, LinearCaller::Other);
+            record_pso_dispatch(lm_pso, LinearCaller::Other);
             off += bm;
         }
     }
@@ -3315,6 +3342,85 @@ struct MuseGlimmerModel::Impl {
         [enc setBytes:&ap length:sizeof(ap) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void encode_lm_head_and_argmax(id<MTLComputeCommandEncoder> enc, uint32_t n_logits,
+                                   const MuseGlimmerConfig& cfg) {
+        const uint32_t V = (uint32_t)cfg.vocab_size;
+        const uint32_t D = (uint32_t)cfg.hidden_size;
+        if (fast_argmax_enabled && p_argmax_pairs != nil && d_argmax_vals != nil && d_argmax_idxs != nil) {
+            const bool i4 = lm_head.is_int4;
+            const bool k_ok_q = !i4 || ((D & 255u) == 0u);
+            const uint32_t multi_m_lim = std::clamp<uint32_t>(linear_multi_m_max, 3u, 8u);
+            const uint32_t num_tiles = (V + 31u) / 32u;
+            if (!lm_head_bn64_enabled && n_logits > multi_m_lim && n_logits >= 4u && n_logits <= 8u &&
+                V > 0u && D > 0u && (D & 15u) == 0u && k_ok_q &&
+                (size_t)n_logits * (size_t)num_tiles <= d_argmax_cap_elems) {
+                id<MTLComputePipelineState> fused_pso = nil;
+                bool is_v2 = false;
+                if (verify_v2_min_m > 0u && n_logits >= verify_v2_min_m) {
+                    fused_pso = i4 ? int4_psos.p_lm_v2_sg8_argmax : p_lm_v2_sg8_argmax;
+                    is_v2 = (fused_pso != nil);
+                }
+                if (fused_pso == nil && sg8_mode != 0) {
+                    fused_pso = i4 ? int4_psos.p_lm_sg8_argmax : p_lm_sg8_argmax;
+                }
+                if (fused_pso != nil) {
+                    if (trace_dispatch) {
+                        target_lm_head_calls++;
+                        if (is_v2) lm_head_v2_sg8_calls++;
+                        else lm_head_sg8_calls++;
+                    }
+                    record_pso_dispatch(fused_pso, LinearCaller::Other);
+                    MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, cfg.output_multiplier, logit_softcap};
+                    [enc setComputePipelineState:fused_pso];
+                    [enc setBuffer:d_norm offset:0 atIndex:0];
+                    [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
+                    [enc setBuffer:lm_head.sc offset:0 atIndex:2];
+                    [enc setBuffer:d_argmax_vals offset:0 atIndex:3];
+                    [enc setBuffer:d_argmax_idxs offset:0 atIndex:4];
+                    [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    MgArgmaxSplitParams ap{n_logits, V, num_tiles, 0u};
+                    [enc setComputePipelineState:p_argmax_pairs];
+                    [enc setBuffer:d_argmax_vals offset:0 atIndex:0];
+                    [enc setBuffer:d_argmax_idxs offset:0 atIndex:1];
+                    [enc setBuffer:d_out_ids offset:0 atIndex:2];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_logits, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    return;
+                }
+            }
+            const uint32_t splits = 64u;
+            if (p_argmax_split != nil && V >= splits &&
+                (size_t)n_logits * (size_t)splits <= d_argmax_cap_elems) {
+                encode_lm_head(enc, n_logits, cfg);
+                MgArgmaxSplitParams ap{n_logits, V, splits, 0u};
+                [enc setComputePipelineState:p_argmax_split];
+                [enc setBuffer:d_logits_f32 offset:0 atIndex:0];
+                [enc setBuffer:d_argmax_vals offset:0 atIndex:1];
+                [enc setBuffer:d_argmax_idxs offset:0 atIndex:2];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(splits, n_logits, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [enc setComputePipelineState:p_argmax_pairs];
+                [enc setBuffer:d_argmax_vals offset:0 atIndex:0];
+                [enc setBuffer:d_argmax_idxs offset:0 atIndex:1];
+                [enc setBuffer:d_out_ids offset:0 atIndex:2];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(n_logits, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                light_fast_argmax_calls++;
+                if (in_decode_phase) light_fast_argmax_decode_calls++;
+                return;
+            }
+        }
+        encode_lm_head(enc, n_logits, cfg);
+        encode_argmax(enc, n_logits, V);
     }
 
     size_t attn_scratch_records_per_head(uint32_t Hq) const {
@@ -3579,6 +3685,14 @@ struct MuseGlimmerModel::Impl {
 
     void reset_optional_resources() {
         flush_pending_df2_commit();
+        clear_pso_telemetry();
+        p_argmax_split = nil;
+        p_argmax_pairs = nil;
+        d_argmax_vals = nil;
+        d_argmax_idxs = nil;
+        d_argmax_cap_elems = 0;
+        p_lm_sg8_argmax = nil;
+        p_lm_v2_sg8_argmax = nil;
         p_dequant_bf16 = nil;
         p_dequant_qkvg = nil;
         p_bf16_gemm128 = nil;
@@ -3747,9 +3861,10 @@ struct MuseGlimmerModel::Impl {
         d.qkvg_fused_reduce = qkvg_fused_reduce_enabled ? "on" : "off";
         d.splitk_norm_fusion = splitk_norm_fusion_enabled ? "on" : "off";
         d.tap_norm_fusion = tap_norm_fusion_enabled ? "on" : "off";
-        d.nvfp4_fast_alu = mg_nvfp4_fast_alu_mode_name(nvfp4_alu_v2_enabled ? 2 : (nvfp4_fast_alu_enabled ? 1 : 0));
+        d.nvfp4_fast_alu = mg_nvfp4_fast_alu_mode_name(nvfp4_fast_alu_eff_mode());
         d.int4_subnorm_alu = int4_subnorm_alu_enabled ? "on" : "off";
         d.norm_2bar = norm_2bar_enabled ? "on" : "off";
+        d.fast_argmax = fast_argmax_enabled ? "on" : "off";
         d.prepack_bytes = prepack_bytes;
         d.prepack_ms = prepack_ms;
         d.pso_summary = pso_summary_str;
@@ -3788,6 +3903,7 @@ struct MuseGlimmerModel::Impl {
         d.light_splitk_norm_fused_decode_calls = light_splitk_norm_fused_decode_calls;
         d.light_post_norm_tap_fused_calls = light_post_norm_tap_fused_calls;
         d.light_post_norm_tap_fused_decode_calls = light_post_norm_tap_fused_decode_calls;
+        d.light_tap_copy_calls = light_tap_copy_calls;
         d.light_nvfp4_fast_alu_calls = light_nvfp4_fast_alu_calls;
         d.light_nvfp4_fast_alu_prefill_calls = light_nvfp4_fast_alu_prefill_calls;
         d.light_nvfp4_fast_alu_decode_calls = light_nvfp4_fast_alu_decode_calls;
@@ -3795,10 +3911,14 @@ struct MuseGlimmerModel::Impl {
         d.light_nvfp4_fast_alu_target_decode_calls = light_nvfp4_fast_alu_target_decode_calls;
         d.light_nvfp4_alu_v2_calls = light_nvfp4_alu_v2_calls;
         d.light_nvfp4_alu_v2_decode_calls = light_nvfp4_alu_v2_decode_calls;
+        d.light_nvfp4_alu_v3_calls = light_nvfp4_alu_v3_calls;
+        d.light_nvfp4_alu_v3_decode_calls = light_nvfp4_alu_v3_decode_calls;
         d.light_int4_subnorm_alu_calls = light_int4_subnorm_alu_calls;
         d.light_int4_subnorm_alu_decode_calls = light_int4_subnorm_alu_decode_calls;
         d.light_norm_2bar_calls = light_norm_2bar_calls;
         d.light_norm_2bar_decode_calls = light_norm_2bar_decode_calls;
+        d.light_fast_argmax_calls = light_fast_argmax_calls;
+        d.light_fast_argmax_decode_calls = light_fast_argmax_decode_calls;
         d.gpu_cb_ms = gpu_cb_ms;
         d.attn_gqa_sram32 = attn_gqa_sram32_calls;
         d.attn_gqa_devq64 = attn_gqa_devq64_calls;
@@ -4363,7 +4483,7 @@ struct MuseGlimmerModel::Impl {
         return nd;
     }
 
-    void encode_post_norm_epilogue(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
+    bool encode_post_norm_epilogue(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
                                    uint32_t T, uint32_t D, const DeferredSplitK& def,
                                    id<MTLBuffer> post_w, bool do_pre_norm,
                                    uint32_t next_centered, id<MTLBuffer> next_w,
@@ -4389,7 +4509,7 @@ struct MuseGlimmerModel::Impl {
                    atIndex:6];
             [enc setBytes:&spnp length:sizeof(spnp) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            record_norm_2bar_dispatch();
+            record_pso_dispatch(p_splitk_post_pre);
             if (def.deferred) {
                 light_splitk_norm_fused_calls++;
                 if (in_decode_phase) light_splitk_norm_fused_decode_calls++;
@@ -4397,7 +4517,7 @@ struct MuseGlimmerModel::Impl {
                 light_post_norm_tap_fused_calls++;
                 if (in_decode_phase) light_post_norm_tap_fused_decode_calls++;
             }
-            return;
+            return can_fuse_tap;
         }
         MgPostNormResParams pnp{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, next_centered};
         if (do_pre_norm) {
@@ -4409,7 +4529,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:d_norm offset:0 atIndex:4];
             [enc setBytes:&pnp length:sizeof(pnp) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            record_norm_2bar_dispatch();
+            record_pso_dispatch(p_post_pre);
         } else {
             [enc setComputePipelineState:p_post_res];
             [enc setBuffer:d_sub_out offset:0 atIndex:0];
@@ -4417,8 +4537,9 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:d_hidden offset:0 atIndex:2];
             [enc setBytes:&pnp length:sizeof(pnp) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            record_norm_2bar_dispatch();
+            record_pso_dispatch(p_post_res);
         }
+        return false;
     }
 
     void encode_forward_single_slot_enc(id<MTLComputeCommandEncoder> enc,
@@ -4485,23 +4606,21 @@ struct MuseGlimmerModel::Impl {
                         }
                     }
                     const bool try_single_tap = (tap_matches == 1);
-                    const bool fused_tap_ok = (try_single_tap && (tap_norm_fusion_enabled || splitk_norm_fusion_enabled) &&
-                                               p_splitk_post_pre != nil && D > 0u &&
-                                               (D & 3u) == 0u && D <= 8192u && (single_tap_off & 7u) == 0u);
+                    bool did_fuse_tap = false;
 
                     if (l + 1 < cfg.num_hidden_layers) {
-                        encode_post_norm_epilogue(enc, cfg, T, D, def_d,
-                                                  lw.post_feedforward_layernorm, true, 1u,
-                                                  layers[(size_t)(l + 1)].input_layernorm,
-                                                  try_single_tap, single_tap_off);
+                        did_fuse_tap = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
+                                                                 lw.post_feedforward_layernorm, true, 1u,
+                                                                 layers[(size_t)(l + 1)].input_layernorm,
+                                                                 try_single_tap, single_tap_off);
                     } else if (all_logits) {
-                        encode_post_norm_epilogue(enc, cfg, T, D, def_d,
-                                                  lw.post_feedforward_layernorm, true, 0u,
-                                                  final_norm, try_single_tap, single_tap_off);
+                        did_fuse_tap = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
+                                                                 lw.post_feedforward_layernorm, true, 0u,
+                                                                 final_norm, try_single_tap, single_tap_off);
                     } else {
-                        encode_post_norm_epilogue(enc, cfg, T, D, def_d,
-                                                  lw.post_feedforward_layernorm, false, 0u,
-                                                  final_norm, try_single_tap, single_tap_off);
+                        did_fuse_tap = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
+                                                                 lw.post_feedforward_layernorm, false, 0u,
+                                                                 final_norm, try_single_tap, single_tap_off);
 
                         if (want_output) {
                             MgRmsNormParams rpf{1u, D, cfg.rms_norm_eps, 0u, 1u};
@@ -4514,7 +4633,7 @@ struct MuseGlimmerModel::Impl {
                         }
                     }
 
-                    if (df2_loaded && b_aux_taps != nil && !fused_tap_ok) {
+                    if (df2_loaded && b_aux_taps != nil && !did_fuse_tap) {
                         for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
                             if (df2_target_layer_ids[ti] - 1 == l) {
                                 MgSwigluParams cp{T * D};
@@ -4526,6 +4645,7 @@ struct MuseGlimmerModel::Impl {
                                 [enc setBytes:&cp length:sizeof(cp) atIndex:2];
                                 [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                                light_tap_copy_calls++;
                             }
                         }
                     }
@@ -4533,9 +4653,10 @@ struct MuseGlimmerModel::Impl {
 
                 if (want_output) {
                     const uint32_t n_logits = all_logits ? T : 1u;
-                    encode_lm_head(enc, n_logits, cfg);
                     if (do_argmax) {
-                        encode_argmax(enc, n_logits, V);
+                        encode_lm_head_and_argmax(enc, n_logits, cfg);
+                    } else {
+                        encode_lm_head(enc, n_logits, cfg);
                     }
                 }
     }
@@ -4571,8 +4692,19 @@ struct MuseGlimmerModel::Impl {
                 encode_forward_single_slot_enc(enc, cfg, T, start_pos, slot_id, need, aux_row_offset);
                 [enc endEncoding];
                 [cb commit];
+                std::function<void()> hook = std::move(inflight_hook);
+                inflight_hook = nullptr;
+                std::exception_ptr hook_ep;
+                if (hook) {
+                    try {
+                        hook();
+                    } catch (...) {
+                        hook_ep = std::current_exception();
+                    }
+                }
                 [cb waitUntilCompleted];
                 record_cb_completed(cb);
+                if (hook_ep) std::rethrow_exception(hook_ep);
                 if (cb.status != MTLCommandBufferStatusCompleted) {
                     throw std::runtime_error(std::string("Metal command buffer failed: ") +
                                              (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
@@ -4808,22 +4940,20 @@ struct MuseGlimmerModel::Impl {
                     }
                 }
                 const bool try_single_tap = (tap_matches == 1);
-                const bool fused_tap_ok = (try_single_tap && splitk_norm_fusion_enabled &&
-                                           p_splitk_post_pre != nil && D > 0u &&
-                                           (D & 3u) == 0u && D <= 8192u && (single_tap_off & 7u) == 0u);
+                bool did_fuse_tap = false;
 
                 if (l + 1 < cfg.num_hidden_layers) {
-                    encode_post_norm_epilogue(enc, cfg, B, D, def_d,
-                                              lw.post_feedforward_layernorm, true, 1u,
-                                              layers[(size_t)(l + 1)].input_layernorm,
-                                              try_single_tap, single_tap_off);
+                    did_fuse_tap = encode_post_norm_epilogue(enc, cfg, B, D, def_d,
+                                                             lw.post_feedforward_layernorm, true, 1u,
+                                                             layers[(size_t)(l + 1)].input_layernorm,
+                                                             try_single_tap, single_tap_off);
                 } else {
-                    encode_post_norm_epilogue(enc, cfg, B, D, def_d,
-                                              lw.post_feedforward_layernorm, true, 0u,
-                                              final_norm, try_single_tap, single_tap_off);
+                    did_fuse_tap = encode_post_norm_epilogue(enc, cfg, B, D, def_d,
+                                                             lw.post_feedforward_layernorm, true, 0u,
+                                                             final_norm, try_single_tap, single_tap_off);
                 }
 
-                if (df2_loaded && b_aux_taps != nil && !fused_tap_ok) {
+                if (df2_loaded && b_aux_taps != nil && !did_fuse_tap) {
                     for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
                         if (df2_target_layer_ids[ti] - 1 == l) {
                             MgSwigluParams cp{B * D};
@@ -4835,6 +4965,7 @@ struct MuseGlimmerModel::Impl {
                             [enc setBytes:&cp length:sizeof(cp) atIndex:2];
                             [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
                                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                            light_tap_copy_calls++;
                         }
                     }
                 }
@@ -5194,6 +5325,16 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->norm_2bar_mode = parsed.mode;
     }
     {
+        const char* amev = std::getenv("WARPGRID_MG_FAST_ARGMAX");
+        const auto parsed = parse_mg_fast_argmax_env(amev);
+        if (!parsed.valid) {
+            fprintf(stderr,
+                    "[warpgrid] Warning: invalid WARPGRID_MG_FAST_ARGMAX='%s'; keeping default auto\n",
+                    amev);
+        }
+        impl_->fast_argmax_mode = parsed.mode;
+    }
+    {
         const char* opev = std::getenv("WARPGRID_MG_OPT_PROFILE");
         const auto parsed = parse_mg_opt_profile_env(opev);
         if (!parsed.valid) {
@@ -5337,7 +5478,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         prof_in.int4_subnorm_alu_mode = impl_->int4_subnorm_alu_mode;
         prof_in.tap_norm_fusion_mode = impl_->tap_norm_fusion_mode;
         prof_in.norm_2bar_mode = impl_->norm_2bar_mode;
+        prof_in.fast_argmax_mode = impl_->fast_argmax_mode;
         const auto prof_plan = muse_glimmer_resolve_exec_profile(prof_in);
+        impl_->prof_plan = prof_plan;
         impl_->opt_profile_effective = prof_plan.profile_effective;
         impl_->prefers_fixed_spec_k = prof_plan.prefers_fixed_spec_k;
         impl_->gqa_balanced_split_enabled = prof_plan.gqa_balanced_split_enabled;
@@ -5359,9 +5502,11 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->splitk_norm_fusion_enabled = prof_plan.splitk_norm_fusion_enabled;
         impl_->nvfp4_fast_alu_enabled = prof_plan.nvfp4_fast_alu_enabled;
         impl_->nvfp4_alu_v2_enabled = prof_plan.nvfp4_alu_v2_enabled;
+        impl_->nvfp4_alu_v3_enabled = prof_plan.nvfp4_alu_v3_enabled;
         impl_->int4_subnorm_alu_enabled = prof_plan.int4_subnorm_alu_enabled;
         impl_->tap_norm_fusion_enabled = prof_plan.tap_norm_fusion_enabled;
         impl_->norm_2bar_enabled = prof_plan.norm_2bar_enabled;
+        impl_->fast_argmax_enabled = prof_plan.fast_argmax_enabled;
         if (std::strcmp(prof_plan.fallback_reason, "none") != 0) {
             impl_->last_fallback_reason = prof_plan.fallback_reason;
             fprintf(stderr,
@@ -5431,6 +5576,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_qkvg_sg8 = impl_->make_pso_optional("mg_nvfp4_qkvg_sg8");
         impl_->p_lm_sg8 = impl_->make_pso_optional("mg_nvfp4_lm_head_sg8");
         impl_->p_lm_bn64_sg8 = impl_->make_pso_optional("mg_nvfp4_lm_head_bn64_sg8");
+        impl_->p_lm_sg8_argmax = impl_->make_pso_optional("mg_nvfp4_lm_head_sg8_argmax", true);
     }
     if (impl_->verify_v2_enabled || impl_->df2_fused_linear_enabled) {
         impl_->p_linear_v2_sg8 = impl_->make_pso_optional("mg_nvfp4_linear_v2_sg8");
@@ -5442,6 +5588,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_gate_up_splitk_reduce = impl_->make_pso_optional("mg_gate_up_splitk_reduce_swiglu");
         impl_->p_lm_v2_sg8 = impl_->make_pso_optional("mg_nvfp4_lm_head_v2_sg8");
         impl_->p_lm_v2_sg16 = impl_->make_pso_optional("mg_nvfp4_lm_head_v2_sg16");
+        impl_->p_lm_v2_sg8_argmax = impl_->make_pso_optional("mg_nvfp4_lm_head_v2_sg8_argmax", true);
     }
     if (impl_->prefill_gemm_mode != 0) {
         impl_->p_qkvg32 = impl_->make_pso_optional("mg_nvfp4_qkvg_mpp32");
@@ -5465,6 +5612,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->p_attn_p = impl_->make_pso("mg_attn_gated_prefill");
     impl_->p_lm_mpp32 = impl_->make_pso("mg_nvfp4_lm_head_mpp32");
     impl_->p_argmax = impl_->make_pso("mg_argmax_f32");
+    impl_->p_argmax_split = impl_->make_pso_optional("mg_argmax_split_f32");
+    impl_->p_argmax_pairs = impl_->make_pso_optional("mg_argmax_pairs_f32");
 
     {
 #ifdef WARPGRID_METAL_PRECOMPILED
@@ -5509,7 +5658,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         const char* kvonly_str = mg_kv_only_prefill_mode_name(impl_->kv_only_prefill_mode <= 0 ? 0 : impl_->kv_only_prefill_mode);
         impl_->pso_summary_str = opt_summary;
         fprintf(stderr,
-                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d opt_profile=%s(req=%s) linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s gqa_balanced_split=%s attn_t1_gqa=%s df2_attn_gqa=%s sg8_verify=%s gate_up_sg8=%s(req=%s,tg_mem=%zu,max_thr=%zu) prefill_gemm=%s kv_only_prefill=%s prefix_blit_coalesce=%s gpu_df2_verify=%s resident_bf16=%s int4_fast=%s verify_v2=%s df2_fusion=%s packed_unpack=%s qkvg_fused_red=%s splitk_norm=%s tap_norm=%s nvfp4_fast_alu=%s int4_subnorm=%s norm_2bar=%s trace=%d prefix_snaps=%s optional=[%s]\n",
+                "[warpgrid] MuseGlimmer Metal pipelines: precompiled=%d opt_profile=%s(req=%s) linear_multi_m_max=%u attn_split_kv=%s gqa_attn=%s gqa_balanced_split=%s attn_t1_gqa=%s df2_attn_gqa=%s sg8_verify=%s gate_up_sg8=%s(req=%s,tg_mem=%zu,max_thr=%zu) prefill_gemm=%s kv_only_prefill=%s prefix_blit_coalesce=%s gpu_df2_verify=%s resident_bf16=%s int4_fast=%s verify_v2=%s df2_fusion=%s packed_unpack=%s qkvg_fused_red=%s splitk_norm=%s tap_norm=%s nvfp4_fast_alu=%s int4_subnorm=%s norm_2bar=%s fast_argmax=%s trace=%d prefix_snaps=%s optional=[%s]\n",
                 precompiled,
                 mg_opt_profile_name(impl_->opt_profile_effective),
                 mg_opt_profile_name(impl_->opt_profile_req),
@@ -5530,9 +5679,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 impl_->qkvg_fused_reduce_enabled ? "on" : "off",
                 impl_->splitk_norm_fusion_enabled ? "on" : "off",
                 impl_->tap_norm_fusion_enabled ? "on" : "off",
-                mg_nvfp4_fast_alu_mode_name(impl_->nvfp4_alu_v2_enabled ? 2 : (impl_->nvfp4_fast_alu_enabled ? 1 : 0)),
+                mg_nvfp4_fast_alu_mode_name(impl_->nvfp4_fast_alu_eff_mode()),
                 impl_->int4_subnorm_alu_enabled ? "on" : "off",
                 impl_->norm_2bar_enabled ? "on" : "off",
+                impl_->fast_argmax_enabled ? "on" : "off",
                 impl_->trace_dispatch ? 1 : 0, psnaps_str.c_str(), opt_summary.c_str());
     }
 
@@ -5607,6 +5757,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->d_mlp_up = impl_->alloc_private(max_T * (size_t)I * 2u);
     impl_->d_mlp_act = impl_->alloc_private(max_T * (size_t)I * 2u);
     impl_->d_logits_f32 = impl_->alloc_shared(max_L * (size_t)cfg.vocab_size * sizeof(float));
+    {
+        const size_t tiles_v = ((size_t)cfg.vocab_size + 31u) / 32u;
+        const size_t per_row = std::max<size_t>(16384u, tiles_v);
+        impl_->d_argmax_cap_elems = std::max<size_t>(16u, max_L) * per_row;
+        impl_->d_argmax_vals = impl_->alloc_private(impl_->d_argmax_cap_elems * sizeof(float));
+        impl_->d_argmax_idxs = impl_->alloc_private(impl_->d_argmax_cap_elems * sizeof(int32_t));
+    }
     if (impl_->attn_split_kv_mode != 0 &&
         ((impl_->p_attn_d_splitkv != nil && impl_->p_attn_d_reduce != nil) ||
          (impl_->gqa_attn_mode != 0 && impl_->metal4_lib &&
@@ -6303,6 +6460,10 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
 
 int MuseGlimmerModel::dspark_kv_cap() const {
     return impl_->df2_loaded ? impl_->df2_kv_cap : 0;
+}
+
+void MuseGlimmerModel::set_inflight_hook(std::function<void()> fn) {
+    impl_->inflight_hook = std::move(fn);
 }
 
 void MuseGlimmerModel::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
@@ -7314,8 +7475,19 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
 
         [enc endEncoding];
         [cb commit];
+        std::function<void()> hook = std::move(impl_->inflight_hook);
+        impl_->inflight_hook = nullptr;
+        std::exception_ptr hook_ep;
+        if (hook) {
+            try {
+                hook();
+            } catch (...) {
+                hook_ep = std::current_exception();
+            }
+        }
         [cb waitUntilCompleted];
         impl_->record_cb_completed(cb);
+        if (hook_ep) std::rethrow_exception(hook_ep);
         if (cb.status != MTLCommandBufferStatusCompleted) {
             throw std::runtime_error(std::string("Metal chained draft+verify command buffer failed: ") +
                                      (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
@@ -8617,14 +8789,16 @@ void run_prepack_gate_up_probe(MuseGlimmerModel& m, uint32_t M, uint32_t I, uint
 
 void run_nvfp4_fast_alu_lut_probe(MuseGlimmerModel& m, bool fast_alu,
                                    uint32_t out_e2m1_bits[16], uint32_t out_e4m3_bits[256],
-                                   bool alu_v2 = false) {
+                                   bool alu_v2 = false, bool alu_v3 = false) {
     auto* impl = MgTestAccess::impl(m);
     @autoreleasepool {
         MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
         bool b5 = fast_alu;
         bool b7 = fast_alu && alu_v2;
+        bool b9 = fast_alu && !alu_v2 && alu_v3;
         [cv setConstantValue:&b5 type:MTLDataTypeBool atIndex:5];
         [cv setConstantValue:&b7 type:MTLDataTypeBool atIndex:7];
+        [cv setConstantValue:&b9 type:MTLDataTypeBool atIndex:9];
         NSError* err = nil;
         id<MTLFunction> fn = [impl->lib newFunctionWithName:@"mg_test_nvfp4_fast_alu_lut_parity"
                                              constantValues:cv
@@ -8693,7 +8867,12 @@ bool fill_df2_aux_taps_sentinel(MuseGlimmerModel& m, uint16_t bf16_val) {
 
 void run_nvfp4_fast_alu_v2_lut_probe(MuseGlimmerModel& m,
                                      uint32_t out_e2m1_bits[16], uint32_t out_e4m3_bits[256]) {
-    run_nvfp4_fast_alu_lut_probe(m, true, out_e2m1_bits, out_e4m3_bits, true);
+    run_nvfp4_fast_alu_lut_probe(m, true, out_e2m1_bits, out_e4m3_bits, true, false);
+}
+
+void run_nvfp4_fast_alu_v3_lut_probe(MuseGlimmerModel& m,
+                                     uint32_t out_e2m1_bits[16], uint32_t out_e4m3_bits[256]) {
+    run_nvfp4_fast_alu_lut_probe(m, true, out_e2m1_bits, out_e4m3_bits, false, true);
 }
 
 uint32_t get_df2_aux_stride_test(const MuseGlimmerModel& m) {
@@ -9119,7 +9298,278 @@ void MuseGlimmerModel::run_prepack_microbench(const std::string& out_json_path) 
             }
         }
     }
-    jf << "]}\n";
+    jf << "]";
+
+    // 3) Wave 8 E42: LM-Head + Argmax microbenchmark (M in {1,4,7,8,9,16})
+    const uint32_t V = (uint32_t)cfg.vocab_size;
+    id<MTLBuffer> bX16 = impl->alloc_shared(16u * (size_t)D * 2u);
+    {
+        uint16_t* xp = static_cast<uint16_t*>(bX16.contents);
+        uint32_t rng = 0x13572468u;
+        for (size_t i = 0; i < 16u * (size_t)D; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            float f = ((float)((int32_t)(rng >> 16) - 32768)) / 65536.0f;
+            uint32_t u; std::memcpy(&u, &f, 4);
+            xp[i] = (uint16_t)(u >> 16);
+        }
+    }
+    struct StratRec { std::string key; double gpu_ms; double wall_ms; };
+    std::vector<StratRec> strat_recs;
+
+    jf << ",\"lm_head_argmax_microbench\":[";
+    bool first_lm = true;
+    const bool lm_i4 = impl->lm_head.is_int4;
+    for (uint32_t M : {1u, 4u, 7u, 8u, 9u, 16u}) {
+        if ((size_t)M > std::max<size_t>(16u, (size_t)max_slots)) continue;
+        std::vector<int32_t> ref_ids((size_t)M, -1);
+        auto run_lm_variant = [&](const char* variant, int mode_kind) {
+            id<MTLComputePipelineState> fp = nil;
+            const uint32_t num_tiles = (V + 31u) / 32u;
+            if (mode_kind == 2) {
+                if (impl->p_argmax_split == nil || impl->p_argmax_pairs == nil || V < 64u ||
+                    (size_t)M * 64u > impl->d_argmax_cap_elems) return;
+            } else if (mode_kind == 3 || mode_kind == 4) {
+                if (M < 4u || M > 8u || impl->p_argmax_pairs == nil) return;
+                fp = (mode_kind == 3)
+                    ? (lm_i4 ? impl->int4_psos.p_lm_sg8_argmax : impl->p_lm_sg8_argmax)
+                    : (lm_i4 ? impl->int4_psos.p_lm_v2_sg8_argmax : impl->p_lm_v2_sg8_argmax);
+                if (fp == nil || (size_t)M * (size_t)num_tiles > impl->d_argmax_cap_elems) return;
+            }
+            std::vector<double> gs, ws;
+            bool parity_ok = true;
+            for (int r = 0; r < 13; ++r) {
+                @autoreleasepool {
+                    auto tw0 = std::chrono::steady_clock::now();
+                    id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    if (mode_kind == 0) {
+                        impl->encode_lm_head_buf(enc, bX16, impl->d_logits_f32, M, cfg);
+                    } else if (mode_kind == 1) {
+                        impl->encode_lm_head_buf(enc, bX16, impl->d_logits_f32, M, cfg);
+                        impl->encode_argmax(enc, M, V);
+                    } else if (mode_kind == 2) {
+                        const uint32_t splits = 64u;
+                        impl->encode_lm_head_buf(enc, bX16, impl->d_logits_f32, M, cfg);
+                        MgArgmaxSplitParams ap{M, V, splits, 0u};
+                        [enc setComputePipelineState:impl->p_argmax_split];
+                        [enc setBuffer:impl->d_logits_f32 offset:0 atIndex:0];
+                        [enc setBuffer:impl->d_argmax_vals offset:0 atIndex:1];
+                        [enc setBuffer:impl->d_argmax_idxs offset:0 atIndex:2];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(splits, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [enc setComputePipelineState:impl->p_argmax_pairs];
+                        [enc setBuffer:impl->d_argmax_vals offset:0 atIndex:0];
+                        [enc setBuffer:impl->d_argmax_idxs offset:0 atIndex:1];
+                        [enc setBuffer:impl->d_out_ids offset:0 atIndex:2];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    } else if (mode_kind == 3 || mode_kind == 4) {
+                        MgLmHeadParams lp{M, V, D, impl->lm_head.gscale, cfg.output_multiplier, impl->logit_softcap};
+                        [enc setComputePipelineState:fp];
+                        [enc setBuffer:bX16 offset:0 atIndex:0];
+                        [enc setBuffer:impl->lm_head.fp4 offset:0 atIndex:1];
+                        [enc setBuffer:impl->lm_head.sc offset:0 atIndex:2];
+                        [enc setBuffer:impl->d_argmax_vals offset:0 atIndex:3];
+                        [enc setBuffer:impl->d_argmax_idxs offset:0 atIndex:4];
+                        [enc setBytes:&lp length:sizeof(lp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        MgArgmaxSplitParams ap{M, V, num_tiles, 0u};
+                        [enc setComputePipelineState:impl->p_argmax_pairs];
+                        [enc setBuffer:impl->d_argmax_vals offset:0 atIndex:0];
+                        [enc setBuffer:impl->d_argmax_idxs offset:0 atIndex:1];
+                        [enc setBuffer:impl->d_out_ids offset:0 atIndex:2];
+                        [enc setBytes:&ap length:sizeof(ap) atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    }
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (cb.status != MTLCommandBufferStatusCompleted) {
+                        throw std::runtime_error(std::string("LM-head argmax microbench failed: ") + variant);
+                    }
+                    auto tw1 = std::chrono::steady_clock::now();
+                    if (r == 0 && mode_kind == 1) {
+                        std::memcpy(ref_ids.data(), impl->d_out_ids.contents, (size_t)M * sizeof(int32_t));
+                    } else if (r == 0 && mode_kind >= 2) {
+                        const int32_t* got = static_cast<const int32_t*>(impl->d_out_ids.contents);
+                        for (uint32_t i = 0; i < M; ++i) {
+                            if (got[i] != ref_ids[i]) parity_ok = false;
+                        }
+                    }
+                    if (r >= 3) {
+                        gs.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e3);
+                        ws.push_back(std::chrono::duration<double, std::milli>(tw1 - tw0).count());
+                    }
+                }
+            }
+            const double gm = median_of(gs);
+            const double wm = median_of(ws);
+            if (!first_lm) jf << ',';
+            first_lm = false;
+            jf << "{\"M\":" << M << ",\"variant\":\"" << variant << "\""
+               << ",\"gpu_ms_median\":" << gm << ",\"wall_ms_median\":" << wm
+               << ",\"parity_ok\":" << (parity_ok ? "true" : "false") << "}";
+            if (mode_kind >= 1 && (M == 1u || M == 4u || M == 7u || M == 8u)) {
+                strat_recs.push_back({std::string("T_lm_") + variant + "_M" + std::to_string(M), gm, wm});
+            }
+        };
+        run_lm_variant("lm_only", 0);
+        run_lm_variant("legacy_argmax", 1);
+        run_lm_variant("split64_argmax", 2);
+        run_lm_variant("fused_sg8_argmax", 3);
+        run_lm_variant("fused_v2_sg8_argmax", 4);
+    }
+    jf << "]";
+
+    // 4) Wave 8 E42: T_verify(L) curve at start_pos in {256, 2048}
+    const int vocab_i = std::max(2, cfg.vocab_size);
+    const int max_kv_fill = std::min(2048, std::max(256, max_seq_len - 32));
+    std::vector<int32_t> syn_toks((size_t)max_kv_fill);
+    for (int i = 0; i < max_kv_fill; ++i) syn_toks[(size_t)i] = (1000 + i % 5000) % vocab_i;
+    int filled_pos = 0;
+    while (filled_pos < max_kv_fill) {
+        int ch = std::min(std::max(1, max_batch_tokens), max_kv_fill - filled_pos);
+        impl->flush_pending_df2_commit();
+        std::memcpy(impl->d_tokens.contents, syn_toks.data() + filled_pos, (size_t)ch * sizeof(int32_t));
+        impl->run_forward_single_slot(cfg, (uint32_t)ch, (uint32_t)filled_pos, 0u, MgOutputNeed::KvOnly, false, 0u);
+        filled_pos += ch;
+    }
+
+    jf << ",\"verify_cost_curve\":[";
+    bool first_vc = true;
+    const std::vector<int> vc_positions = (max_kv_fill >= 2048) ? std::vector<int>{256, 2048} : std::vector<int>{256};
+    std::vector<int32_t> vin16(16, 1000 % vocab_i), vout16(16, 0);
+    std::vector<std::pair<std::string, std::vector<std::pair<int, double>>>> strat_bands;
+    for (int sp : vc_positions) {
+        if (sp + 16 >= max_seq_len) continue;
+        std::string band = (sp < 1024) ? "<1k" : ((sp < 4096) ? "1k-4k" : ((sp < 12288) ? "4k-12k" : ">=12k"));
+        std::vector<std::pair<int, double>> L_ms;
+        for (int L : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16}) {
+            if (L > std::max(max_slots, 16)) continue;
+            for (int i = 0; i < L; ++i) vin16[(size_t)i] = (1234 + i * 7) % vocab_i;
+            std::vector<double> gs, ws;
+            for (int r = 0; r < 10; ++r) {
+                impl->flush_pending_df2_commit();
+                impl->gpu_cb_ms = 0.0;
+                auto tw0 = std::chrono::steady_clock::now();
+                forward_verify_greedy(vin16.data(), L, sp, vout16.data(), 0);
+                auto tw1 = std::chrono::steady_clock::now();
+                if (r >= 2) {
+                    gs.push_back(impl->gpu_cb_ms);
+                    ws.push_back(std::chrono::duration<double, std::milli>(tw1 - tw0).count());
+                }
+            }
+            const double gm = median_of(gs);
+            const double wm = median_of(ws);
+            if (!first_vc) jf << ',';
+            first_vc = false;
+            jf << "{\"start_pos\":" << sp << ",\"L\":" << L
+               << ",\"gpu_cb_ms_median\":" << gm
+               << ",\"wall_ms_median\":" << wm
+               << ",\"ms_per_tok\":" << (gm / (double)L) << "}";
+            strat_recs.push_back({std::string("T_verify_L") + std::to_string(L) + "_pos" + std::to_string(sp), gm, wm});
+            L_ms.push_back({L, wm});
+        }
+        if (!L_ms.empty()) strat_bands.push_back({band, std::move(L_ms)});
+    }
+    jf << "]";
+
+    // 5) Wave 8 E42: DF2 round breakdown for k in {1,2,3,5,7}
+    jf << ",\"df2_round_breakdown\":[";
+    bool first_df = true;
+    if (impl->df2_loaded && max_kv_fill >= 256 && impl->p_df2_select_top16 != nil) {
+        commit_dspark_context(256, 0, 0, 0);
+        std::vector<int32_t> dr_ids(16, 0), vo_ids(16, 0);
+        for (int k : {1, 2, 3, 5, 7}) {
+            if (k >= impl->df2_block || (k + 1) > std::max(max_slots, 16)) continue;
+            std::vector<double> dgs, cgs, cws;
+            for (int r = 0; r < 10; ++r) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [impl->queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    const int nd = impl->encode_df2_draft_to_topk(enc, cfg, syn_toks[255], 256, k, 0);
+                    MgDf2SelectParams sp{(uint32_t)nd, (uint32_t)impl->df2_sel_rank,
+                                         (uint32_t)cfg.vocab_size, syn_toks[255], 1u};
+                    [enc setComputePipelineState:impl->p_df2_select_top16];
+                    [enc setBuffer:impl->df2_top_v offset:0 atIndex:0];
+                    [enc setBuffer:impl->df2_top_i offset:0 atIndex:1];
+                    [enc setBuffer:impl->df2_h_sel offset:0 atIndex:2];
+                    [enc setBuffer:impl->df2_sel_pred_cb offset:0 atIndex:3];
+                    [enc setBuffer:impl->df2_sel_succ_cb offset:0 atIndex:4];
+                    [enc setBuffer:impl->df2_sel_drafts offset:0 atIndex:5];
+                    [enc setBuffer:impl->d_tokens offset:0 atIndex:6];
+                    [enc setBuffer:impl->df2_sel_pre_conf offset:0 atIndex:7];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (r >= 2 && cb.GPUEndTime > cb.GPUStartTime) {
+                        dgs.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1e3);
+                    }
+                }
+            }
+            if (impl->gpu_df2_verify_mode == MgGpuDf2VerifyMode::Chained) {
+                for (int r = 0; r < 10; ++r) {
+                    impl->gpu_cb_ms = 0.0;
+                    auto tw0 = std::chrono::steady_clock::now();
+                    bool ok_c = draft_and_verify_greedy_round(syn_toks[255], 256, k, dr_ids.data(), vo_ids.data(), 0);
+                    auto tw1 = std::chrono::steady_clock::now();
+                    if (ok_c && r >= 2) {
+                        cgs.push_back(impl->gpu_cb_ms);
+                        cws.push_back(std::chrono::duration<double, std::milli>(tw1 - tw0).count());
+                    }
+                }
+            }
+            const double dgm = median_of(dgs);
+            const double cgm = median_of(cgs);
+            const double cwm = median_of(cws);
+            if (!first_df) jf << ',';
+            first_df = false;
+            jf << "{\"k\":" << k
+               << ",\"df2_draft_gpu_ms_median\":" << dgm
+               << ",\"chained_round_gpu_ms_median\":" << cgm
+               << ",\"chained_round_wall_ms_median\":" << cwm << "}";
+            strat_recs.push_back({std::string("T_df2_draft_k") + std::to_string(k), dgm, dgm});
+            if (!cgs.empty()) {
+                strat_recs.push_back({std::string("T_chained_k") + std::to_string(k), cgm, cwm});
+            }
+        }
+    }
+    jf << "]";
+
+    jf << ",\"micro_summary\":{";
+    for (size_t i = 0; i < strat_recs.size(); ++i) {
+        if (i) jf << ',';
+        jf << "\"" << strat_recs[i].key << "\":{\"gpu_ms\":" << strat_recs[i].gpu_ms
+           << ",\"wall_ms\":" << strat_recs[i].wall_ms << "}";
+    }
+    jf << "}";
+
+    const std::string qname = impl->quant_format_name();
+    const std::string lname = (impl->prepack_eff == MgPrepackMode::Off)
+        ? std::string("row_major")
+        : std::string(mg_prepack_mode_name(impl->prepack_eff));
+    jf << ",\"stratified\":{";
+    bool first_st = true;
+    auto emit_strat_entry = [&](const std::string& sk, const std::vector<std::pair<int, double>>& L_ms) {
+        if (!first_st) jf << ',';
+        first_st = false;
+        jf << "\"" << sk << "\":{";
+        for (size_t j = 0; j < L_ms.size(); ++j) {
+            if (j) jf << ',';
+            jf << "\"" << L_ms[j].first << "\":" << L_ms[j].second;
+        }
+        jf << "}";
+    };
+    for (const auto& [band, L_ms] : strat_bands) {
+        emit_strat_entry(qname + "|" + lname + "|" + band, L_ms);
+        emit_strat_entry(qname + "|default|" + band, L_ms);
+    }
+    if (!strat_bands.empty()) {
+        emit_strat_entry(qname + "|default|default", strat_bands[0].second);
+    }
+    jf << "}}\n";
     jf.flush();
     fprintf(stderr, "[warpgrid] Prepack microbench written to %s\n", out_json_path.c_str());
 }

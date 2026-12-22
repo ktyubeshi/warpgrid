@@ -156,6 +156,32 @@ class TestMgWave5Bench(unittest.TestCase):
         self.assertFalse(s2["eligible"])
         self.assertTrue(any("model_fingerprint" in r for r in v2[0]["reasons"]))
 
+    def test_wave8_p3_nvfp4_v2_v3_and_fast_argmax_counter_checks(self):
+        cases = [{"case_id": "c1", "bench_tokens": 256}]
+        specs = [
+            ("v2_zero_with_common_nonzero", "nvfp4", "off", "v2",
+             {"light_nvfp4_fast_alu_decode_calls": 52, "light_nvfp4_alu_v2_decode_calls": 0}),
+            ("v3_zero_with_common_nonzero", "nvfp4", "off", "v3",
+             {"light_nvfp4_fast_alu_decode_calls": 52, "light_nvfp4_alu_v3_decode_calls": 0}),
+            ("v3_from_v1_zero", "nvfp4", "v1", "v3",
+             {"light_nvfp4_fast_alu_decode_calls": 52, "light_nvfp4_alu_v3_decode_calls": 0}),
+            ("fast_argmax_zero", "int4", "off", "on",
+             {"light_fast_argmax_decode_calls": 0}),
+        ]
+        for name, quant, va, vb, db_extra in specs:
+            with self.subTest(name=name):
+                invs, rows = _make_pair(quant=quant, b_counter=52)
+                key = "fast_argmax" if name == "fast_argmax_zero" else "nvfp4_fast_alu"
+                rows[0]["flags"][key] = va
+                rows[3]["flags"][key] = vb
+                rows[5].update(db_extra)
+                summary, verdicts = wb.evaluate_ab_run(
+                    mode="off", cases_meta=cases, invocations=invs, rows=rows, bootstrap_iters=100,
+                )
+                self.assertFalse(summary["eligible"], f"{name} unexpectedly eligible")
+                self.assertTrue(any("auto_required_counter_zero" in r for r in verdicts[0]["reasons"]),
+                                f"{name} reasons={verdicts[0]['reasons']}")
+
 
 if __name__ == "__main__":
     unittest.main()
