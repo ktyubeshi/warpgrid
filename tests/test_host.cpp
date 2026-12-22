@@ -29068,6 +29068,18 @@ int main(int argc, char** argv) {
         rc.reset_prompt(prompt);
         auto ds = rc.select_round(4, 100, 100, 8, stop11);
         EXPECT_TRUE(!ds.use_cpu_verify);
+        ink::MgW8Candidate probe;
+        probe.primary_source = ink::MgW8PrimarySource::Suffix;
+        probe.origin = ink::MgMatchOrigin::Prompt;
+        probe.verify_w = 16;
+        probe.match_len = 16;
+        EXPECT_EQ(ink::mg_w8_cost_width(probe, 512, false), 0);
+        EXPECT_EQ(ink::mg_w8_cost_width(probe, 2049, true), 0);
+        EXPECT_EQ(ink::mg_w8_cost_width(probe, 512, true), 16);
+        probe.match_len = 4;
+        EXPECT_EQ(ink::mg_w8_cost_width(probe, 512, true), 0);
+        probe.from_cursor = true;
+        EXPECT_EQ(ink::mg_w8_cost_width(probe, 512, true), 16);
         std::vector<int32_t> long_prompt = {1, 2, 3, 4};
         for (int i = 0; i < 80; ++i) long_prompt.push_back(100 + i);
         long_prompt.insert(long_prompt.end(), {1, 2, 3});

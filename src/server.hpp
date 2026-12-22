@@ -352,7 +352,12 @@ class OpenAIServer : public HttpServerBase {
                 MgSuffixConfig scfg;
                 scfg.upstream_compat = true;
                 scfg.max_width = w8_res_s.max_w;
-                (void)w8_route_s.init(w8_res_s.effective, w8_res_s.max_w, MgDynamicEngramConfig{}, scfg);
+                bool calibrated = false;
+                if constexpr (requires { model_.target_verify_capacity; model_.startup_diagnostics(); }) {
+                    if (w8_res_s.effective == MgW8RouteMode::Cost)
+                        calibrated = mg_w8_calibrated(model_.startup_diagnostics(), model_.draft_k);
+                }
+                (void)w8_route_s.init(w8_res_s.effective, w8_res_s.max_w, MgDynamicEngramConfig{}, scfg, calibrated);
             }
         }
         (void)eff_mg_spec_policy;

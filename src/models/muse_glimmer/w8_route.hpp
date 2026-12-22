@@ -25,6 +25,8 @@ enum class MgW8RouteMode : uint8_t {
     Shadow = 1,
     Suffix = 2,
     Hybrid = 3,
+    Engram = 4,
+    Cost = 5,
 };
 
 inline const char* mg_w8_route_mode_name(MgW8RouteMode m) {
@@ -32,6 +34,8 @@ inline const char* mg_w8_route_mode_name(MgW8RouteMode m) {
         case MgW8RouteMode::Off: return "off";
         case MgW8RouteMode::Shadow: return "shadow";
         case MgW8RouteMode::Suffix: return "suffix";
+        case MgW8RouteMode::Cost: return "cost";
+        case MgW8RouteMode::Engram: return "engram";
         case MgW8RouteMode::Hybrid: return "hybrid";
     }
     return "off";
@@ -74,6 +78,8 @@ inline MgW8EnvParse parse_mg_w8_route_env(const char* raw) {
     if (s == "0" || s == "off") r.mode = MgW8RouteMode::Off;
     else if (s == "shadow") r.mode = MgW8RouteMode::Shadow;
     else if (s == "suffix") r.mode = MgW8RouteMode::Suffix;
+    else if (s == "cost") r.mode = MgW8RouteMode::Cost;
+    else if (s == "engram") r.mode = MgW8RouteMode::Engram;
     else if (s == "hybrid") r.mode = MgW8RouteMode::Hybrid;
     else {
         r.mode = MgW8RouteMode::Off;
@@ -197,13 +203,45 @@ inline int mg_w8_select_bucket_width(int unpadded_cont_len, int max_w, int model
     return 0;
 }
 
+// E46 pilot calibration, M3 Ultra INT4, k=7, short verbatim code copy.
+// Rows are repeated timing observations, not independent prompt families.
+// Measured wall time already includes exposed lookup, update and commit.
+struct MgW8Cost {
+    int samples;
+    double emitted, ms;
+    double rate() const { return samples >= 30 && ms > 0 ? emitted / ms : 0; }
+};
+
+template<class Diagnostics>
+inline bool mg_w8_calibrated(const Diagnostics& d, int draft_k) {
+    return draft_k == 7 && d.quant_format == "int4" && d.opt_profile == "m3_ultra" &&
+           d.resident_bf16 == "off" && d.prepack_eff == "off" && d.gpu_df2_verify == "chained";
+}
+
+inline int mg_w8_cost_width(const MgW8Candidate& c, int64_t pos, bool calibrated) {
+    if (!calibrated || pos > 2048 || c.primary_source != MgW8PrimarySource::Suffix ||
+        c.origin != MgMatchOrigin::Prompt || (!c.from_cursor && c.match_len < 16)) return 0;
+    const MgW8Cost df2{70, 7.286, 45.327};
+    double best = df2.rate() * 1.03;
+    int width = 0;
+    for (auto [w, cost] : std::array<std::pair<int, MgW8Cost>, 3>{{
+             {16, {42, 15.0, 59.499}}, {32, {35, 27.714, 114.995}}, {64, {44, 48.5, 187.823}}}}) {
+        if (w <= c.verify_w && cost.rate() > best) {
+            best = cost.rate();
+            width = w;
+        }
+    }
+    return width;
+}
+
 class MgW8RouteController {
 public:
     MgW8RouteController() = default;
 
     bool init(MgW8RouteMode mode, int max_w,
               const MgDynamicEngramConfig& engram_cfg = MgDynamicEngramConfig{},
-              const MgSuffixConfig& suffix_cfg = MgSuffixConfig{}) {
+              const MgSuffixConfig& suffix_cfg = MgSuffixConfig{}, bool calibrated = false) {
+        calibrated_ = calibrated;
         mode_ = mode;
         max_w_ = std::clamp(max_w, 4, kMgW8MaxVerifyWidth);
         stats_ = MgW8RouteStats{};
@@ -212,7 +250,7 @@ public:
         MgSuffixConfig sc = suffix_cfg;
         sc.max_width = max_w_;
         suffix_.configure(sc);
-        if (mode_ == MgW8RouteMode::Shadow || mode_ == MgW8RouteMode::Hybrid) {
+        if (mode_ == MgW8RouteMode::Shadow || mode_ == MgW8RouteMode::Hybrid || mode_ == MgW8RouteMode::Engram) {
             MgDynamicEngramConfig ec = engram_cfg;
             ec.max_k = std::min(std::max(1, max_w_ - 1), kMgLookupMaxCandidate);
             if (!engram_.init(ec)) {
@@ -237,7 +275,7 @@ public:
         stats_ = MgW8RouteStats{};
         if (!active()) return;
         suffix_.reset(prompt_ids);
-        if (engram_.initialized()) {
+        if (engram_.initialized() && mode_ != MgW8RouteMode::Suffix && mode_ != MgW8RouteMode::Cost) {
             engram_.build_from_prompt(prompt_ids.data(), static_cast<int>(prompt_ids.size()));
         }
     }
@@ -286,7 +324,8 @@ public:
             cands.push_back(nc);
         };
 
-        MgSuffixProposal sp = suffix_.peek_before_anchor(anchor_tok, eff_max_w);
+        MgSuffixProposal sp;
+        if (mode_ != MgW8RouteMode::Engram) sp = suffix_.peek_before_anchor(anchor_tok, eff_max_w);
         if (sp.has_draft()) {
             dec.shadow_suffix_hit = true;
             dec.shadow_suffix_len = static_cast<int>(sp.draft_tokens.size());
@@ -308,7 +347,7 @@ public:
             if (c.verify_w >= 4) push_or_merge(c);
         }
 
-        if (engram_.initialized() && (mode_ == MgW8RouteMode::Shadow || mode_ == MgW8RouteMode::Hybrid)) {
+        if (engram_.initialized() && (mode_ == MgW8RouteMode::Shadow || mode_ == MgW8RouteMode::Hybrid || mode_ == MgW8RouteMode::Engram)) {
             std::array<MgLookupProposal, kMgEngramMaxConts> eps{};
             const int eng_k = std::min(eff_max_d, kMgLookupMaxCandidate);
             const int ne = engram_.lookup_top3(anchor_tok, eng_k, eps.data(), kMgEngramMaxConts, /*skip_cooldown=*/true);
@@ -317,7 +356,7 @@ public:
                 dec.shadow_engram_len = eps[0].len;
                 dec.shadow_engram_match_n = eps[0].matched_n;
             }
-            if (mode_ == MgW8RouteMode::Hybrid) {
+            if (mode_ == MgW8RouteMode::Hybrid || mode_ == MgW8RouteMode::Engram) {
                 for (int i = 0; i < ne; ++i) {
                     const auto& ep = eps[static_cast<size_t>(i)];
                     if (!ep.hit || ep.len < 3) continue;
@@ -357,7 +396,10 @@ public:
             return a.stable_rank < b.stable_rank;
         });
 
-        const auto& best = cands[0];
+        auto& best = cands[0];
+        if (mode_ == MgW8RouteMode::Cost) {
+            best.verify_w = mg_w8_cost_width(best, history_size(), calibrated_);
+        }
         if (best.verify_w < 4) return dec;
         dec.use_cpu_verify = true;
         dec.verify_w = best.verify_w;
@@ -424,7 +466,7 @@ public:
             suffix_.tick_dflash_round();
         }
 
-        if (engram_.initialized()) {
+        if (engram_.initialized() && mode_ != MgW8RouteMode::Suffix && mode_ != MgW8RouteMode::Cost) {
             if (dec.use_cpu_verify && dec.cand.primary_source == MgW8PrimarySource::Engram) {
                 engram_.record_outcome(dec.cand.engram_prop, accepted_m, pos_after_commit);
             }
@@ -441,6 +483,7 @@ private:
     MgW8RouteMode mode_ = MgW8RouteMode::Off;
     int max_w_ = 8;
     bool initialized_ = false;
+    bool calibrated_ = false;
     MgSuffixDrafter suffix_;
     MgDynamicEngramIndex engram_;
     MgW8RouteStats stats_;

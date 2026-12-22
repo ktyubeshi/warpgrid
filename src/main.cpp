@@ -3531,7 +3531,9 @@ int main(int argc, char** argv) {
                         ink::MgSuffixConfig scfg;
                         scfg.upstream_compat = true;
                         scfg.max_width = w8_res.max_w;
-                        if (!w8_route.init(w8_res.effective, w8_res.max_w, engram_cfg, scfg)) {
+                        if (!w8_route.init(w8_res.effective, w8_res.max_w, engram_cfg, scfg,
+                                           w8_res.effective == ink::MgW8RouteMode::Cost &&
+                                           ink::mg_w8_calibrated(mgmodel.startup_diagnostics(), eff_cfg_k))) {
                             w8_eff_str = "off";
                             w8_reason_str = "w8_init_failed";
                         }
