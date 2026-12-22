@@ -29,6 +29,11 @@ count above half the pool.
 An extra split and snapshot copy can increase the current request's
 latency. Repeated changes to exactly the same line cannot use the
 additional state after that line. Earlier snapshots can still be evicted.
+On M3 Ultra with the INT4 pair and only eight snapshots, returning to the
+original 3102-token prompt after six cumulative edits restored 512 tokens
+with rolling versus 3072 with adaptive. Prefer adaptive for a small pool
+if returning to old versions is common. Check the startup snapshot count
+and include returns in any latency comparison.
 
 ## Reproduce on M3 Ultra
 
