@@ -26,14 +26,25 @@ def prepare(plain, trial, rows):
     require(digest(truth) == trial["output_sha256"], "corrupt shadow truth")
     index = next((i for i, (a, b) in enumerate(zip(generated, truth)) if a != b), None)
     require(index is not None and index > 0, "no differing token with a shared anchor")
-    spec, = [r for r in rows if r["type"] == "tree_shadow" and
-             r["offset"] == index]
-    pos = len(prompt)+index-1
-    require(spec["pos"] == pos and spec["anchor"] == generated[index-1], "incorrect prefix")
+    offset = 1
+    for i, actual in enumerate(r for r in rows if r["type"] == "spec_round"):
+        require(actual["round_idx"] == i and actual["emitted"] > 0, "round order")
+        if index < offset + actual["emitted"]:
+            break
+        offset += actual["emitted"]
+    else:
+        raise ValueError("no round covers divergence")
+    spec, = [r for r in rows if r["type"] == "tree_shadow" and r["round_idx"] == i]
+    pos = len(prompt)+offset-1
+    require(spec["pos"] == pos and spec["offset"] == offset and
+            spec["anchor"] == generated[offset-1], "incorrect prefix")
     drafts = spec["drafts"]
+    row = index-offset
+    require(row <= len(drafts) and len(drafts) == actual["verify_k"]
+            and drafts[:row] == generated[offset:index], "different accepted path")
     require(1 <= len(drafts) <= 7, "unsupported width")
     require(all(type(t) is int and 0 <= t < 2**31 for t in drafts), "invalid draft")
-    return (len(prompt), pos, 1+len(drafts)), prompt + generated[:index] + drafts
+    return (len(prompt), pos, 1+len(drafts), row), prompt + generated[:offset] + drafts
 
 
 def main():

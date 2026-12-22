@@ -15,17 +15,18 @@ struct Snapshot {
 
 static std::vector<Snapshot>* capture;
 static id<MTLComputePipelineState> copy_bf16;
+static size_t capture_row;
 
 static void parity_capture(id<MTLComputeCommandEncoder> enc, int layer, const char* stage,
                            id<MTLBuffer> buffer, uint32_t count) {
     if (!capture) return;
     const size_t bytes = count * sizeof(uint16_t);
-    if (!count || count % 4 || buffer.length < bytes) throw std::runtime_error("invalid row");
+    if (!count || count % 4 || buffer.length < bytes * (capture_row+1)) throw std::runtime_error("invalid row");
     id<MTLBuffer> dst = [buffer.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!dst) throw std::runtime_error("snapshot allocation");
     capture->push_back({layer, stage, dst});
     [enc setComputePipelineState:copy_bf16];
-    [enc setBuffer:buffer offset:0 atIndex:0];
+    [enc setBuffer:buffer offset:bytes * capture_row atIndex:0];
     [enc setBuffer:dst offset:0 atIndex:1];
     [enc setBytes:&count length:sizeof(count) atIndex:2];
     [enc dispatchThreadgroups:MTLSizeMake((count + 1023) / 1024, 1, 1)
@@ -96,15 +97,15 @@ static void explain(const auto& w, const Snapshot& norm, const Snapshot& a, cons
 
 static void probe(const char* path, const char* assistant) {
     ink::MuseGlimmerModel model;
-    model.draft_k = 7;
+    int prompt, pos, width, row;
+    if (!(std::cin >> prompt >> pos >> width >> row) || row < 0 || row >= width || prompt < 1 || prompt > pos ||
+        width < 2 || width > 8 || pos > 65536-width)
+        throw std::runtime_error("expected prompt length, anchor position width 2..8 and row");
+    model.draft_k = width - 1;
     model.dflash2_dir = assistant;
     model.load(path, 65536, 2048, 1);
     auto* impl = ink::MgTestAccess::impl(model);
     copy_bf16 = impl->p_copy_bf16;
-    int prompt, pos, width;
-    if (!(std::cin >> prompt >> pos >> width) || prompt < 1 || prompt > pos ||
-        width < 2 || width > 8 || pos > 65536-width)
-        throw std::runtime_error("expected prompt length, anchor position and width 2..8");
     std::vector<int32_t> tokens(pos + width);
     for (auto& t : tokens)
         if (!(std::cin >> t) || t < 0 || t >= model.cfg.vocab_size)
@@ -116,13 +117,15 @@ static void probe(const char* path, const char* assistant) {
     for (int pass = 0; pass < 2; ++pass) {
         model.reset_cache();
         model.forward_and_greedy(tokens.data(), prompt, 0);
-        for (int i = prompt; i < pos; ++i) model.forward_and_greedy(&tokens[i], 1, i);
+        const int start = pass ? pos : pos+row;
+        capture_row = pass ? row : 0;
+        for (int i = prompt; i < start; ++i) model.forward_and_greedy(&tokens[i], 1, i);
         int m = pass ? width : 1;
-        std::memcpy(impl->d_tokens.contents, tokens.data()+pos, m*sizeof(int32_t));
+        std::memcpy(impl->d_tokens.contents, tokens.data()+start, m*sizeof(int32_t));
         capture = &rows[pass];
-        impl->run_forward_single_slot(model.cfg, m, pos, 0, ink::MgOutputNeed::AllLogits, false);
+        impl->run_forward_single_slot(model.cfg, m, start, 0, ink::MgOutputNeed::AllLogits, false);
         capture = nullptr;
-        auto* data = static_cast<const float*>(impl->d_logits_f32.contents);
+        auto* data = static_cast<const float*>(impl->d_logits_f32.contents) + capture_row * model.cfg.vocab_size;
         logits[pass].assign(data, data+model.cfg.vocab_size);
     }
     if (rows[0].empty() || rows[0].size() != rows[1].size()) throw std::runtime_error("snapshot count");
