@@ -245,9 +245,28 @@ struct MgEnvParseResult {
     bool clamped = false;
 };
 
+// Opt-in for short target verification. Match the partition of each
+// single-row decode, including rounds crossing a split-count boundary.
+inline constexpr int kMgDecodeSplits = -2;
+
+inline uint32_t mg_decode_splits(uint32_t length) {
+    return length < 128u ? 1u : length < 256u ? 8u : length < 1024u ? 16u :
+           length < 4096u ? 32u : 64u;
+}
+
+inline uint32_t mg_decode_span(uint32_t pos, uint32_t rows, uint32_t window) {
+    auto splits = [window](uint32_t n) {
+        return mg_decode_splits(window ? std::min(window, n) : n);
+    };
+    uint32_t n = 0;
+    while (n < rows && splits(pos+n+1) == splits(pos+1)) ++n;
+    return n;
+}
+
 inline MgEnvParseResult muse_glimmer_parse_attn_split_kv_env(const char* ev) {
     MgEnvParseResult r{-1, true, false};
     if (!ev || ev[0] == '\0') return r;
+    if (std::strcmp(ev, "decode") == 0) return {kMgDecodeSplits, true, false};
     if (std::strcmp(ev, "auto") == 0) {
         r.mode = -1;
         return r;
@@ -480,7 +499,7 @@ struct MgAttnPlanInput {
     uint32_t kv_cap = 0u;
     bool metal4_lib = false;
     int gqa_mode = -1;       // -1=auto, 0=off, 1=on
-    int split_kv_mode = -1;  // -1=auto, 0=off (0/1/"off"), 2..64=explicit splits
+    int split_kv_mode = -1;  // -2=decode, -1=auto, 0=off (0/1/"off"), 2..64=explicit splits
     bool has_decode_splitkv = false;
     bool has_decode_reduce = false;
     bool has_qk_gqa = false;
@@ -512,6 +531,7 @@ inline MgAttnPlan muse_glimmer_resolve_attention_plan(const MgAttnPlanInput& in)
     plan.eff_kv = eff_kv;
     plan.n_kv_tiles = std::max(1u, n_kv_tiles);
 
+    const bool decode_splits = in.split_kv_mode == kMgDecodeSplits && in.T <= 8u;
     auto resolve_legacy = [&](MgAttnFallback initial_reason) {
         plan.fallback_reason = initial_reason;
         if (in.T >= kMgMaxAttnDecodeT && in.HD == 128u) {
@@ -536,10 +556,8 @@ inline MgAttnPlan muse_glimmer_resolve_attention_plan(const MgAttnPlanInput& in)
         }
         uint32_t auto_dec_sp = 1u;
         if (eff_kv >= 128u) {
-            if (in.T == 1u) {
-                auto_dec_sp = (eff_kv < 256u) ? 8u
-                            : (eff_kv < 1024u) ? 16u
-                            : (eff_kv < 4096u) ? 32u : 64u;
+            if (in.T == 1u || decode_splits) {
+                auto_dec_sp = mg_decode_splits(eff_kv);
             } else {
                 auto_dec_sp = (eff_kv < 400u) ? 8u
                             : (eff_kv < 4096u) ? 16u
@@ -591,7 +609,7 @@ inline MgAttnPlan muse_glimmer_resolve_attention_plan(const MgAttnPlanInput& in)
     };
 
     MgAttnFallback gqa_skip_reason = MgAttnFallback::None;
-    if (in.gqa_mode == 0) {
+    if (in.gqa_mode == 0 || (decode_splits && in.T > 1u)) {
         return resolve_legacy(MgAttnFallback::GqaDisabled);
     }
     if (!in.metal4_lib) {
@@ -730,7 +748,7 @@ inline MgAttnPlan muse_glimmer_resolve_attention_plan(const MgAttnPlanInput& in)
         sp = gqa_max_sp_mem;
         plan.fallback_reason = MgAttnFallback::ClampedByScratch;
     }
-    if (in.split_kv_mode == -1 && in.T <= 15u && sp < 2u) {
+    if (in.split_kv_mode < 0 && in.T <= 15u && sp < 2u) {
         return resolve_legacy(MgAttnFallback::BelowKvThreshold);
     }
     plan.splits_actual = std::max(1u, sp);

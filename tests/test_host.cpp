@@ -29131,6 +29131,40 @@ int main(int argc, char** argv) {
             EXPECT_TRUE(db.evictions() > 0u);
         }
     });
+    run_test("muse_glimmer_wave15_decode_splits", []() {
+        using namespace ink;
+        auto parsed = muse_glimmer_parse_attn_split_kv_env("decode");
+        EXPECT_TRUE(parsed.valid && parsed.mode == kMgDecodeSplits);
+        MgAttnPlanInput in;
+        in.Hq = 32; in.Hkv = 2; in.HD = 128; in.kv_cap = 8192;
+        in.metal4_lib = in.has_gqa_sram32 = in.has_gqa_reduce = true;
+        in.has_decode_splitkv = in.has_decode_reduce = true;
+        in.scratch_records_per_head = 1024;
+        for (uint32_t window : {0u, 2048u}) {
+            in.is_sliding = window != 0;
+            in.sliding_window = window;
+            for (uint32_t boundary : {128u, 256u, 1024u, 2048u, 4096u}) {
+                for (uint32_t w = 2; w <= 8; ++w) {
+                    for (uint32_t remaining = w, pos = boundary-2; remaining;) {
+                        const auto n = mg_decode_span(pos, remaining, window);
+                        EXPECT_TRUE(n > 0 && n <= remaining);
+                        if (!n) break;
+                        in.T = n; in.start_pos = pos; in.split_kv_mode = parsed.mode;
+                        const auto span = muse_glimmer_resolve_attention_plan(in);
+                        EXPECT_TRUE(span.kernel == MgAttnKernel::LegacyDecode);
+                        for (uint32_t j = 0; j < n; ++j) {
+                            in.T = 1; in.start_pos = pos+j; in.split_kv_mode = -1;
+                            EXPECT_EQ(span.splits_actual, muse_glimmer_resolve_attention_plan(in).splits_actual);
+                        }
+                        pos += n;
+                        remaining -= n;
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(mg_decode_span(254, 8, 0), 1u);
+        EXPECT_EQ(mg_decode_span(4094, 8, 2048), 8u);
+    });
     run_test("muse_glimmer_wave14_round_plan", []() {
         using namespace ink;
         ThinkingBudgetTracker t;

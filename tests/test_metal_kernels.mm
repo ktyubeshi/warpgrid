@@ -16613,6 +16613,30 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Wave 15. Cross a split-count boundary in one verification
+            // block. The sliding layer saturates while the full layer grows.
+            {
+                EnvGuard es("WARPGRID_MG_ATTN_SPLIT_KV", "decode");
+                ink::MuseGlimmerModel m;
+                m.enable_prefix_snapshots = false;
+                m.load(base.string(), 2560, 2048, 1);
+                EXPECT_TRUE(m.startup_diagnostics().attn_split_kv == "decode");
+                std::vector<int32_t> ids(1025);
+                for (size_t i = 0; i < ids.size(); ++i) ids[i] = pfx512[i % 512];
+                for (int pos : {126, 254, 1022}) {
+                    std::vector<float> single, batch, tmp;
+                    m.reset_cache();
+                    m.forward_logits(ids.data(), pos, 0, tmp);
+                    for (int j = 0; j < 3; ++j)
+                        m.forward_logits(ids.data()+pos+j, 1, pos+j, single);
+                    m.reset_cache();
+                    m.forward_logits(ids.data(), pos, 0, tmp);
+                    m.forward_logits(ids.data()+pos, 3, pos, batch);
+                    EXPECT_TRUE(single.size() == (size_t)V);
+                    EXPECT_TRUE(single == batch);
+                }
+            }
+
             // Matrix: GQA={off,auto,on} x Split={off,1,2,auto,64}
             for (const char* gqa_v : {"off", "auto", "on"}) {
                 for (const char* sp_v : {"off", "1", "2", "auto", "64"}) {
