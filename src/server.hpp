@@ -2615,6 +2615,12 @@ class OpenAIServer : public HttpServerBase {
                 fprintf(stderr, "[mg-ids] req=%llu prompt_count=%zu prompt_sha256=%s count=%zu sha256=%s\n",
                         (unsigned long long)st->req_id, st->prompt_ids.size(), prompt_digest.c_str(),
                         consumed_ids.size(), digest.c_str());
+                if constexpr (requires { model_.cfg.vocab_size; }) {
+                    const int vocab = model_.cfg.vocab_size;
+                    fprintf(stderr, "[mg-id-range] req=%llu count=%zu vocab=%d invalid=%zu\n",
+                            (unsigned long long)st->req_id, consumed_ids.size(), vocab,
+                            mg_invalid_output_ids(consumed_ids, vocab));
+                }
             }
 #endif
             RequestTelemetryInput tin;
