@@ -35,9 +35,9 @@ IDS = ("prompt_sha256", "output_sha256")
 def prompt(case):
     if case in ("edit_cpp", "edit_js"):
         if __package__:
-            from .mg_parity_screen import VALIDATION
+            from .mg_wave17_inputs import VALIDATION
         else:
-            from mg_parity_screen import VALIDATION
+            from mg_wave17_inputs import VALIDATION
         return VALIDATION[case]
     return srv.synthetic(case)
 
