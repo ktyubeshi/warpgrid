@@ -41,7 +41,7 @@ src/metal/exl3_kernels.air: src/metal/exl3_kernels.metal
 src/metal/deepseek_v41_kernels.air: src/metal/deepseek_v41_kernels.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/deepseek_v41_kernels.metal -o src/metal/deepseek_v41_kernels.air
 
-src/metal/muse_glimmer_kernels.air: src/models/muse_glimmer/metal/kernels.metal src/models/muse_glimmer/metal/tree_ops.metal src/models/muse_glimmer/metal/tree_plan.metal Makefile
+src/metal/muse_glimmer_kernels.air: src/models/muse_glimmer/metal/kernels.metal src/models/muse_glimmer/metal/tree_ops.metal src/models/muse_glimmer/metal/tree_plan.metal src/models/muse_glimmer/metal/tree_walk.metal Makefile
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -DMG_TREE_KERNELS=1 -c src/models/muse_glimmer/metal/kernels.metal -o src/metal/muse_glimmer_kernels.air
 
 src/metal/muse_glimmer_int4_three_row.air: src/models/muse_glimmer/metal/int4_m3n2x8.metal src/models/muse_glimmer/metal/int4_heads.h Makefile
@@ -152,6 +152,17 @@ tests/test_mg_tree_metal: tests/test_mg_tree_metal.mm $(MG_TREE_TEST_HDRS)
 	$(CXX) $(OBJCXXFLAGS) -fno-fast-math $< -o $@ $(LDFLAGS)
 
 test-mg-tree: tests/test_mg_tree_metal tests/mg_tree_plan.metallib
+ifeq ($(METAL_STD),metal4.0)
+# Exercise the production PSOs in the application library, using synthetic data.
+tests/test_mg_tree_walk: tests/test_mg_tree_walk.mm $(MG_TREE_TEST_HDRS)
+	$(CXX) $(OBJCXXFLAGS) -fno-fast-math $< -o $@ $(LDFLAGS)
+
+.PHONY: test-mg-tree-walk
+test-mg-tree-walk: tests/test_mg_tree_walk src/metal/kernels.metallib $(MG_TREE_FIXTURE)
+	./tests/test_mg_tree_walk src/metal/kernels.metallib $(MG_TREE_FIXTURE) --require-prepare
+
+test-mg-tree: test-mg-tree-walk
+endif
 endif
 
 .PHONY: test-mg-tree
@@ -197,7 +208,7 @@ test: tests/test_host tests/test_mg_cache_probe tests/test_mg_id_range tests/tes
 	./tests/test_metal_kernels
 
 clean:
-	rm -f tests/test_mg_absolute_gqa tests/test_mg_df2_shape tests/test_mg_tree_plan tests/test_mg_tree_metal tests/mg_tree_plan.metallib tests/mg_tree_plan.metallib.air
+	rm -f tests/test_mg_absolute_gqa tests/test_mg_df2_shape tests/test_mg_tree_plan tests/test_mg_tree_metal tests/test_mg_tree_walk tests/mg_tree_plan.metallib tests/mg_tree_plan.metallib.air
 	rm -rf $(TARGET) tests/test_mg_cache_probe tests/test_mg_id_range tests/test_mg_metal_commands tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_wave17_o tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else

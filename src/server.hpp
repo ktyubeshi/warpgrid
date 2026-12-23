@@ -507,6 +507,10 @@ class OpenAIServer : public HttpServerBase {
         };
         auto release_slot = [&](int sid, bool keep_inplace) {
 #if defined(WARPGRID_METAL)
+            if constexpr (requires { model_.discard_unsubmitted_tree_context(sid); }) {
+                // No later request may observe this failed or cancelled slot.
+                if (!keep_inplace && sid == 0) model_.discard_unsubmitted_tree_context(sid);
+            }
             if (sid == 0 && dispatch_req_id) {
                 const auto end = read_dispatch();
                 char tree_counts[144]{};
@@ -1754,7 +1758,8 @@ class OpenAIServer : public HttpServerBase {
                     }
                 }
                 if (tree.rows) {
-                    // The selected path has already been gathered and committed.
+                    // Target KV is durable. The assistant may use the same
+                    // pending projection as the ordinary chained path.
                 } else if (did_w8_cpu_verify) {
                     // CPU candidate already staged in drafts[0..verify_k-1]; target verify runs below.
                 } else if (did_chained_verify) {

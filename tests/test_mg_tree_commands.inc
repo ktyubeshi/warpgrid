@@ -4,6 +4,8 @@
 // bytes). Only the encoded length and offset matter for private buffers.
 @interface MgTreeMockBuffer : MgFakeSubmission
 @property NSUInteger byteCount;
+@property (nonatomic, weak) id<MTLDevice> device;
+@property MTLStorageMode storageMode;
 @end
 @implementation MgTreeMockBuffer
 - (NSUInteger)length { return self.byteCount; }
@@ -28,7 +30,9 @@
     std::function<void(int)> completed;
     std::vector<std::string> order;
     std::array<uint32_t,12> gather;
-    std::array<uint32_t,4> prepare;
+    std::array<uint32_t,4> prepare, walkCtl;
+    int walks;
+    __weak id<MTLBuffer> receipt;
     __weak id<MTLBuffer> bound[8], liveK[52], liveV[52], scratchK, scratchV;
     NSUInteger offset[8];
     NSString* pipeline;
@@ -52,6 +56,8 @@
     if (++allocations == failAllocation) return nil;
     MgTreeMockBuffer* buf = [MgTreeMockBuffer new];
     buf.byteCount = length;
+    buf.device = (id<MTLDevice>)self;
+    buf.storageMode = options == MTLResourceStorageModeShared ? MTLStorageModeShared : MTLStorageModePrivate;
     return (id<MTLBuffer>)buf;
 }
 - (id<MTLCommandBuffer>)commandBuffer {
@@ -78,6 +84,10 @@
     }
 }
 - (void)setBytes:(const void*)data length:(NSUInteger)len atIndex:(NSUInteger)i {
+    if ([pipeline isEqual:@"mg_tree_device_walk"] && i == 9) {
+        CHECK(len == sizeof(walkCtl));
+        std::memcpy(walkCtl.data(), data, len);
+    }
     if ([pipeline isEqual:@"mg_tree_prepare"] && i == 4) {
         CHECK(len == sizeof(prepare));
         std::memcpy(prepare.data(),data,len);
@@ -113,6 +123,23 @@
         CHECK(bound[3] == scratchK && bound[4] == scratchV);
         CHECK(offset[3] == layer * prepare[0] * 512 && offset[3] == offset[4]);
         CHECK(groups.height == prepare[0] && threads.width == 32);
+    } else if ([pipeline isEqual:@"mg_tree_device_walk"]) {
+        ++walks;
+        CHECK(groups.width == 1 && threads.width == 32 && walkCtl[0] == prepare[2]);
+        CHECK(walkCtl[2] == prepare[0] && walkCtl[3] >= 8 && bound[7].length == 284);
+        receipt = bound[7];
+        CHECK(!*static_cast<const uint32_t*>(receipt.contents));
+        CHECK(static_cast<const int32_t*>(bound[3].contents)[walkCtl[2]-1] == -1);
+    } else if ([pipeline isEqual:@"mg_tree_selected_kv"]) {
+        const auto layer = gatherCount++ % 52;
+        CHECK(groups.height == 8 && threads.width == 64 && bound[4] == receipt);
+        CHECK(bound[0] == scratchK && bound[1] == scratchV);
+        CHECK(bound[2] == liveK[layer] && bound[3] == liveV[layer]);
+        CHECK(offset[0] == layer * prepare[0] * 512 && offset[0] == offset[1]);
+    } else if ([pipeline isEqual:@"mg_tree_selected_taps"]) {
+        ++tapsCount;
+        CHECK(groups.height == 8 && groups.depth == 1 && bound[1] == receipt);
+        CHECK(threads.width == 128);
     } else if ([pipeline isEqual:@"mg_tree_gather_kv"]) {
         const auto layer = gatherCount++ % 52;
         CHECK(groups.height == gather[0] && gather[0] && gather[0] <= 8);
@@ -143,6 +170,16 @@ struct TreeMock {
     int cancelAt = 0, scoresWritten = 0, outputsWritten = 0;
     enum class Payload { None, Score, Ready, Unwritten, Plan, Target, FirstStop, FullPath };
     Payload payload = Payload::None;
+    int corrupt_walk = 0;
+    void gpu_storage() {
+        p->d_tokens = [cmd newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        p->b_aux_taps = [cmd newBufferWithLength:2048*6656*2 options:MTLResourceStorageModePrivate];
+        for (const auto& layer : p->layers) {
+            ((MgFakeResidentBuffer*)layer.k_cache).device = p->dev;
+            ((MgFakeResidentBuffer*)layer.v_cache).device = p->dev;
+        }
+        cmd->allocations = 0;
+    }
 
     TreeMock() {
         configure(model,cmd,true);
@@ -235,6 +272,26 @@ struct TreeMock {
             }
             if (payload == Payload::FirstStop) target[0] = 999;
             if (payload == Payload::Target) target[x.rows-1] = -1;
+            if (cmd->receipt) {
+                using Impl = std::remove_pointer_t<decltype(p)>;
+                Impl::TreeReceipt r{};
+                const auto* plan = static_cast<const ink::TreePlan*>(x.plan.contents);
+                ink::mg_tree_walk(r.walk, *plan, x.params, {target, x.rows}, cmd->walkCtl[3]);
+                std::memcpy(&r.sequence, cmd->walkCtl.data(), sizeof(cmd->walkCtl));
+                switch (corrupt_walk) {
+                case 1: --r.sequence; break;
+                case 2: ++r.pos; break;
+                case 3: --r.rows; break;
+                case 4: --r.remaining; break;
+                case 5: --r.walk.count; break;
+                case 6: r.walk.path[1] ^= 1; break;
+                case 7: r.walk.output[0] ^= 1; break;
+                case 8: r.walk.valid = 0; break;
+                case 9: r.walk.error = 1; break;
+                case 10: return; // dropped publication
+                }
+                std::memcpy(x.receipt.contents, &r, sizeof(r));
+            }
         }
         if (n == cancelAt) cancelled = true;
     }
@@ -245,7 +302,7 @@ struct TreeEnvironment {
     struct Var { const char* key; bool present; std::string value; };
     std::vector<Var> saved;
     TreeEnvironment() {
-        for (auto key : {"WARPGRID_MG_TREE_MODE","WARPGRID_MG_TREE_NODES","WARPGRID_MG_TREE_TRACE",
+        for (auto key : {"WARPGRID_MG_TREE_GPU_WALK","WARPGRID_MG_TREE_MODE","WARPGRID_MG_TREE_NODES","WARPGRID_MG_TREE_TRACE",
                          "WARPGRID_MG_SPEC_POLICY","WARPGRID_MG_LOOKUP","WARPGRID_MG_W8_ROUTE","WARPGRID_MG_W14_TREE"}) {
             const char* old = std::getenv(key);
             saved.push_back({key,old != nullptr,old ? old : ""});
@@ -669,6 +726,98 @@ void tree_reentry_guards() {
     }
 }
 
+void tree_device_commit_cases() {
+    TreeEnvironment clean;
+    setenv("WARPGRID_MG_TREE_GPU_WALK", "1", 1);
+    for (auto nodes : {"7","15"}) {
+        TreeMock t;
+        t.gpu_storage();
+        t.configure_mode("gpu", nodes);
+        CHECK(t.model.df2_tree_config().gpu_walk && t.cmd->allocations == 7);
+        t.payload = TreeMock::Payload::FullPath;
+        MgTreeRound r;
+        CHECK(t.run(r,4096,7,16) && r.count == 8 && t.model.has_pending_dspark_commit());
+        CHECK(t.cmd.waits == 1 && t.cmd->walks == 1 && t.cmd->gatherCount == 52);
+        CHECK(t.cmd->tapsCount == 1 && t.cmd->contextRows.empty());
+        CHECK(t.run(r,4104,7,8,0,r.next()) && r.count == 8 && !t.model.has_pending_dspark_commit());
+        CHECK(t.cmd.waits == 3 && t.cmd.commits == 3 && t.cmd->gatherCount == 104);
+        CHECK((t.cmd->contextRows == std::vector<NSUInteger>{8,8}));
+        CHECK(t.p->tree_device_walks == 2 && t.p->tree_deferred_commits == 1);
+    }
+    for (int gap : {0,1}) {
+        TreeMock t;
+        t.gpu_storage();
+        t.configure_mode("gpu");
+        t.payload = TreeMock::Payload::FullPath;
+        MgTreeRound r;
+        CHECK(t.run(r) && r.count == 8 && t.model.has_pending_dspark_commit());
+        int32_t anchor = r.next();
+        (void)t.model.forward_and_greedy(&anchor, 1, 4104 + gap, 0);
+        CHECK(!t.model.has_pending_dspark_commit() && t.cmd.waits == 2 + gap);
+        CHECK(t.p->tree_scalar_merges == uint64_t(!gap));
+        CHECK((t.cmd->contextRows == std::vector<NSUInteger>{8}));
+    }
+    for (int fault = 1; fault <= 10; ++fault) {
+        TreeMock t;
+        t.gpu_storage();
+        t.configure_mode("gpu");
+        t.corrupt_walk = fault;
+        MgTreeRound r;
+        tree_throws([&]{ t.run(r); }, "disagrees");
+        tree_inert(t,r);
+        CHECK(t.cmd.waits == 1 && !t.model.has_pending_dspark_commit());
+    }
+    for (int which=0; which<3; ++which) {
+        TreeMock t;
+        t.gpu_storage();
+        if (!which) t.cmd->missing = @"mg_tree_device_walk";
+        if (which == 1) t.cmd->narrow = @"mg_tree_selected_kv";
+        if (which == 2) t.p->d_tokens = t.p->d_out_ids;
+        t.configure_mode("gpu");
+        CHECK(!t.model.df2_tree_config().gpu_walk);
+        MgTreeRound r;
+        CHECK(t.run(r) && r.count == 4 && t.cmd.waits == 2);
+    }
+    {
+        TreeMock t;
+        t.gpu_storage();
+        t.configure_mode("gpu");
+        t.payload = TreeMock::Payload::FullPath;
+        MgTreeRound r;
+        CHECK(t.run(r) && t.model.has_pending_dspark_commit());
+        t.model.discard_unsubmitted_tree_context(1);
+        CHECK(t.model.has_pending_dspark_commit());
+        t.model.discard_unsubmitted_tree_context(0);
+        CHECK(!t.model.has_pending_dspark_commit() && t.cmd.waits == 1);
+        t.model.commit_dspark_context(1,4096);
+        t.model.discard_unsubmitted_tree_context(0);
+        CHECK(t.model.has_pending_dspark_commit());
+        t.model.flush_pending_dspark_commit();
+        CHECK(t.cmd.waits == 2);
+    }
+    for (int which=0; which<4; ++which) {
+        TreeMock t;
+        t.gpu_storage();
+        t.configure_mode("gpu");
+        MgTreeRound r;
+        if (which == 0) {
+            t.cancelAt = 1;
+            CHECK(t.run(r) && r.cancelled && !r.count && t.cmd.waits == 1);
+        } else if (which == 1) {
+            t.cmd->failure = Fault::Failed;
+            t.cmd->failAt = 2; // terminal EOS context
+            tree_throws([&]{ t.run(r); });
+            CHECK(t.cmd.waits == 2 && !r.count);
+        } else if (which == 2) {
+            t.model.set_inflight_hook([]{});
+            CHECK(t.run(r) && r.count == 4 && !t.cmd->walks && t.cmd.waits == 2);
+        } else {
+            CHECK(t.run(r) && r.count == 4 && t.cmd->walks == 1 && t.cmd.waits == 2);
+        }
+        CHECK(!t.model.has_pending_dspark_commit());
+    }
+}
+
 void tree_canonical_gqa() {
     {
         TreeMock t;
@@ -772,6 +921,7 @@ void tree_canonical_gqa() {
 }
 
 void check_mg_tree_commands() {
+    tree_device_commit_cases();
     tree_mode_guards();
     TreeEnvironment env;
     tree_canonical_gqa();

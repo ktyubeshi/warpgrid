@@ -3245,6 +3245,7 @@ int main(int argc, char** argv) {
                    << ",\"tree_reason\":\"" << tree_cfg.reason << "\""
                    << ",\"tree_nodes\":" << tree_cfg.nodes
                    << ",\"tree_trace\":" << (tree_cfg.trace ? "true" : "false")
+                   << ",\"tree_gpu_walk\":" << (tree_cfg.gpu_walk ? "true" : "false")
                    << ",\"tree_scratch_bytes\":" << tree_cfg.scratch_bytes
                    << ",\"canonical_gqa\":" << (sd.canonical_gqa ? "true" : "false")
                    << ",\"target_verify_capacity\":" << mgmodel.target_verify_capacity
@@ -3365,6 +3366,9 @@ int main(int argc, char** argv) {
                    << ",\"tree_split_calls\":" << d.tree_split_calls
                    << ",\"tree_cpu_calls\":" << d.tree_cpu_calls
                    << ",\"tree_gpu_calls\":" << d.tree_gpu_calls
+                   << ",\"tree_device_walks\":" << d.tree_device_walks
+                   << ",\"tree_deferred_commits\":" << d.tree_deferred_commits
+                   << ",\"tree_scalar_merges\":" << d.tree_scalar_merges
                    << ",\"w9_flat_calls\":" << d.w9_flat_calls
                    << ",\"w10_calls\":" << d.w10_calls
                    << ",\"mlp_panel_gate_calls\":" << d.mlp_panel_gate_calls
@@ -3674,6 +3678,7 @@ int main(int argc, char** argv) {
                              << ",\"tree_reason\":\"" << tree_cfg.reason << "\""
                              << ",\"tree_nodes\":" << tree_cfg.nodes
                              << ",\"tree_trace\":" << (tree_cfg.trace ? "true" : "false")
+                             << ",\"tree_gpu_walk\":" << (tree_cfg.gpu_walk ? "true" : "false")
                              << ",\"tree_scratch_bytes\":" << tree_cfg.scratch_bytes
                              << ",\"canonical_gqa\":" << (sd.canonical_gqa ? "true" : "false")
                              << ",\"target_verify_capacity\":" << mgmodel.target_verify_capacity

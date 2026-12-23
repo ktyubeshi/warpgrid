@@ -218,10 +218,9 @@ kernel void mg_tree_build(device const int* ids [[buffer(0)]],
     }
 }
 
-// Optional one-thread diagnostic. The production builder has no dependency
-// on this kernel. Compare a fixed plan and gather decision without a CPU
-// readback between build and walk. flags.x is remaining, flags.y is C7 split.
-#ifdef WARPGRID_MG_TREE_TEST_WALK
+// Diagnostic-only validation shared by the standalone walk and the optional
+// conditional gather. The ordinary builder is independent of both.
+#if defined(WARPGRID_MG_TREE_TEST_WALK) || (__METAL_VERSION__ >= 400 && defined(MG_TREE_KERNELS))
 inline bool mg_tree_validate_device(device const TreePlan& plan, constant TreePlanParams& p, bool chain) {
     if (mg_tree_params_error(p, chain) || !mg_tree_ready(plan, p.budget + 1u)) return false;
     const TreeNode root = plan.node[0];
@@ -249,19 +248,12 @@ inline bool mg_tree_validate_device(device const TreePlan& plan, constant TreePl
     return deepest == plan.max_depth;
 }
 
-kernel void mg_tree_walk(device const TreePlan& plan [[buffer(0)]],
-                         device const int* target_ids [[buffer(1)]],
-                         device TreeDecision& out [[buffer(2)]],
-                         constant TreePlanParams& p [[buffer(3)]],
-                         constant uint2& flags [[buffer(4)]],
-                         uint3 gid [[thread_position_in_grid]]) {
-    if (any(gid != uint3(0u))) return;
-    out = TreeDecision{};
-    if (flags.y > 1u || !mg_tree_validate_device(plan, p, flags.y == 1u)) {
-        out.error = kMgTreeBadPlan;
-        return;
-    }
-    if (!flags.x) {
+// Caller has validated the complete plan and zeroed the decision.
+inline void mg_tree_walk_validated(device const TreePlan& plan,
+                                   device const int* target_ids,
+                                   device TreeDecision& out,
+                                   constant TreePlanParams& p, uint remaining) {
+    if (!remaining) {
         out.error = kMgTreeBadSize;
         return;
     }
@@ -276,7 +268,7 @@ kernel void mg_tree_walk(device const TreePlan& plan [[buffer(0)]],
         const int token = target_ids[current];
         out.path[count] = current;
         out.output[count++] = token;
-        if (mg_tree_stop(token, p) || count == flags.x) break;
+        if (mg_tree_stop(token, p) || count == remaining) break;
         uint child = current + 1u;
         while (child < plan.rows && (plan.node[child].parent != int(current) ||
                                      plan.node[child].token != token)) ++child;
@@ -286,6 +278,28 @@ kernel void mg_tree_walk(device const TreePlan& plan [[buffer(0)]],
     out.count = count;
     out.valid = 1u;
 }
+
+#ifdef WARPGRID_MG_TREE_TEST_WALK
+// flags.x is remaining and flags.y is the C7 split control.
+kernel void mg_tree_walk(device const TreePlan& plan [[buffer(0)]],
+                         device const int* target_ids [[buffer(1)]],
+                         device TreeDecision& out [[buffer(2)]],
+                         constant TreePlanParams& p [[buffer(3)]],
+                         constant uint2& flags [[buffer(4)]],
+                         uint3 gid [[thread_position_in_grid]]) {
+    if (any(gid != uint3(0u))) return;
+    out = TreeDecision{};
+    if (flags.y > 1u || !mg_tree_validate_device(plan, p, flags.y == 1u)) {
+        out.error = kMgTreeBadPlan;
+        return;
+    }
+    mg_tree_walk_validated(plan, target_ids, out, p, flags.x);
+}
+#endif
+
+#if __METAL_VERSION__ >= 400 && defined(MG_TREE_KERNELS)
+#include "tree_walk.metal"
+#endif
 #endif
 
 #endif

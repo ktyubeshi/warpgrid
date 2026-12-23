@@ -882,11 +882,20 @@ struct MuseGlimmerModel::Impl {
         uint32_t num_splits = 1u;
         uint32_t split_stride = 0u;
     };
+    struct TreeReceipt {
+        TreeDecision walk;
+        uint32_t sequence, pos, rows, remaining;
+    };
+    static_assert(sizeof(TreeReceipt) == 284 && alignof(TreeReceipt) == 4 &&
+                  offsetof(TreeReceipt, sequence) == 268);
+
     // Allocated once, only for a supported, explicitly requested single-slot run.
     struct TreeBuffers {
         id<MTLComputePipelineState> score = nil, build = nil, prepare = nil, qk = nil;
         id<MTLComputePipelineState> decode = nil, split = nil, sram = nil, devq = nil;
         id<MTLComputePipelineState> gather = nil, gather_taps = nil;
+        id<MTLComputePipelineState> device_walk = nil, device_kv = nil, device_taps = nil;
+        id<MTLBuffer> receipt = nil;
         id<MTLBuffer> k = nil, v = nil, scores = nil, plan = nil, paths = nil, ready = nil;
         TreePlanParams params{};
         uint32_t rows = 0, sequence = 0;
@@ -934,6 +943,7 @@ struct MuseGlimmerModel::Impl {
         int slot_id = 0;
         int aux_tok_offset = 0;
         uint32_t cold_rows = 0;  // Descriptor can outlive the public RAII scope.
+        bool from_tree = false;
     } pending_df2_commit;
     MgOptProfile opt_profile_req = MgOptProfile::Auto;
     MgOptProfile opt_profile_effective = MgOptProfile::Legacy;
@@ -1060,6 +1070,7 @@ struct MuseGlimmerModel::Impl {
     uint64_t light_prepack_weight_bytes = 0;
     uint64_t light_df2_chained_calls = 0;
     uint64_t tree_split_calls = 0, tree_cpu_calls = 0, tree_gpu_calls = 0;
+    uint64_t tree_device_walks = 0, tree_deferred_commits = 0, tree_scalar_merges = 0;
     uint64_t light_target_verify_calls = 0;
     uint64_t light_qkvg_fused_reduce_calls = 0;
     uint64_t light_qkvg_fused_reduce_decode_calls = 0;
@@ -1186,6 +1197,7 @@ struct MuseGlimmerModel::Impl {
         light_prepack_weight_bytes = 0;
         light_df2_chained_calls = 0;
         tree_split_calls = tree_cpu_calls = tree_gpu_calls = 0;
+        tree_device_walks = tree_deferred_commits = tree_scalar_merges = 0;
         light_target_verify_calls = 0;
         w9_direct_calls = 0;
         w10_calls = 0;
@@ -4436,6 +4448,9 @@ struct MuseGlimmerModel::Impl {
         d.tree_split_calls = tree_split_calls;
         d.tree_cpu_calls = tree_cpu_calls;
         d.tree_gpu_calls = tree_gpu_calls;
+        d.tree_device_walks = tree_device_walks;
+        d.tree_deferred_commits = tree_deferred_commits;
+        d.tree_scalar_merges = tree_scalar_merges;
         d.light_target_verify_calls = light_target_verify_calls;
         d.w9_flat = w9_flat;
         d.w9_flat_calls = w9_flat_calls;
@@ -5215,6 +5230,78 @@ struct MuseGlimmerModel::Impl {
             bind_path(6);
             [enc dispatchThreadgroups:MTLSizeMake(32, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         }
+    }
+
+    // Device gather writes durable KV before the CPU sees the selected path.
+    // Check the fixed layout, allocation extents and disjointness at setup.
+    bool tree_walk_storage(const TreeBuffers& x, const MuseGlimmerConfig& cfg) const {
+        if (layers.size() != 52 || (x.rows != 8 && x.rows != 16) || cfg.hidden_size != 6656 ||
+            df2_hidden != cfg.hidden_size || df2_target_layer_ids.empty() ||
+            df2_aux_stride < int(16 + x.rows)) return false;
+        std::unordered_set<const void*> seen;
+        const auto unique = [&](id<MTLBuffer> b, size_t bytes) {
+            return b && b.device == dev && b.length >= bytes &&
+                   seen.insert((__bridge const void*)b).second;
+        };
+        if (!unique(x.k, layers.size() * x.layer_bytes()) || !unique(x.v, layers.size() * x.layer_bytes()) ||
+            !unique(x.plan, sizeof(TreePlan)) || !unique(x.ready, x.rows * 4) ||
+            !unique(x.paths, x.rows * 8) || !unique(x.scores, kMgTreeScoreCount * 4) ||
+            !unique(df2_top_i, kMgTreeIdCount * 4) || !unique(d_tokens, x.rows * 4) ||
+            !unique(d_out_ids, x.rows * 4) || !unique(x.receipt, sizeof(TreeReceipt)) ||
+            !unique(b_aux_taps, df2_target_layer_ids.size() * df2_aux_stride * df2_hidden * 2) ||
+            x.receipt.storageMode != MTLStorageModeShared || !x.receipt.contents ||
+            d_out_ids.storageMode != MTLStorageModeShared || !d_out_ids.contents) return false;
+        for (const auto& layer : layers) {
+            const size_t bytes = size_t(layer.kv_cap) * 256 * sizeof(uint16_t);
+            if (layer.kv_cap < 8 || !unique(layer.k_cache, bytes) || !unique(layer.v_cache, bytes))
+                return false;
+        }
+        return true;
+    }
+
+    // All three kernels run after verification in the same serial encoder.
+    // They may write only the selected rows. No host count is needed yet.
+    void encode_tree_walk(id<MTLComputeCommandEncoder> enc, uint32_t pos, uint32_t remaining) {
+        const auto& x = *tree;
+        const uint32_t ctl[]{x.sequence, pos, x.rows, remaining};
+        std::memset(x.receipt.contents, 0, sizeof(TreeReceipt));
+        // The ready stamps attest to the input rows only. Poison the outputs
+        // before submitting so that a missed LM row cannot reuse a prior ID.
+        std::memset(d_out_ids.contents, 0xff, x.rows * sizeof(int32_t));
+        [enc setComputePipelineState:x.device_walk];
+        [enc setBuffer:x.plan offset:0 atIndex:0];
+        [enc setBuffer:df2_top_i offset:0 atIndex:1];
+        [enc setBuffer:x.scores offset:0 atIndex:2];
+        [enc setBuffer:d_out_ids offset:0 atIndex:3];
+        [enc setBuffer:x.ready offset:0 atIndex:4];
+        [enc setBuffer:d_tokens offset:0 atIndex:5];
+        [enc setBuffer:x.paths offset:0 atIndex:6];
+        [enc setBuffer:x.receipt offset:0 atIndex:7];
+        [enc setBytes:&x.params length:sizeof(x.params) atIndex:8];
+        [enc setBytes:ctl length:sizeof(ctl) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        [enc setComputePipelineState:x.device_kv];
+        [enc setBuffer:x.receipt offset:0 atIndex:4];
+        [enc setBytes:ctl length:sizeof(ctl) atIndex:5];
+        for (size_t l = 0; l < layers.size(); ++l) {
+            const auto& w = layers[l];
+            const uint32_t capacity = w.kv_cap;
+            [enc setBuffer:x.k offset:l * x.layer_bytes() atIndex:0];
+            [enc setBuffer:x.v offset:l * x.layer_bytes() atIndex:1];
+            [enc setBuffer:w.k_cache offset:0 atIndex:2];
+            [enc setBuffer:w.v_cache offset:0 atIndex:3];
+            [enc setBytes:&capacity length:sizeof(capacity) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 8, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        const uint32_t shape[]{uint32_t(df2_aux_stride), uint32_t(df2_hidden / 4)};
+        [enc setComputePipelineState:x.device_taps];
+        [enc setBuffer:b_aux_taps offset:0 atIndex:0];
+        [enc setBuffer:x.receipt offset:0 atIndex:1];
+        [enc setBytes:ctl length:sizeof(ctl) atIndex:2];
+        [enc setBytes:shape length:sizeof(shape) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((shape[1]+127)/128, 8, df2_target_layer_ids.size())
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
     void encode_tree_gather(id<MTLComputeCommandEncoder> enc, const TreeDecision& walk,
@@ -8333,7 +8420,16 @@ bool MuseGlimmerModel::forward_and_greedy_checked(const int32_t* h_tokens, int T
         hist.insert(hist.end(), h_tokens, h_tokens + T);
     }
     if (impl_->df2_loaded && slot_id >= 0 && slot_id < max_slots) {
-        impl_->flush_pending_df2_commit();
+        // Exactly one output left: this continuation skips the draft.
+        // submit_forward_layers already consumes the descriptor ahead of
+        // layer zero, before the scalar forward can reuse the tap storage.
+        const auto& pc = impl_->pending_df2_commit;
+        if (T == 1 && pc.valid && pc.from_tree && !slot_id && !pc.slot_id &&
+            start_pos == pc.start_pos + pc.count && !profile_stages &&
+            !impl_->short_tile.rows && !impl_->inflight_hook && !cancelled)
+            ++impl_->tree_scalar_merges;
+        else
+            impl_->flush_pending_df2_commit();
         impl_->df2_precommitted_len[(size_t)slot_id] = 0;
     }
     int pos = start_pos;
@@ -9025,11 +9121,48 @@ void MuseGlimmerModel::configure_df2_tree(int32_t eos, int32_t eos_alt, bool can
             p.tree = std::move(buffers);
         }
     }
+    if (const char* option = std::getenv("WARPGRID_MG_TREE_GPU_WALK");
+        option && std::strcmp(option, "1") == 0) {
+        const char* reason = "route";
+        if (c.effective == MgTreeMode::Gpu && p.tree && p.df2_fusion_enabled &&
+            p.p_df2_k_rope_store_ring_kv && p.opt_profile_effective == MgOptProfile::M3Ultra &&
+            mg_is_m3_ultra_gpu_name(p.gpu_name.c_str())) {
+            auto& x = *p.tree;
+            const auto compatible = [&](const char* name, NSUInteger threads) {
+                auto ps = p.make_pso_optional(name);
+                return ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= threads
+                       ? ps : nil;
+            };
+            x.device_walk = compatible("mg_tree_device_walk", 32);
+            x.device_kv = compatible("mg_tree_selected_kv", 64);
+            x.device_taps = compatible("mg_tree_selected_taps", 128);
+            reason = "pipeline";
+            if (x.device_walk && x.device_kv && x.device_taps) {
+                x.receipt = p.alloc_shared(sizeof(Impl::TreeReceipt));
+                if (p.tree_walk_storage(x, cfg)) {
+                    c.gpu_walk = true;
+                    c.scratch_bytes += x.receipt.length;
+                    reason = "ok";
+                } else {
+                    x.receipt = nil;
+                    reason = "storage";
+                }
+            }
+        }
+        fprintf(stderr, "[mg-tree-gpu-walk] requested=1 enabled=%d reason=%s\n", int(c.gpu_walk), reason);
+    }
     tree_config_ = c;
     if (mode || c.trace)
         fprintf(stderr, "[mg-tree-startup] requested=%s effective=%s nodes=%d reason=%s scratch_bytes=%llu depth=7 capacity=%d\n",
                 mg_tree_mode_name(c.requested), mg_tree_mode_name(c.effective), c.nodes, c.reason,
                 (unsigned long long)c.scratch_bytes, target_verify_capacity);
+}
+
+void MuseGlimmerModel::discard_unsubmitted_tree_context(int slot) {
+    impl_->require_tree_idle();
+    auto& pc = impl_->pending_df2_commit;
+    if (slot == 0 && pc.valid && pc.from_tree && pc.slot_id == slot)
+        pc = {};
 }
 
 std::string MuseGlimmerModel::df2_tree_trace_json() const {
@@ -9062,6 +9195,9 @@ bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int re
         using Clock = std::chrono::steady_clock;
         const auto mode = tree_config_.effective;
         const bool chain = mode == MgTreeMode::Split, gpu = mode == MgTreeMode::Gpu;
+        // Hooks may inspect state while verification is in flight. Keep
+        // their original publication point and cancellation behavior.
+        const bool device_walk = gpu && tree_config_.gpu_walk && !hook;
         const bool trace = tree_config_.trace;
         auto stamp = trace ? Clock::now() : Clock::time_point{};
         const auto elapsed = [&]() {
@@ -9122,6 +9258,7 @@ bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int re
             enc = mg_checked_compute(cb, "Metal Tree DF2 verify");
         }
         p.encode_tree_rows(enc, cfg, pos, false);
+        if (device_walk) p.encode_tree_walk(enc, uint32_t(pos), uint32_t(remaining));
         [enc endEncoding];
         [cb commit];
         const double verify_submit = elapsed();
@@ -9144,16 +9281,46 @@ bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int re
         TreeDecision walk{};
         if (!mg_tree_walk(walk, plan, x.params, target, uint32_t(remaining), chain))
             throw std::runtime_error("invalid Tree DF2 walk " + std::to_string(walk.error));
+        if (device_walk) {
+            Impl::TreeReceipt receipt;
+            std::memcpy(&receipt, x.receipt.contents, sizeof(receipt));
+            if (receipt.sequence != x.sequence || receipt.pos != uint32_t(pos) ||
+                receipt.rows != x.rows || receipt.remaining != uint32_t(remaining) ||
+                std::memcmp(&receipt.walk, &walk, sizeof(walk)) != 0)
+                throw std::runtime_error("GPU Tree DF2 walk disagrees with host validation");
+        }
         const double walk_ms = elapsed();
         if (stop()) return true;
-        cb = [p.queue commandBuffer];
-        enc = mg_checked_compute(cb, "Metal Tree DF2 gather");
-        p.encode_tree_gather(enc, walk, cfg, uint32_t(pos));
-        [enc endEncoding];
-        [cb commit];
-        finish(cb, "Metal Tree DF2 gather");
+        bool deferred = false;
+        if (device_walk) {
+            // The target KV and selected taps are already durable. Use
+            // the chain's existing deferred projection for the assistant
+            // with exactly the accepted width. Never defer terminal work.
+            if (p.pending_df2_commit.valid) throw std::logic_error("unconsumed DF2 context");
+            const int n = int(walk.count);
+            const Impl::PendingDf2Commit pc{true, n, pos, 0, 0, 0, true};
+            deferred = n < remaining && n < max_seq_len - pos &&
+                       !mg_tree_detail::stopped(walk.output[n-1], x.params);
+            if (deferred) p.pending_df2_commit = pc;
+            else p.submit_df2_commit(pc);
+        } else {
+            cb = [p.queue commandBuffer];
+            enc = mg_checked_compute(cb, "Metal Tree DF2 gather");
+            p.encode_tree_gather(enc, walk, cfg, uint32_t(pos));
+            [enc endEncoding];
+            [cb commit];
+            finish(cb, "Metal Tree DF2 gather");
+        }
         const double gather = elapsed();
-        if (stop()) return true;
+        if (stop()) {
+            if (deferred) p.pending_df2_commit = {};
+            return true;
+        }
+        if (device_walk) ++p.tree_device_walks;
+        if (deferred) ++p.tree_deferred_commits;
+        if (tree_config_.gpu_walk && p.trace_dispatch)
+            fprintf(stderr, "[mg-tree-walk-round] seq=%u pos=%d gpu=%d deferred=%d count=%u\n",
+                    x.sequence, pos, int(device_walk), int(deferred), walk.count);
 
         if (chain) ++p.tree_split_calls;
         else if (gpu) ++p.tree_gpu_calls;
@@ -9205,6 +9372,9 @@ bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int re
             array(walk.output, walk.count);
             os << ",\"stops\":";
             array(x.params.stop_ids, x.params.stop_count);
+            if (tree_config_.gpu_walk)
+                os << ",\"gpu_walk\":" << (device_walk ? "true" : "false")
+                   << ",\"assistant_deferred\":" << (deferred ? "true" : "false");
             os << ",\"timings_ms\":{\"draft_score_submit\":" << submit << ",\"draft_score_wait\":" << wait
                << ",\"cpu_search\":" << search << ",\"verify_submit\":" << verify_submit
                << ",\"verify_wait\":" << verify_wait << ",\"walk\":" << walk_ms << ",\"gather\":" << gather << "}";

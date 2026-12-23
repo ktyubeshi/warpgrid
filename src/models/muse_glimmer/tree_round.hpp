@@ -22,6 +22,7 @@ struct MgTreeConfig {
     MgTreeMode requested = MgTreeMode::Off, effective = MgTreeMode::Off;
     int nodes = 7;
     bool trace = false, explicit_mode = false;
+    bool gpu_walk = false;
     const char* reason = "off";
     uint64_t scratch_bytes = 0;
     bool active() const {

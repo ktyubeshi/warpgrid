@@ -150,6 +150,7 @@ public:
         uint64_t light_prepack_weight_bytes = 0;
         uint64_t light_df2_chained_calls = 0;
         uint64_t tree_split_calls = 0, tree_cpu_calls = 0, tree_gpu_calls = 0;
+        uint64_t tree_device_walks = 0, tree_deferred_commits = 0, tree_scalar_merges = 0;
         uint64_t light_target_verify_calls = 0;
         uint64_t light_qkvg_fused_reduce_calls = 0;
         uint64_t light_qkvg_fused_reduce_decode_calls = 0;
@@ -319,6 +320,7 @@ public:
 
     void configure_df2_tree(int32_t eos, int32_t eos_alt, bool can_collect_shadow);
     const MgTreeConfig& df2_tree_config() const { return tree_config_; }
+    void discard_unsubmitted_tree_context(int slot);
     bool supports_dflash2_tree() const { return tree_config_.active(); }
     // False means no tree dispatch. A submitted failure throws and must not
     // be retried as a chain. A client disconnect is reported in the result.
