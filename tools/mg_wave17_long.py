@@ -1,0 +1,284 @@
+"""Probe long-range retrieval and exact replay on a single local Muse Glimmer server."""
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import re
+import resource
+import sys
+import time
+from types import SimpleNamespace
+
+if __package__:
+    from . import mg_wave17_cache as cache, mg_wave17_server as server
+else:
+    import mg_wave17_cache as cache, mg_wave17_server as server
+
+NAMES = ("north", "central", "south")
+PROMPT = ("Read the entire C++ source below. Three special constants are defined in it. "
+          "Return their decimal values in this order: north_key, central_key, south_key. "
+          "Separate with commas. Output the three numbers only.\n")
+SUFFIX = "\n```\n" + PROMPT.replace("below", "above")
+
+
+def make_case(encode, n, tokens, seed, *, edited_first=False):
+    def turn(text):
+        body = dict(model="Muse-Glimmer-1.5", messages=[cache.user(text)], temperature=0,
+                    max_tokens=tokens, stream=True, reasoning_effort="low")
+        return cache.Turn(body, encode(body))
+
+    numbers = [str(10000 + int(hashlib.sha256(f'{seed}-{x}'.encode()).hexdigest(), 16) % 90000)
+               for x in (*NAMES, "replacement")]
+    if len(set(numbers)) != len(numbers):
+        raise ValueError("nonunique constants, change seed")
+    defs = [f"constexpr int {k}_key = {v};\n" for k, v in zip(NAMES, numbers)]
+
+    def lines(start, count):
+        return "".join(f"unsigned calc_{i:06}(unsigned x) {{ return (x ^ {(i*313+seed)%897+100}u) "
+                       f"+ {(i*7)%891+100}u; }}\n"
+                       for i in range(start, start + count))
+
+    header = PROMPT + "```cpp\n" + defs[0]
+
+    # Use a fixed token width and measure the full encoded prompt, including template.
+    def code(count):
+        return (header + lines(0, count) + defs[1] + lines(count, count) +
+                "//\n" + defs[2] + SUFFIX)
+
+    base = len(turn(code(0)).ids)
+    pair = len(turn(code(1)).ids) - base
+    count = (n-base)//pair
+    if count <= 0:
+        raise ValueError("input too short")
+    for _ in range(6):
+        text = code(count)
+        actual = len(turn(text).ids)
+        if 0 <= n-actual < 2*pair:
+            break
+        count += (n-actual)//pair
+    else:
+        raise ValueError("unexpected tokenizer width")
+    text = text.replace("//\n" + defs[2], "//" + " blue"*(n-actual) + "\n" + defs[2])
+    first = turn(text)
+    if numbers[3] in text:
+        raise ValueError("ambiguous replacement, change seed")
+    if len(first.ids) != n:
+        raise ValueError("did not achieve requested length")
+    places = []
+    for key, value in zip(NAMES, numbers):
+        marker = f"{key}_key = {value}"
+        left, right = text.split(marker)
+        if value in left or value in right:
+            raise ValueError("ambiguous constant, change seed")
+        # The offset of the first digit can depend on the tokenizer's
+        # handling of a preceding space. Change only that digit to locate it.
+        altered = ("1" if value[0] != "1" else "9") + value[1:]
+        other = text.replace(marker, f"{key}_key = {altered}")
+        places.append(cache.common(first.ids, turn(other).ids))
+    changed = turn(text.replace(defs[2], defs[2].replace(numbers[2], numbers[3])))
+    if len(changed.ids) != n or cache.common(first.ids, changed.ids) < n-256:
+        raise ValueError("unexpected edit geometry")
+    if not (0 < places[0] < n // 10 and abs(places[1] - n // 2) < n // 10 and
+            n - 256 <= places[2] < n):
+        raise ValueError("unexpected retrieval positions")
+    if edited_first:
+        return changed, first, places, numbers[:2] + numbers[2:][::-1]
+    return first, changed, places, numbers
+
+
+def score(s, expected):
+    found = re.findall(r"[0-9]+", s)
+    return dict(ordered=found == expected,
+                matched=[v in found for v in expected],
+                exact_format=re.fullmatch(r"\s*" + r"\s*,\s*".join(expected) + r"\s*", s) is not None)
+
+
+class Stream:
+    """Let the cache oracle verify counts and IDs from the usual loopback SSE exchange."""
+    def __init__(self, expected):
+        self.expected = expected
+        self.stats = {}
+
+    def __call__(self, port, timeout, body):
+        reply = {}
+
+        def capture(channels, reason, usage):
+            content, reasoning, calls = channels
+            if calls:
+                raise ValueError("unexpected tool call")
+            self.stats.update(score(content, self.expected))
+            message = dict(content=content, reasoning_content=reasoning)
+            reply.update(usage=usage, choices=[dict(message=message, finish_reason=reason)])
+
+        conn = cache.HTTPConnection(cache.HOST, port, timeout=timeout)
+        payload = json.dumps(body).encode()
+        start = time.perf_counter()
+        try:
+            conn.request("POST", "/v1/chat/completions", payload, {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            if resp.status != 200 or not resp.getheader("Content-Type", "").startswith("text/event-stream"):
+                raise RuntimeError(f"unexpected SSE response {resp.status}")
+        except BaseException:
+            conn.close()
+            raise
+        timing, _ = server.read_stream(conn, resp, start, capture=capture)
+        self.stats.update(visible_ms=timing["ttft_ms"], elapsed_ms=timing["total_ms"])
+        return reply
+
+
+class Progress:
+    def __init__(self, args):
+        self.cfg = dict(policy="fixed" if args.dflash2 else "plain", legacy=False,
+                        requested_k=args.draft_k if args.dflash2 else None)
+        self.lines = []
+
+    def configure(self, env):
+        env["WARPGRID_MG_WIDTH_TRACE"] = "1"
+        if self.cfg["policy"] == "fixed":
+            env["WARPGRID_MG_SPEC_POLICY"] = "fixed"
+
+    def diagnostics(self):
+        return server.parse_lines(self.lines, self.cfg)
+
+    def capture(self, lines):
+        start = time.perf_counter()
+        for line in lines:
+            if line.startswith((b"[mg-width]", b"[mg-round]", b"[warpgrid] MuseGlimmer DFlash2 loaded:")):
+                self.lines.append(line.decode("ascii").strip())
+            if line.startswith(b"[mg-prefill]"):
+                _, rec = cache.read_event(line.decode("ascii"))
+                if rec["pos"] % 8192 == 0 or rec["pos"] + rec["rows"] == rec["prompt"]:
+                    # These are observed chunk boundaries, not GPU durations.
+                    print("partition", rec["req"], rec["pos"], rec["rows"],
+                          round(time.perf_counter()-start, 3), file=sys.stderr, flush=True)
+            yield line
+
+
+@contextmanager
+def probe(args, observer):
+    with cache.private_logits(True) as fd:
+        with cache.launch(args, 1, fd, snapshots=observer) as (port, events):
+            yield port, events, fd
+
+
+def layout(args):
+    def config(path):
+        obj = json.loads((path / "config.json").read_text())
+        text = obj.get("text_config", obj)
+        if text["max_position_embeddings"] < args.max_seq_len:
+            raise ValueError("context exceeds model limit")
+        if text.get("sliding_window") != 2048:
+            raise ValueError("expected Muse 2048-token sliding window")
+        return text["vocab_size"]
+
+    vocab = config(args.model)
+    if args.dflash2 and config(args.dflash2) != vocab:
+        raise ValueError("incompatible vocabulary")
+    ring = 2048 + cache.SLACK
+    return vocab, cache.Geometry(2048, ring, 2048 if args.dflash2 else 0, ring if args.dflash2 else 0,
+                                 args.max_chunk, exact=True)
+
+
+def options(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model", type=Path, required=True)
+    p.add_argument("--dflash2", type=Path)
+    p.add_argument("--draft-k", type=int, default=7)
+    p.add_argument("--binary", type=Path, default=Path("tools/mg_server_probe"))
+    p.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
+    p.add_argument("--cxx", default="c++")
+    p.add_argument("--max-seq-len", type=int, default=135168)
+    p.add_argument("--length", type=int, default=131072)
+    p.add_argument("--max-chunk", type=int, choices=(512, 1024, 2048), default=2048)
+    p.add_argument("--tokens", type=int, default=128)
+    p.add_argument("--seed", type=int, default=1760)
+    p.add_argument("--timeout", type=int, default=14400)
+    p.add_argument("--plan", action="store_true")
+    p.add_argument("--edited-first", action="store_true",
+                   help="cold-start with the edited value to cross-check the other process")
+    p.add_argument("--out", type=Path, required=True)
+    p.set_defaults(smoke=False, split_cold=False, numeric_logits=True, inplace_reuse="exact")
+    args = p.parse_args(argv)
+    if not (4096 <= args.length and 1 <= args.tokens <= 2048 and
+            args.length + args.tokens <= args.max_seq_len <= 1 << 20):
+        p.error("use >=4096 input tokens and reserve 1..2048 output tokens inside the context")
+    if args.timeout < 1 or not 1 <= args.draft_k <= 15:
+        p.error("invalid timeout or K")
+    args.binary = args.binary.resolve()
+    args.model = args.model.resolve()
+    if args.dflash2:
+        args.dflash2 = args.dflash2.resolve()
+    return args
+
+
+def run(args, emit):
+    vocab, geo = layout(args)
+    with cache.tokenizer(args) as encode:
+        cold, edit, positions, numbers = make_case(encode, args.length, args.tokens, args.seed,
+                                                   edited_first=args.edited_first)
+    changed = cache.common(cold.ids, edit.ids)
+    emit(phase="plan", length=args.length, context=args.max_seq_len, positions=positions,
+         changed_at=changed, digest=cold.digest, edited_digest=edit.digest,
+         seed=args.seed, chunk=args.max_chunk, max_tokens=args.tokens, edited_first=args.edited_first,
+         k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
+         target_config_sha256=server.sha(args.model / "config.json"),
+         draft_config_sha256=server.sha(args.dflash2 / "config.json") if args.dflash2 else None)
+    if args.plan:
+        return
+    with server.exclusive():
+        server.check_idle()
+        observer = Progress(args)
+        with probe(args, observer) as session:
+            state = cache.http(session[0], args.timeout)
+            rp = state["runtime_profile"]
+            cap, _, _ = observer.diagnostics()
+            if (state["backend"] != "metal" or not rp["available"] or rp["ssd_cache_enabled"] or
+                    rp["prefix_snapshots"] or (args.dflash2 and cap != args.draft_k)):
+                raise ValueError("unexpected backend, K or prefix cache")
+            emit(phase="server", configured_k=cap, binary_sha256=server.sha(args.binary), kv_mib=rp["kv_total_mib"])
+            rows = []
+            steps, previous = 0, None
+            for i, turn in enumerate((cold, cold, edit), 1):
+                transport = Stream(numbers[:3] if i < 3 else numbers[:2]+numbers[3:])
+                row = cache.request(session, args, turn, i, steps, transport=transport)
+                if row["logits"]["count"] != vocab:
+                    raise ValueError("unexpected logits geometry")
+                cache.read_logits(session, row)
+                cache.verify(row, turn, previous, geo)
+                _, rounds, _ = observer.diagnostics()
+                widths = dict(prompt_tokens=row["prompt_count"], completion_tokens=row["generated"],
+                              finish_reason=row["finish"])
+                server.observed(widths, rounds[i], cap,
+                                SimpleNamespace(tokens=args.tokens, concurrency=1, context=args.max_seq_len))
+                if widths["steps"] != row["spec_steps"]:
+                    raise ValueError("round count mismatch")
+                row.update(transport.stats, verification=widths)
+                emit(phase=("cold", "repeat", "edit")[i-1], **row)
+                expected = (0, args.length, changed // args.max_chunk * args.max_chunk)[i-1]
+                if row["cached"] != expected:
+                    raise ValueError("unexpected exact or aligned prefix hit")
+                steps += row["spec_steps"]
+                previous = turn, row
+                rows.append(row)
+        same = cache.compare_outputs(rows[0], rows[1])
+        ok = all(x["ordered"] and x["visible_ms"] is not None for x in rows)
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        emit(phase="summary", all_ordered=ok, **same,
+             max_child_rss_bytes=usage.ru_maxrss if sys.platform == "darwin" else None)
+        if not ok or not all(same.values()):
+            raise ValueError("retrieval or replay mismatch")
+
+
+def main(argv=None):
+    args = options(argv)
+    with args.out.open("x", encoding="utf8") as log:
+        def emit(**data):
+            print(json.dumps(data, allow_nan=False), file=log, flush=True)
+            print(data["phase"], flush=True)
+
+        run(args, emit)
+
+
+if __name__ == "__main__":
+    main()

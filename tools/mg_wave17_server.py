@@ -188,7 +188,7 @@ def idle_status(proc, args, port, total):
     raise TimeoutError("server did not become idle")
 
 
-def read_stream(conn, response, start):
+def read_stream(conn, response, start, *, capture=None):
     body, reasoning, tools = [], [], []
     ttft = final = None
     try:
@@ -224,6 +224,10 @@ def read_stream(conn, response, start):
         require(prompt + count == usage["total_tokens"] and count > 0, "invalid usage")
         channels = ["".join(body), "".join(reasoning), tools]
         require(any(channels), "empty SSE reply")
+        if capture is not None:
+            # The long-context probe scores synthetic answers in memory. Keep
+            # raw channels out of the hash-only measurement below.
+            capture(channels, reason, usage)
         return dict(total_ms=(end - start)*1000, ttft_ms=ttft, finish_reason=reason,
                     prompt_tokens=prompt, completion_tokens=count, content_sha256=digest(channels),
                     cached_tokens=usage["prompt_tokens_details"]["cached_tokens"],

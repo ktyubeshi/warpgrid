@@ -1,0 +1,106 @@
+"""Exercise the long context planner and scorer without a model or a GPU."""
+from contextlib import redirect_stderr
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from tools import mg_wave17_long as long
+
+
+def encode(body):
+    # One ID per non-space word, including " blue" filler. Use a stable
+    # injective mapping here so differing numbers always change the ID.
+    ids = [int.from_bytes(s.encode(), "big") for s in body["messages"][0]["content"].split()]
+    return tuple([1] * 142 + ids + [2, 3])
+
+
+class LongContext(unittest.TestCase):
+    def test_positions_and_changes(self):
+        for n in (4096, 6007, 16384):
+            a, b, loc, values = long.make_case(encode, n, 128, 1760)
+            ra, rb, rloc, rvalues = long.make_case(encode, n, 128, 1760, edited_first=True)
+            self.assertEqual((a, b, loc, values[:2]), (rb, ra, rloc, rvalues[:2]))
+            self.assertEqual(values[2:], rvalues[2:][::-1])
+            self.assertEqual(len(a.ids), n)
+            self.assertEqual(len(b.ids), n)
+            self.assertEqual(len(set(values)), 4)
+            self.assertTrue(0 < loc[0] < n/10 < loc[1] < n*0.9 <= loc[2] < n)
+            self.assertEqual(long.cache.common(a.ids, b.ids), loc[2])
+            self.assertEqual(sum(x != y for x, y in zip(a.ids, b.ids)), 1)
+            self.assertEqual(a.body["max_tokens"], 128)
+            self.assertTrue(a.body["stream"])
+            self.assertNotIn(values[-1], a.body["messages"][0]["content"])
+            self.assertNotIn(values[-2], b.body["messages"][0]["content"])
+
+    def test_layout(self):
+        with tempfile.TemporaryDirectory() as td:
+            opts = long.options(["--model", td, "--out", "tmp", "--max-seq-len", "1048576",
+                                 "--length", "1048448", "--max-chunk", "512"])
+            cfg = Path(td) / "config.json"
+            params = dict(vocab_size=202048, max_position_embeddings=1048576, sliding_window=2048)
+            cfg.write_text(json.dumps(dict(text_config=params)))
+            v, geo = long.layout(opts)
+            self.assertEqual(v, 202048)
+            self.assertEqual(geo.aligned_chunk, 512)
+            self.assertTrue(geo.exact)
+            self.assertEqual(geo.df2_ring, 0)
+            opts.dflash2 = opts.model
+            self.assertEqual(long.layout(opts)[1].df2_ring, 10240)
+            for change in (dict(max_position_embeddings=131072), dict(sliding_window=1024)):
+                cfg.write_text(json.dumps({**params, **change}))
+                with self.assertRaises(ValueError):
+                    long.layout(opts)
+
+    def test_limits(self):
+        for pair in (["--tokens", "0"], ["--draft-k", "16"], ["--length", "4095"],
+                     ["--length", "1048449", "--max-seq-len", "1048576"],
+                     ["--max-seq-len", "1048577"], ["--max-chunk", "0"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                long.options(["--model", "m", "--out", "p"] + pair)
+
+    def test_ordered(self):
+        expect = ["13245", "32891", "13459"]
+        strict = long.score("13245, 32891,13459\n", expect)
+        self.assertEqual(strict, dict(ordered=True, matched=[True]*3, exact_format=True))
+        self.assertFalse(long.score("13245 32891 13459", expect)["exact_format"])
+        for ans in ("13245,32891", "13245,32891,013459", "13459,32891,13245", "13245,32891,13459,13245"):
+            self.assertFalse(long.score(ans, expect)["ordered"])
+
+    def test_sse_scores_visible_text_only(self):
+        parts = [dict(choices=[dict(delta=dict(reasoning_content="11111,22222,33333"))]),
+                 dict(choices=[dict(delta=dict(content="11111, 22222,"))]),
+                 dict(choices=[dict(delta=dict(content="44444"), finish_reason="stop")],
+                      usage=dict(prompt_tokens=4096, completion_tokens=12, total_tokens=4108,
+                                 prompt_tokens_details=dict(cached_tokens=0)))]
+        wire = "".join("data: " + json.dumps(x) + "\n\n" for x in parts) + "data: [DONE]\n"
+        with patch.object(long.cache, "HTTPConnection") as mocked:
+            resp = mocked.return_value.getresponse.return_value
+            resp.status = 200
+            resp.getheader.return_value = "text/event-stream"
+            resp.__iter__.return_value = iter(io.BytesIO(wire.encode()))
+            transport = long.Stream(["11111", "22222", "33333"])
+            reply = transport(7777, 1, {})
+        self.assertEqual(reply["usage"]["completion_tokens"], 12)
+        self.assertFalse(transport.stats["ordered"])
+        self.assertEqual(transport.stats["matched"], [True, True, False])
+        self.assertNotIn("44444", json.dumps(transport.stats))
+        self.assertGreaterEqual(transport.stats["elapsed_ms"], transport.stats["visible_ms"])
+
+    def test_startup_and_width(self):
+        args = long.options(["--model", "m", "--dflash2", "a", "--out", "tmp"])
+        observer = long.Progress(args)
+        env = {}
+        observer.configure(env)
+        self.assertEqual(env["WARPGRID_MG_SPEC_POLICY"], "fixed")
+        lines = [b"[warpgrid] MuseGlimmer DFlash2 loaded: draft_k=7\n",
+                 b"[mg-width] requested=7 selected=7 configured=7 limit=none block=16 scratch_rows=16 source=df2\n",
+                 b"other\n"]
+        self.assertEqual(list(observer.capture(lines)), lines)
+        self.assertEqual(observer.diagnostics()[0], 7)
+        self.assertEqual(len(observer.lines), 2)
+        observer.lines[0] = observer.lines[0].replace("k=7", "k=3")
+        with self.assertRaises(ValueError):
+            observer.diagnostics()

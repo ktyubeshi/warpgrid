@@ -328,9 +328,9 @@ def launch(args, slots, fd, *, snapshots=None):
         raise RuntimeError(f"abnormal exit ({proc.returncode}) or unused diagnostics")
 
 
-def request(session, args, turn, number, steps, *, snapshot_parts=None):
+def request(session, args, turn, number, steps, *, snapshot_parts=None, transport=None):
     port, events = session[:2]
-    reply = http(port, args.timeout, turn.body)
+    reply = (transport or http)(port, args.timeout, turn.body)
     diags = diagnostics(events, number, args.smoke)
     state = http(port, args.timeout)
     status = state["recent_requests"][0]
