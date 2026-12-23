@@ -134,6 +134,36 @@ tests/test_metal_kernels: tests/test_metal_kernels.mm src/models/muse_glimmer/me
 tools/mg_lookup_replay: tools/mg_lookup_replay.cpp src/models/muse_glimmer/spec_lookup.hpp src/models/muse_glimmer/edit_prompt.hpp src/models/muse_glimmer/suffix_drafter.hpp src/json.hpp
 	$(CXX) $(CXXFLAGS) tools/mg_lookup_replay.cpp -o tools/mg_lookup_replay
 
+# The Huffman experiment uses its own library. Nothing is linked into warpgrid.
+MG_HUFF_HDRS := tests/mg_huff_input.hpp src/models/muse_glimmer/weight_codec.hpp src/safetensors.hpp src/json.hpp
+MG_HUFF_METAL := src/models/muse_glimmer/metal
+tests/test_weight_codec: tests/test_weight_codec.cpp src/models/muse_glimmer/weight_codec.hpp
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+.PHONY: mg-bandwidth-bench
+ifeq ($(HAS_METAL_CLI)$(HAS_METAL4),11)
+mg-bandwidth-bench: tests/test_weight_codec tests/mg_huff_pack tests/mg_huff_down tests/mg_huff_down.metallib src/metal/kernels.metallib
+
+tests/mg_huff_pack: tests/mg_huff_pack.cpp $(MG_HUFF_HDRS) Makefile
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+tests/mg_huff_down: tests/mg_huff_down.mm $(MG_HUFF_HDRS) Makefile
+	$(CXX) $(OBJCXXFLAGS) -fno-fast-math $< -o $@ -framework Metal -framework Foundation
+
+tests/mg_huff_oracle.inc: tests/mg_huff_oracle.py $(MG_HUFF_METAL)/kernels.metal
+	python3 -B $< $(MG_HUFF_METAL)/kernels.metal > $@.tmp && mv $@.tmp $@
+
+tests/mg_huff_down.metallib: tests/mg_huff_down.metal tests/mg_huff_oracle.inc Makefile
+tests/mg_huff_down.metallib: $(addprefix $(MG_HUFF_METAL)/,kernels.metal tree_ops.metal tree_plan.metal tree_walk.metal)
+	xcrun -sdk macosx metal -std=metal4.0 -O2 -fno-fast-math -DMG_TREE_KERNELS=1 -Isrc -c tests/mg_huff_down.metal -o $@.air
+	xcrun -sdk macosx metallib $@.air -o $@
+	rm -f $@.air
+else
+mg-bandwidth-bench:
+	@echo "mg-bandwidth-bench requires the Metal 4 command line tools" >&2
+	@exit 1
+endif
+
 # Check the independent tree fixtures even when the live route is off.
 MG_TREE_FIXTURE := tests/fixtures/tree_vectors.json
 MG_TREE_TEST_HDRS := tests/mg_tree_cases.hpp src/models/muse_glimmer/tree_plan.hpp src/json.hpp
@@ -194,7 +224,7 @@ tests/test_mg_cache_probe: tests/test_mg_cache_probe.cpp src/models/muse_glimmer
 tests/test_mg_df2_shape: tests/test_mg_df2_shape.cpp src/models/muse_glimmer/df2_shape.hpp $(COMMON_HDRS)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-test: tests/test_mg_df2_shape
+test: tests/test_mg_df2_shape tests/test_weight_codec
 
 tests/test_mg_id_range: tests/test_mg_id_range.cpp src/models/muse_glimmer/width_trace.hpp
 	$(CXX) $(CXXFLAGS) -UNDEBUG $< -o $@
@@ -203,11 +233,13 @@ test: tests/test_host tests/test_mg_cache_probe tests/test_mg_id_range tests/tes
 	./tests/test_mg_cache_probe
 	./tests/test_mg_id_range
 	./tests/test_mg_df2_shape
+	./tests/test_weight_codec
 	./tests/test_host
 	./tests/test_mg_metal_commands
 	./tests/test_metal_kernels
 
 clean:
+	rm -f tests/test_weight_codec tests/mg_huff_pack tests/mg_huff_down tests/mg_huff_down.metallib tests/mg_huff_down.metallib.air tests/mg_huff_oracle.inc tests/mg_huff_oracle.inc.tmp
 	rm -f tests/test_mg_absolute_gqa tests/test_mg_df2_shape tests/test_mg_tree_plan tests/test_mg_tree_metal tests/test_mg_tree_walk tests/mg_tree_plan.metallib tests/mg_tree_plan.metallib.air
 	rm -rf $(TARGET) tests/test_mg_cache_probe tests/test_mg_id_range tests/test_mg_metal_commands tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_wave17_o tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 

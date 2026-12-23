@@ -61,3 +61,11 @@ tests/test_mg_df2_shape
 tests/test_mg_tree_metal
 tests/test_mg_tree_walk
 tests/test_mg_absolute_gqa
+tests/test_weight_codec
+tests/mg_huff_pack
+tests/mg_huff_down
+tests/mg_huff_down.metallib
+tests/mg_huff_down.metallib.air
+tests/mg_huff_oracle.inc
+tests/mg_huff_oracle.inc.tmp
+*.wgh
