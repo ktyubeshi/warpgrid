@@ -121,19 +121,22 @@ void mg_check_df2_weights(const Catalog& st, const MgDf2Shape& s, int vocab) {
             check(name + ".weight_offset", "F16", n * (k / 256) * 2);
         } else {
             if (k % 16) throw std::runtime_error("DFlash2 " + name + " NVFP4 requires K divisible by 16");
-            check(name + ".weight", "U8", n * (k / 2), false);
-            // A smaller tap count can fit in the old file, yet it would
-            // change the stride of every row after the first one.
-            const auto& dims = tensor(name + ".weight").shape;
-            if (dims.size() == 2 && dims[0] == int64_t(n) && dims[1] != int64_t(k / 2))
-                throw std::runtime_error("DFlash2 " + name + ".weight expected NVFP4 row width " +
-                                         std::to_string(k / 2) + ", got " + std::to_string(dims[1]));
+            // Both buffers are read with fixed row strides. Extra bytes at
+            // the end are harmless, but padding each row shifts the next one.
+            auto packed = [&](const std::string& key, const char* dtype, uint64_t width) {
+                check(key, dtype, n * width, false);
+                const auto& dims = tensor(key).shape;
+                if (dims.size() == 2 && dims[0] == int64_t(n) && dims[1] != int64_t(width))
+                    throw std::runtime_error("DFlash2 " + key + " expected NVFP4 row width " +
+                                             std::to_string(width) + ", got " + std::to_string(dims[1]));
+            };
+            packed(name + ".weight", "U8", k / 2);
             const auto scale = name + ".weight_scale";
             const auto& dtype = tensor(scale).dtype;
             // The NVFP4 kernels consume raw E4M3 bytes, including byte containers.
             if (dtype != "U8" && dtype != "I8" && dtype != "F8_E4M3")
                 throw std::runtime_error("DFlash2 " + scale + " expected E4M3 bytes, got " + dtype);
-            check(scale, dtype.c_str(), n * (k / 16), false);
+            packed(scale, dtype.c_str(), k / 16);
             const auto global = name + ".weight_scale_2";
             if (tensor(global).dtype == "BF16") check(global, "BF16", 2);
             else check(global, "F32", 4);

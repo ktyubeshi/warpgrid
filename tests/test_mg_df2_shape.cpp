@@ -158,6 +158,12 @@ void test_metadata() {
     mixed.add("candidate_selector.predecessor_codebook", "BF16", {202112, 256});
     mixed.add("candidate_selector.hidden_projection.weight", "BF16", {6656 * 256});
     check(mixed);
+    // A flat scale buffer and extra complete rows preserve the GPU stride.
+    auto padded = mixed;
+    padded.add("fc.weight_scale", "I8", {6656 * 2080});
+    check(padded);
+    padded.add("fc.weight_scale", "U8", {6657, 2080});
+    check(padded);
     auto invalid = [&](std::string key, std::string dtype, std::vector<int64_t> shape) {
         auto bad = mixed;
         bad.add(key, dtype, shape);
@@ -165,9 +171,13 @@ void test_metadata() {
     };
     invalid("fc.weight_scale", "F16", {6656, 2080});
     invalid("fc.weight_scale", "U8", {6656, 2079});
+    invalid("fc.weight_scale", "U8", {6656, 2081});
+    invalid("fc.weight_scale", "F8_E4M3", {6656, 2081});
+    invalid("layers.1.self_attn.k_proj.weight_scale", "I8", {1024, 417});
     invalid("fc.weight_scale_2", "BF16", {2});
     invalid("fc.weight_scale_2", "F16", {1});
     invalid("fc.weight", "U8", {6656, 16639});
+    invalid("fc.weight", "U8", {6656, 16641});
     invalid("layers.2.self_attn.k_proj.weight_offset", "BF16", {1024, 26});
     invalid("layers.2.self_attn.k_proj.weight_scale", "F16", {1024, 27});
     invalid("layers.4.mlp_conv.base_kernel", "BF16", {6656 * 4 - 1});
