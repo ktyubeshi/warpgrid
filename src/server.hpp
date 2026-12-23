@@ -6,6 +6,7 @@
 #include "prefix_cache.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/tiled_reuse.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
 #ifdef WARPGRID_MG_SERVER_PARITY
 #include "models/muse_glimmer/cache_probe.hpp"
@@ -236,11 +237,20 @@ class OpenAIServer : public HttpServerBase {
         const char* reuse_policy = use_inplace_cache &&
             tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer
             ? std::getenv("WARPGRID_MG_INPLACE_REUSE") : nullptr;
-        const bool align_prefill = reuse_policy && std::strcmp(reuse_policy, "aligned") == 0;
+        const bool request_tiles = reuse_policy && std::strcmp(reuse_policy, "tiled") == 0;
+        const bool align_prefill = request_tiles || (reuse_policy && std::strcmp(reuse_policy, "aligned") == 0);
+        const bool tiled_prefill = [&] {
+            if constexpr (requires(const ModelT& m) { m.supports_tiled_prefill_reuse(); })
+                return request_tiles && model_.supports_tiled_prefill_reuse();
+            return false;
+        }();
+        if (request_tiles)
+            fprintf(stderr, "[mg-startup] inplace_reuse=%s requested=tiled\n", tiled_prefill ? "tiled" : "aligned");
 #else
-        constexpr bool align_prefill = false;
+        constexpr bool align_prefill = false, tiled_prefill = false;
 #endif
         std::vector<int> slot_chunk_end(align_prefill ? max_slots : 0, 0);
+        std::vector<int> slot_prompt_end(tiled_prefill ? max_slots : 0, 0);
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
 
@@ -261,17 +271,22 @@ class OpenAIServer : public HttpServerBase {
         };
         // Use the same watermarks for scheduling and admission. The target can
         // write all verification rows, while DF2 commits just the accepted input.
-        auto inplace_hit_for = [&](int sid, const std::vector<int64_t>& keys) {
-            int hit = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
-            if (align_prefill) hit = mg_aligned_prefill_hit(hit, slot_chunk_end[sid], model_.max_batch_tokens);
-            if (!can_resume_sliding_kv_in_place(hit, slot_inplace_hwm[sid], inplace_max_trunc,
-                                                slot_inplace_min_swa[sid], model_.cfg.sliding_window_size))
-                return 0;
-            if (inplace_df2 > 0 && sid < model_.max_dspark_slots() &&
-                !can_resume_dspark_in_place(slot_dspark_valid[sid] ? slot_dspark_start[sid] : -1,
-                                            slot_dspark_written[sid], hit, (int)keys.size(), df2_swa, df2_cap))
-                return 0;
-            return hit;
+        auto partition_hit = [&](int sid, int raw, int plen, bool text) {
+            if (!align_prefill) return raw;
+            const int aligned = mg_aligned_prefill_hit(raw, slot_chunk_end[sid], model_.max_batch_tokens);
+            return tiled_prefill && text
+                ? mg_tiled_prefill_hit(raw, aligned, slot_prompt_end[sid], plen) : aligned;
+        };
+        auto inplace_hit_for = [&](int sid, const std::vector<int64_t>& keys, bool text) {
+            const int raw = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
+            const int hit = partition_hit(sid, raw, (int)keys.size(), text);
+            return mg_checked_prefill_hit(hit, tiled_prefill, [&](int pos) {
+                return can_resume_sliding_kv_in_place(pos, slot_inplace_hwm[sid], inplace_max_trunc,
+                                                      slot_inplace_min_swa[sid], model_.cfg.sliding_window_size) &&
+                       (inplace_df2 <= 0 || sid >= model_.max_dspark_slots() ||
+                        can_resume_dspark_in_place(slot_dspark_valid[sid] ? slot_dspark_start[sid] : -1,
+                                                    slot_dspark_written[sid], pos, (int)keys.size(), df2_swa, df2_cap));
+            });
         };
         auto save_snapshot = [&](const std::shared_ptr<RequestState>& r, int32_t sid, int pos) {
             bool includes_df2 = true;
@@ -343,6 +358,7 @@ class OpenAIServer : public HttpServerBase {
                 slot_inplace_toks[victim].clear();
                 slot_inplace_hwm[victim] = 0;
                 if (align_prefill) slot_chunk_end[victim] = 0;
+                if (tiled_prefill) slot_prompt_end[victim] = 0;
                 slot_inplace_min_swa[victim] = 0;
                 slot_dspark_valid[victim] = false;
                 slot_dspark_start[victim] = -1;
@@ -407,6 +423,7 @@ class OpenAIServer : public HttpServerBase {
                 slot_inplace_toks[sid].clear();
                 slot_inplace_hwm[sid] = 0;
                 if (align_prefill) slot_chunk_end[sid] = 0;
+                if (tiled_prefill) slot_prompt_end[sid] = 0;
                 slot_inplace_min_swa[sid] = 0;
                 slot_dspark_valid[sid] = false;
                 slot_dspark_start[sid] = -1;
@@ -590,7 +607,7 @@ class OpenAIServer : public HttpServerBase {
                             size_t best_s_len = std::numeric_limits<size_t>::max();
                             for (int s = 0; s < max_slots; ++s) {
                                 if (slot_used[s]) continue;
-                                const int sh = inplace_hit_for(s, cview);
+                                const int sh = inplace_hit_for(s, cview, pending_[i]->images.empty());
                                 size_t slen = slot_inplace_toks[s].size();
                                 if (sh > best_s_hit || (sh == best_s_hit && slen < best_s_len)) {
                                     best_s_hit = sh;
@@ -628,15 +645,14 @@ class OpenAIServer : public HttpServerBase {
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (use_inplace_cache) {
                         int hwm = std::max(slot_inplace_hwm[best_slot], (int)slot_inplace_toks[best_slot].size());
-                        const int inplace_hit = inplace_hit_for(best_slot, req_cview);
+                        const int inplace_hit = inplace_hit_for(best_slot, req_cview, req->images.empty());
 #ifdef WARPGRID_MG_SERVER_PARITY
                         if (mg_metal) {
                             const auto& old = slot_inplace_toks[best_slot];
                             const auto end = std::mismatch(old.begin(), old.end(), req_cview.begin(), req_cview.end());
                             const int lcp = (int)(end.first - old.begin());
                             const int raw = match_inplace_slot_prefix_lcp(old, req_cview, inplace_max_trunc);
-                            const int candidate = align_prefill
-                                ? mg_aligned_prefill_hit(raw, slot_chunk_end[best_slot], model_.max_batch_tokens) : raw;
+                            const int candidate = partition_hit(best_slot, raw, (int)req_cview.size(), req->images.empty());
                             const bool swa = can_resume_sliding_kv_in_place(candidate, hwm, inplace_max_trunc,
                                 slot_inplace_min_swa[best_slot], model_.cfg.sliding_window_size);
                             const char* reason = inplace_hit ? "ok" : old.empty() ? "cold" : !lcp ? "no_match" :
@@ -652,7 +668,10 @@ class OpenAIServer : public HttpServerBase {
                         req->slot_id = best_slot;
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
-                        if (align_prefill) slot_chunk_end[best_slot] = inplace_hit;
+                        if (tiled_prefill) {
+                            slot_chunk_end[best_slot] = inplace_hit - inplace_hit % kMgReuseChunk;
+                            slot_prompt_end[best_slot] = 0;
+                        } else if (align_prefill) slot_chunk_end[best_slot] = inplace_hit;
                         if (inplace_hit > 0) {
                             slot_inplace_hwm[best_slot] = hwm;
                             slot_inplace_toks[best_slot].resize(inplace_hit);
@@ -1077,6 +1096,8 @@ class OpenAIServer : public HttpServerBase {
                     prefill_chunk = std::max(chunk, model_.prefill_mega_chunk_size());
                 }
                 int p = r->pos;
+                if (tiled_prefill)
+                    prefill_chunk = mg_tiled_prefill_limit(p);
                 int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
 #ifdef WARPGRID_MG_SERVER_PARITY
                 if (!cache_probe.valid_cut(r->req_id, r->cached_tokens, plen, use_inplace_cache,
@@ -1158,9 +1179,17 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (use_inplace_cache) {
                     const auto& cvec = r->cache_keys;
-                    if (align_prefill && !last && n == model_.max_batch_tokens &&
-                        p == slot_chunk_end[r->slot_id] && r->images.empty() && !encoder_only)
+                    if (tiled_prefill) {
+                        auto& base = slot_chunk_end[r->slot_id];
+                        if (r->images.empty() && !encoder_only &&
+                            mg_tiled_complete_step(base, r->cached_tokens, p, n, plen)) {
+                            if (last) slot_prompt_end[r->slot_id] = plen;
+                            else base = p + n;
+                        }
+                    } else if (align_prefill && !last && n == model_.max_batch_tokens &&
+                               p == slot_chunk_end[r->slot_id] && r->images.empty() && !encoder_only) {
                         slot_chunk_end[r->slot_id] = p + n;
+                    }
 #ifdef WARPGRID_MG_SERVER_PARITY
                     if (cache_probe.cut) {
                         // No incomplete prefix is available for a later request, even on cancellation.

@@ -39,6 +39,7 @@ def diagnostic(old, turn, hit, **changes):
 
 
 GEO = cache.Geometry(2048, 10240, 2048, 10240)
+TILED = cache.Geometry(2048, 10240, 2048, 10240, 2048, tiled=True)
 
 
 class Cases(unittest.TestCase):
@@ -85,6 +86,28 @@ class Oracle(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "prefill chunk"):
             cache.verify(diagnostic(seed, longer, len(seed.ids)), longer,
                          (seed, diagnostic(None, seed, 0)), geo)
+
+    def test_tiled_partition_and_retention(self):
+        def check(name, hit, slots=1, **changes):
+            seed, turn, *_ = trial(name)
+            row = dict(diagnostic(seed, turn, hit, **changes), slots=slots)
+            cache.verify(row, turn, (seed, diagnostic(None, seed, 0)), TILED)
+            return row["tile_rows_reused"]
+
+        for name, hit in (("wrap-after", 9728), ("wrap-before", 9728), ("end-edit", 11776),
+                          ("repeat", 11776), ("return", 11776), ("strip-thought", 11776)):
+            self.assertEqual(check(name, hit), 1536)
+        # If the narrow suffix needs missing assistant rows, aligned replay
+        # of the whole window remains a safe option.
+        with self.assertRaisesRegex(ValueError, "DF2 retention"):
+            check("wrap-after", 9728, ds_start=7681)
+        self.assertEqual(check("wrap-after", 8192, ds_start=7681), 0)
+        with self.assertRaisesRegex(ValueError, "prefill chunk"):
+            check("wrap-after", 9728, slots=2)
+        for name, hit in (("wrap-after", 9856), ("wrap-before", 9727), ("wrap-after", 9600),
+                          ("rewind1", 11776), ("delete1", 11776)):
+            with self.assertRaisesRegex(ValueError, "prefill tile"):
+                check(name, hit)
 
     def validate(self, name, hit, **kwargs):
         seed, turn = trial(name)
@@ -175,11 +198,12 @@ class Probe(unittest.TestCase):
             cache.diagnostics(events, 1, False)
 
     def exercise(self, *, wrong_input=False, nan=False, mismatch=False, cold=True, smoke=False,
-                 split=False, numeric=False, cut=None, wrong_shape=False, miss=False, strict=False):
-        name = "delete8191" if split else "delete8192"
+                 split=False, numeric=False, cut=None, wrong_shape=False, miss=False, strict=False,
+                 tiled=False):
+        name = "wrap-after" if tiled else "delete8191" if split else "delete8192"
         args = SimpleNamespace(timeout=1, smoke=smoke, dflash2=None, strict_logits=strict,
                                split_cold=split, numeric_logits=numeric, prefill_cut=cut, max_chunk=2048,
-                               cold_cases=(name,) if cold else ())
+                               inplace_reuse="tiled" if tiled else "lcp", cold_cases=(name,) if cold else ())
         turns = trial(name)
         sessions = []
         output = []
@@ -203,7 +227,8 @@ class Probe(unittest.TestCase):
             turn = turns[i-1] if port == 1 else turns[1]
             self.assertEqual(body, turn.body)
             n = len(turn.ids)
-            hit = (4097 if split else 4096) if i == 2 and not smoke and not miss else 0
+            expected_hit = 9728 if tiled else 4097 if split else 4096
+            hit = expected_hit if i == 2 and not smoke and not miss else 0
             status = dict(req_id=f"req-{i}", ttft_ms=5.1, total_ms=6.7, cancelled=False,
                           error="", finish_reason="length", completion_tokens=1,
                           prompt_tokens=n, cached_tokens=hit)
@@ -214,10 +239,12 @@ class Probe(unittest.TestCase):
                 c = diagnostic(turns[0] if i == 2 else None, turn, hit)["cache"]
                 fields = " ".join(f"{k}={v}" for k, v in c.items())
                 prompt_hash = "a"*64 if wrong_input else turn.digest
-                if split or numeric:
+                if split or numeric or tiled:
                     pos = hit
                     while pos < n:
                         size = min(args.max_chunk, (session.cut if pos < session.cut else n) - pos)
+                        if tiled and pos == 9728 and not wrong_shape:
+                            size = 512
                         observed = size + int(wrong_shape and port == 3)
                         lines.append(f"[mg-prefill] req={i} slot=0 pos={pos} rows={observed} prompt={n} "
                                      f"hit={hit} cut={session.cut} checkpoint=0 encoder=0")
@@ -238,11 +265,24 @@ class Probe(unittest.TestCase):
                         choices=[dict(message=dict(content="sensitive text"), finish_reason="length")])
 
         with mock.patch.object(cache, "server", server), mock.patch.object(cache, "http", http):
-            failures = cache.run_case(args, name, turns, GEO, output.append)
+            failures = cache.run_case(args, name, turns, TILED if tiled else GEO, output.append)
         self.assertEqual(len(sessions), (3 if split and not miss else 2) if cold else 1)
         self.assertNotIn("sensitive", json.dumps(output))
         self.assertNotIn("const int answer", json.dumps(output))
         return failures, output
+
+    def test_tiled_proof_with_and_without_cut(self):
+        failures, rows = self.exercise(tiled=True)
+        self.assertFalse(failures)
+        self.assertEqual(rows[1]["prefill_rows"], [512, 1])
+        self.assertEqual(rows[1]["tile_rows_reused"], 1536)
+        self.assertEqual(rows[2]["prefill_rows"], [2048] * 5 + [1])
+        failures, rows = self.exercise(tiled=True, split=True, cut=9728)
+        self.assertFalse(failures)
+        self.assertEqual(rows[-1]["prefill_rows"], [2048] * 4 + [1536, 512, 1])
+        self.assertTrue(rows[-1]["suffix_verified"])
+        with self.assertRaisesRegex(ValueError, "prefill partition"):
+            self.exercise(tiled=True, wrong_shape=True)
 
     def test_split_and_numeric(self):
         failures, rows = self.exercise(split=True, numeric=True, cut=4097)
@@ -312,7 +352,9 @@ class CacheProof(unittest.TestCase):
         base = ["--model", ".", "--binary", "probe", "--out", "fresh"]
         self.assertTrue(cache.options(base + ["--prefill-cut", "3"]).split_cold)
         self.assertFalse(cache.options(base).numeric_logits)
+        self.assertEqual(cache.options(base + ["--inplace-reuse", "tiled"]).inplace_reuse, "tiled")
         for extra in (["--smoke", "--numeric-logits"], ["--split-cold", "--plan"],
+                      ["--smoke", "--inplace-reuse", "tiled"],
                       ["--prefill-cut", "0"], ["--numeric-logits", "--cold-cases", "none"]):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cache.options(base + extra)

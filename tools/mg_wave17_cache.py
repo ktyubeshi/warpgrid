@@ -279,7 +279,7 @@ def launch(args, slots, fd):
     env.update(WARPGRID_MG_PREFIX_SNAPS="off", WARPGRID_MG_OPT_PROFILE="m3_ultra")
     if not args.smoke:
         env["WARPGRID_MG_INPLACE_REUSE"] = getattr(args, "inplace_reuse", "lcp")
-    if args.split_cold or args.numeric_logits:
+    if args.split_cold or args.numeric_logits or getattr(args, "inplace_reuse", "") == "tiled":
         env["WARPGRID_MG_PROBE_PREFILL_TRACE"] = "1"
     if getattr(args, "probe_cut", 0):
         env["WARPGRID_MG_PROBE_PREFILL_CUT"] = str(args.probe_cut)
@@ -359,8 +359,9 @@ def request(session, args, turn, number, steps):
         if logits["finite"] != 1 or not 0 <= logits["argmax"] < logits["count"]:
             raise ValueError("nonfinite logits or invalid argmax")
         row.update(cache=cache, logits=logits, ids_sha256=ids["sha256"])
-        if getattr(args, "split_cold", False) or getattr(args, "numeric_logits", False):
-            verify_prefill(row, diags["prefill"], args.max_chunk, getattr(args, "probe_cut", 0))
+        tiled = getattr(args, "inplace_reuse", "") == "tiled"
+        if tiled or getattr(args, "split_cold", False) or getattr(args, "numeric_logits", False):
+            verify_prefill(row, diags["prefill"], args.max_chunk, getattr(args, "probe_cut", 0), tiled)
         elif diags["prefill"]:
             raise ValueError("unexpected prefill trace")
     return row
@@ -374,6 +375,20 @@ class Geometry:
     df2_window: int = 0
     df2_ring: int = 0
     aligned_chunk: int = 0
+    tiled: bool = False
+
+
+def verify_tile(geo, slots, previous, current, candidate, hit):
+    """Check an interior hit against both original, unsplit call partitions."""
+    if (not geo.tiled or slots != 1 or geo.aligned_chunk != 2048 or geo.window != 2048 or
+            geo.df2_window not in (0, 2048)):
+        raise ValueError("reuse includes an incomplete prefill chunk")
+    start = min(previous - 1, candidate) // 2048 * 2048
+    stop = min(current, start + 2048)
+    old_stop = min(previous, start + 2048)
+    if (stop != old_stop or (current == stop) != (previous == old_stop) or stop < 2048 or
+            hit <= start or hit % 128 or stop - hit < 385 or hit + 128 <= min(candidate, stop - 385)):
+        raise ValueError("reuse crosses an incompatible prefill tile")
 
 
 def verify(row, turn, previous, geo):
@@ -390,8 +405,13 @@ def verify(row, turn, previous, geo):
                prompt_rewind=plen-candidate if old else None)
     if not 0 <= hit <= candidate:
         raise ValueError("reuse exceeds tokenized LCP or skips final logits")
-    if geo.aligned_chunk and hit and (hit % geo.aligned_chunk or hit >= plen):
-        raise ValueError("reuse includes an incomplete or generated prefill chunk")
+    if geo.aligned_chunk and hit:
+        if hit >= plen:
+            raise ValueError("reuse includes an incomplete or generated prefill chunk")
+        if hit % geo.aligned_chunk:
+            verify_tile(geo, row.get("slots", 1), plen, n, candidate, hit)
+    if geo.tiled:
+        row["tile_rows_reused"] = hit % geo.aligned_chunk
     if "cache" not in row:
         # B has strict whole-slot matching only. Its verifier HWM and DF2
         # interval are not observable from /status, never certify a rewind.
@@ -433,7 +453,7 @@ def verify(row, turn, previous, geo):
             raise ValueError("reuse exceeds DF2 retention")
 
 
-def verify_prefill(row, parts, chunk, cut):
+def verify_prefill(row, parts, chunk, cut, tiled=False):
     """Certify the actual forward-call partition, including both sides of any cut."""
     n, pos = row["prompt_count"], row["cached"]
     if chunk < 1 or (cut and (pos or not 0 < cut < n)):
@@ -441,7 +461,7 @@ def verify_prefill(row, parts, chunk, cut):
     sizes = []
     for part in parts:
         limit = cut if pos < cut else n
-        size = min(chunk, limit - pos)
+        size = min(chunk - pos % chunk if tiled else chunk, limit - pos)
         if size <= 0 or part != dict(req=row["req"], slot=row["slot"], pos=pos, rows=size,
                                     prompt=n, hit=row["cached"], cut=cut, checkpoint=0, encoder=0):
             raise ValueError("unexpected prefill partition or checkpoint")
@@ -598,8 +618,8 @@ def options(argv):
     p.add_argument("--cxx", default="c++")
     p.add_argument("--max-seq-len", type=int, default=65536)
     p.add_argument("--max-chunk", type=int, default=2048)
-    p.add_argument("--inplace-reuse", choices=("lcp", "aligned"), default="lcp",
-                   help="reuse the exact LCP or only complete non-final prefill chunks")
+    p.add_argument("--inplace-reuse", choices=("lcp", "aligned", "tiled"), default="lcp",
+                   help="reuse the exact LCP, complete non-final chunks, or compatible 128-row tiles")
     p.add_argument("--tokens", type=int, default=16)
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--out", type=Path, help="fresh hash-only JSONL file")
@@ -628,8 +648,8 @@ def options(argv):
         p.error("split and numeric comparisons need a probe run with cold comparisons")
     if args.smoke and args.strict_logits:
         p.error("--strict-logits needs the probe")
-    if args.smoke and args.inplace_reuse == "aligned":
-        p.error("aligned reuse needs the probe")
+    if args.smoke and args.inplace_reuse != "lcp":
+        p.error("aligned and tiled reuse need the probe")
     if (not 1 <= args.draft_k <= 15 or not 1 <= args.max_chunk <= SLACK or
             min(args.tokens, args.timeout, args.max_seq_len) < 1):
         p.error("invalid K, chunk, token limit, timeout or context size")
@@ -650,7 +670,8 @@ def main(argv=None):
     ring = window + (max(args.max_chunk, 16) if args.smoke else SLACK)
     geo = Geometry(window, ring, df2_window,
                    (max(2048, df2_window) + (0 if args.smoke else SLACK)) if df2_window else 0,
-                   args.max_chunk if args.inplace_reuse == "aligned" else 0)
+                   args.max_chunk if args.inplace_reuse != "lcp" else 0,
+                   tiled=args.inplace_reuse == "tiled")
     tests = {}
     with tokenizer(args) as encode:
         for name in args.cases:
@@ -675,6 +696,8 @@ def main(argv=None):
                  max_seq_len=args.max_seq_len, max_chunk=args.max_chunk, prefix_snaps="off",
                  tokens=args.tokens, binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                  **vars(geo))
+    if not geo.tiled:
+        del flags["tiled"]
     if args.split_cold or args.numeric_logits:
         flags.update(split_cold=args.split_cold, numeric_logits=args.numeric_logits,
                      requested_prefill_cut=args.prefill_cut)

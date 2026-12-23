@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/muse_glimmer/tiled_reuse.hpp"
 #include "models/muse_glimmer/weight_pack.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
 #ifdef WARPGRID_METAL_PRECOMPILED
@@ -6849,6 +6850,49 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
         impl_->record_cb_completed(cb);
         mg_require_completed(cb, "Metal cache reset");
     }
+}
+
+bool MuseGlimmerModel::supports_tiled_prefill_reuse() const {
+    static_assert(Impl::kPrefillDeqMin == kMgReuseMinRows &&
+                  Impl::kPrefillMpp64Max + 1 == kMgReuseMinRows);
+    const auto& p = *impl_;
+    MgTiledReuseRoute route;
+    route.profile = p.opt_profile_effective;
+    route.m3_ultra = mg_is_m3_ultra_gpu_name(p.gpu_name.c_str());
+    route.metal4 = p.metal4_lib;
+    route.adaptive_bf16 = p.prefill_gemm_mode != 0 && p.has_e5_bf16_qkvg(true) &&
+                          p.has_e5_bf16_swiglu_ep(true) && p.p_k_kv_write != nil;
+    route.stock_prefill = !profile_stages && !spec_ngram && !p.resident_bf16_active &&
+                          p.kv_only_prefill_mode == 3 && p.attn_split_kv_mode == -1 &&
+                          !p.w9_direct && !p.w9_sg4 && !p.w9_flat && p.w10_tile == "off";
+    const auto adaptive_int4 = [](const MetalNvfp4Weight& w) {
+        return w.is_int4 && w.N && w.K && (w.K & 255u) == 0u;
+    };
+    route.target_int4 = p.int4_psos_ready && p.layers.size() == 52;
+    route.unsplit_devq64 = true;
+    for (const auto& layer : p.layers) {
+        route.target_int4 &= adaptive_int4(layer.q_proj) && adaptive_int4(layer.k_proj) &&
+            adaptive_int4(layer.v_proj) && adaptive_int4(layer.gate_proj) && adaptive_int4(layer.o_proj) &&
+            adaptive_int4(layer.mlp_gate_proj) && adaptive_int4(layer.mlp_up_proj) && adaptive_int4(layer.mlp_down_proj);
+        // Check actual PSOs, scratch and geometry at both ends of the route.
+        // For T > 256 only the effective context threshold (2048) matters.
+        for (int rows : {kMgReuseMinRows, kMgReuseChunk}) {
+            const auto plan = p.make_attn_plan(layer, cfg, rows, kMgReuseChunk - rows,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, p.gqa_attn_mode);
+            route.unsplit_devq64 &= mg_tiled_attention(plan);
+        }
+    }
+    route.has_df2 = p.df2_loaded;
+    if (route.has_df2) {
+        // Context projection uses the same large-row GEMM. Draft-only fusion
+        // is restricted to at most 16 rows and cannot intercept these commits.
+        route.df2_same_tiles = p.df2_window == kMgReuseChunk && p.df2_aux_stride >= kMgReuseChunk &&
+            p.df2_kv_cap >= kMgReuseChunk && p.b_aux_taps != nil && adaptive_int4(p.df2_fc) &&
+            !p.df2_layers.empty() && p.df2_layers.size() == (size_t)p.df2_num_layers;
+        for (const auto& layer : p.df2_layers)
+            route.df2_same_tiles &= adaptive_int4(layer.k_proj) && adaptive_int4(layer.v_proj);
+    }
+    return mg_tiled_reuse_supported(cfg, route, max_batch_tokens, max_slots, num_snapshots);
 }
 
 int MuseGlimmerModel::dspark_kv_cap() const {

@@ -184,6 +184,7 @@ public:
     const float* last_prefill_logits() const;
     int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
+    bool supports_tiled_prefill_reuse() const;
     size_t kv_bytes_allocated() const;
     void fill_runtime_profile(RuntimeProfile& p) const;
     bool prefers_fixed_spec_k() const;

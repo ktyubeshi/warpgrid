@@ -17156,6 +17156,108 @@ int main(int argc, char** argv) {
     run_test("test_sampling_defaults_and_explicit_greedy", test_sampling_defaults_and_explicit_greedy);
     run_test("test_dflash2_speculative_temperature_gate", test_dflash2_speculative_temperature_gate);
     run_test("test_dflash2_inplace_prefix_resume", test_dflash2_inplace_prefix_resume);
+    run_test("muse_glimmer_tiled_prefill_reuse", []() {
+        using namespace ink;
+        MuseGlimmerConfig cfg;
+        MgTiledReuseRoute ok;
+        ok.profile = MgOptProfile::M3Ultra;
+        ok.m3_ultra = ok.metal4 = ok.target_int4 = ok.adaptive_bf16 = true;
+        ok.stock_prefill = ok.unsplit_devq64 = true;
+        auto supports = [&](const MgTiledReuseRoute& route) {
+            return mg_tiled_reuse_supported(cfg, route, 2048, 1, 0);
+        };
+        EXPECT_TRUE(supports(ok));
+        EXPECT_TRUE(!mg_tiled_reuse_supported(cfg, ok, 1024, 1, 0));
+        EXPECT_TRUE(!mg_tiled_reuse_supported(cfg, ok, 2048, 2, 0));
+        EXPECT_TRUE(!mg_tiled_reuse_supported(cfg, ok, 2048, 1, 1));
+        for (auto field : {&MgTiledReuseRoute::m3_ultra, &MgTiledReuseRoute::metal4,
+                           &MgTiledReuseRoute::target_int4, &MgTiledReuseRoute::adaptive_bf16,
+                           &MgTiledReuseRoute::stock_prefill, &MgTiledReuseRoute::unsplit_devq64}) {
+            auto bad = ok;
+            bad.*field = false;
+            EXPECT_TRUE(!supports(bad));
+        }
+        ok.has_df2 = true;
+        EXPECT_TRUE(!supports(ok));
+        ok.df2_same_tiles = true;
+        EXPECT_TRUE(supports(ok));
+        cfg.num_key_value_heads = 4;
+        EXPECT_TRUE(!supports(ok));
+        cfg.num_key_value_heads = 2;
+        ok.profile = MgOptProfile::M3UltraFast;
+        EXPECT_TRUE(!supports(ok));
+
+        MgAttnPlanInput a;
+        a.Hq = 32; a.Hkv = 2; a.HD = 128;
+        a.metal4_lib = a.has_qk_gqa = a.has_gqa_devq64 = true;
+        a.q_gqa_cap_tokens = 2048;
+        a.sliding_window = 2048;
+        for (bool sliding : {false, true}) {
+            a.is_sliding = sliding;
+            a.kv_cap = sliding ? 10240 : 65536;
+            for (uint32_t end : {2048u, 10240u, 32768u}) {
+                for (uint32_t rows = 385; rows <= 2048; ++rows) {
+                    a.T = rows;
+                    a.start_pos = end - rows;
+                    EXPECT_TRUE(mg_tiled_attention(muse_glimmer_resolve_attention_plan(a)));
+                }
+            }
+        }
+        a.start_pos = 0; a.T = 2047;
+        EXPECT_TRUE(!mg_tiled_attention(muse_glimmer_resolve_attention_plan(a)));
+        a.T = 2048; a.split_kv_mode = 8;
+        EXPECT_TRUE(!mg_tiled_attention(muse_glimmer_resolve_attention_plan(a)));
+
+        EXPECT_EQ(mg_tiled_prefill_hit(10236, 8192, 10241, 10241), 9728);
+        EXPECT_EQ(mg_tiled_prefill_hit(10234, 8192, 10239, 10239), 9728);
+        EXPECT_EQ(mg_tiled_prefill_hit(12287, 10240, 12288, 12288), 11776);
+        EXPECT_EQ(mg_tiled_prefill_hit(12287, 10240, 12288, 12297), 10240);
+        EXPECT_EQ(mg_tiled_prefill_hit(12287, 10240, 12297, 12288), 10240);
+        EXPECT_EQ(mg_tiled_prefill_hit(12284, 10240, 12288, 12287), 10240);
+        EXPECT_EQ(mg_tiled_prefill_hit(10236, 8192, 10241, 12012), 9728);
+        EXPECT_EQ(mg_tiled_prefill_hit(10236, 8192, 0, 10241), 8192);
+        EXPECT_EQ(mg_tiled_prefill_hit(10236, 8192, 8200, 10241), 8192);
+        EXPECT_EQ(mg_tiled_prefill_hit(2046, 0, 2047, 2047), 0);
+        EXPECT_EQ(mg_tiled_prefill_hit(2047, 0, 2048, 2048), 1536);
+        EXPECT_EQ(mg_tiled_prefill_hit(2559, 2048, 2560, 2560), 2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(2560, 2048, 2561, 2561), 2176);
+        EXPECT_EQ(mg_tiled_prefill_hit(2175, 2048, 2561, 2561), 2048);
+
+        // Every final shape, both sides of each 128-row boundary. The
+        // trailing MPP panel and the next query tile keep their positions.
+        constexpr int base = 8192;
+        for (int size = 1; size <= 2048; ++size) {
+            const int prompt = base + size;
+            for (int skip = 0; skip < size; skip += 128) {
+                for (int raw : {base + skip, std::min(base + skip + 127, prompt - 1)}) {
+                    const int hit = mg_tiled_prefill_hit(raw, base, prompt, prompt);
+                    EXPECT_TRUE(hit <= raw && hit >= base && hit % 128 == 0);
+                    EXPECT_TRUE(hit == base || prompt - hit >= 385);
+                    EXPECT_EQ((prompt - hit) % 128, size % 128);
+                    EXPECT_TRUE(mg_tiled_complete_step(base, hit, hit, prompt - hit, prompt));
+                }
+            }
+        }
+        EXPECT_EQ(mg_tiled_prefill_limit(9728), 512);
+        EXPECT_EQ(mg_tiled_prefill_limit(10240), 2048);
+        EXPECT_TRUE(mg_tiled_complete_step(8192, 9728, 9728, 512, 10241));
+        EXPECT_TRUE(mg_tiled_complete_step(10240, 9728, 10240, 1, 10241));
+        EXPECT_TRUE(!mg_tiled_complete_step(8192, 9728, 9728, 513, 10241));
+        EXPECT_TRUE(!mg_tiled_complete_step(8192, 9728, 9728, 384, 10112));
+        EXPECT_TRUE(!mg_tiled_complete_step(8192, 9728, 9600, 640, 10241));
+        EXPECT_TRUE(!mg_tiled_complete_step(8192, 9727, 9727, 513, 10241));
+        // A rounded hit still has to satisfy both existing rewind checks.
+        EXPECT_TRUE(!can_resume_sliding_kv_in_place(9728, 17921, 8192, 0, 2048));
+        EXPECT_TRUE(!can_resume_dspark_in_place(7681, 10241, 9728, 10241, 2048, 10240));
+        auto retained = [](int hit) {
+            return can_resume_sliding_kv_in_place(hit, 10241, 8192, 0, 2048) &&
+                   can_resume_dspark_in_place(7681, 10241, hit, 10241, 2048, 10240);
+        };
+        EXPECT_EQ(mg_checked_prefill_hit(9728, true, retained), 8192);
+        EXPECT_EQ(mg_checked_prefill_hit(9728, false, retained), 0);
+        EXPECT_EQ(mg_checked_prefill_hit(9728, true, [](int) { return false; }), 0);
+        EXPECT_EQ(mg_checked_prefill_hit(9728, true, [](int) { return true; }), 9728);
+    });
     run_test("muse_glimmer_metal_inplace_prefix_cache_contract", []() {
 #if defined(WARPGRID_METAL)
         static_assert(requires(const ink::MuseGlimmerModel& m) {

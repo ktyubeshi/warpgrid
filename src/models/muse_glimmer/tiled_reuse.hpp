@@ -1,0 +1,83 @@
+#pragma once
+#include "models/muse_glimmer/config.hpp"
+#include <algorithm>
+
+namespace ink {
+
+// Large INT4 prefill uses complete 128-row BF16 MPP tiles and a separate
+// trailing panel. Below 385 rows the projection dispatch changes. DevQ64
+// groups four tokens per query tile at 32 query heads and two KV heads.
+inline constexpr int kMgReuseChunk = 2048;
+inline constexpr int kMgReuseTile = 128;
+inline constexpr int kMgReuseMinRows = 385;
+
+struct MgTiledReuseRoute {
+    MgOptProfile profile = MgOptProfile::Legacy;
+    bool m3_ultra = false;
+    bool metal4 = false;
+    bool target_int4 = false;
+    bool adaptive_bf16 = false;
+    bool stock_prefill = false;
+    bool unsplit_devq64 = false;
+    bool has_df2 = false;
+    bool df2_same_tiles = false;
+};
+
+inline bool mg_tiled_attention(const MgAttnPlan& plan) {
+    return plan.kernel == MgAttnKernel::GqaDevq64 && plan.splits_actual == 1 &&
+           plan.splits_requested == 1 && !plan.uses_reduce;
+}
+
+inline bool mg_tiled_reuse_supported(const MuseGlimmerConfig& cfg, const MgTiledReuseRoute& r,
+                                      int chunk, int slots, int snapshots) {
+    return chunk == kMgReuseChunk && slots == 1 && snapshots == 0 &&
+           r.profile == MgOptProfile::M3Ultra && r.m3_ultra && r.metal4 &&
+           r.target_int4 && r.adaptive_bf16 && r.stock_prefill && r.unsplit_devq64 &&
+           (!r.has_df2 || r.df2_same_tiles) &&
+           cfg.num_hidden_layers == 52 && cfg.hidden_size == 6656 && cfg.intermediate_size == 19968 &&
+           cfg.num_attention_heads == 32 && cfg.num_key_value_heads == 2 && cfg.head_dim == 128 &&
+           cfg.sliding_window == kMgReuseChunk && cfg.sliding_window_size == kMgReuseChunk;
+}
+
+// The caller has already computed the ordinary aligned hit. Extend it only
+// inside the same prefill call in both prompts. In particular, crossing a
+// previous final chunk would mix KV-only and final-layer projections.
+inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt, int prompt) {
+    if (aligned < 0 || aligned % kMgReuseChunk || candidate <= aligned ||
+        previous_prompt <= aligned || prompt <= aligned) return aligned;
+    const int before = previous_prompt - aligned;
+    const int after = prompt - aligned;
+    if ((before <= kMgReuseChunk || after <= kMgReuseChunk) && before != after) return aligned;
+    const int rows = std::min(kMgReuseChunk, after);
+    // Short first prompts may use legacy attention even above the MPP threshold.
+    if (aligned + rows < kMgReuseChunk || rows < kMgReuseMinRows + kMgReuseTile) return aligned;
+    const int skip = std::min(candidate - aligned, rows - kMgReuseMinRows);
+    return aligned + (skip / kMgReuseTile) * kMgReuseTile;
+}
+
+// A shorter replay can require old DF2 rows that the full aligned replay
+// could rebuild. Recheck both watermarks before falling back to that replay.
+template<typename Retained>
+inline int mg_checked_prefill_hit(int proposed, bool tiled, Retained retained) {
+    if (retained(proposed)) return proposed;
+    if (tiled && proposed % kMgReuseChunk) {
+        const int base = proposed - proposed % kMgReuseChunk;
+        if (retained(base)) return base;
+    }
+    return 0;
+}
+
+// Rejoin the cold partition at the very next boundary. Later calls must keep
+// their original starts and sizes, including a one-row or other short tail.
+inline int mg_tiled_prefill_limit(int pos) {
+    return kMgReuseChunk - pos % kMgReuseChunk;
+}
+
+inline bool mg_tiled_complete_step(int base, int hit, int pos, int rows, int prompt) {
+    if (base < 0 || base % kMgReuseChunk || pos < base || pos >= prompt ||
+        pos - base >= kMgReuseChunk || pos % kMgReuseTile) return false;
+    if (pos != base && (pos != hit || rows < kMgReuseMinRows)) return false;
+    return rows == std::min(prompt - pos, mg_tiled_prefill_limit(pos));
+}
+
+} // namespace ink
