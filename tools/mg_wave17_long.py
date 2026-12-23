@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import resource
@@ -173,6 +174,9 @@ class Progress:
         self.cfg = dict(policy="fixed" if args.dflash2 else "plain", legacy=False,
                         requested_k=args.draft_k if args.dflash2 else None)
         self.lines = []
+        self.ranges = []
+        self.startup = []
+        self.counts = dict.fromkeys(server.SPEC, 0)
         self.commands = Commands(args.layers_per_command)
 
     def configure(self, env):
@@ -186,11 +190,47 @@ class Progress:
     def diagnostics(self):
         return server.parse_lines(self.lines, self.cfg)
 
+    def verify_request(self, row, totals, args, vocab):
+        cap, rounds, _ = self.diagnostics()
+        i, n = row["req"], row["generated"]
+        if (row["slot"] != 0 or row["cache"]["hwm"] > args.max_seq_len or
+                (row["finish"] == "length" and n != args.tokens) or
+                not math.isfinite(row["total_ms"]) or not 0 < row["ttft_ms"] <= row["total_ms"]):
+            raise ValueError("inconsistent request limits or engine timing")
+        if (self.startup != ["[mg-startup] inplace_reuse=exact requested=exact"] or
+                len(self.ranges) != i or
+                self.ranges[-1] != f"[mg-id-range] req={i} count={n} vocab={vocab} invalid=0"):
+            raise ValueError("missing exact replay or valid ID range evidence")
+        if any(req < 1 or req > i for req in rounds):
+            raise ValueError("unexpected verification request")
+        widths = dict(prompt_tokens=row["prompt_count"], completion_tokens=n, finish_reason=row["finish"])
+        server.observed(widths, rounds[i], cap,
+                        SimpleNamespace(tokens=args.tokens, concurrency=1, context=args.max_seq_len))
+        # The first generated token comes from prefill. A full round also
+        # needs room for K drafts and a bonus. EOS can stop within that round.
+        if cap and n > 1 and args.tokens >= cap+2 and str(cap) not in widths["widths"]:
+            raise ValueError("requested K never verified")
+        if any(r["planned"] != cap or r["source"] not in ("df2", "chained", "sampled")
+               for r in rounds[i]):
+            raise ValueError("unexpected fixed-width route")
+        if widths["steps"] != row["spec_steps"]:
+            raise ValueError("round count mismatch")
+        for k in server.SPEC:
+            self.counts[k] += widths[k]
+            if type(totals[k]) is not int or self.counts[k] != totals[k]:
+                raise ValueError("verification trace disagrees with status")
+        return widths
+
     def capture(self, lines):
         start = time.perf_counter()
         for line in lines:
             self.commands.observe(line)
-            if line.startswith((b"[mg-width]", b"[mg-round]", b"[warpgrid] MuseGlimmer DFlash2 loaded:")):
+            if line.startswith(b"[mg-id-range]"):
+                self.ranges.append(line.decode("ascii").strip())
+            if line.startswith(b"[mg-startup] inplace_reuse="):
+                self.startup.append(line.decode("ascii").strip())
+            if line.startswith((b"[mg-width]", b"[mg-round]", b"[mg-elastic-startup]",
+                                b"[warpgrid] MuseGlimmer DFlash2 loaded:")):
                 self.lines.append(line.decode("ascii").strip())
             if line.startswith(b"[mg-prefill]"):
                 _, rec = cache.read_event(line.decode("ascii"))
@@ -289,20 +329,15 @@ def run(args, emit):
             steps, previous = 0, None
             for i, turn in enumerate((cold, cold, edit), 1):
                 transport = Stream(numbers[:3] if i < 3 else numbers[:2]+numbers[3:])
-                row = cache.request(session, args, turn, i, steps, transport=transport)
+                totals = {}
+                row = cache.request(session, args, turn, i, steps, transport=transport, spec_counts=totals)
                 if row["logits"]["count"] != vocab:
                     raise ValueError("unexpected logits geometry")
                 cache.read_logits(session, row)
                 cache.verify(row, turn, previous, geo)
                 observer.commands.check(row)
-                _, rounds, _ = observer.diagnostics()
-                widths = dict(prompt_tokens=row["prompt_count"], completion_tokens=row["generated"],
-                              finish_reason=row["finish"])
-                server.observed(widths, rounds[i], cap,
-                                SimpleNamespace(tokens=args.tokens, concurrency=1, context=args.max_seq_len))
-                if widths["steps"] != row["spec_steps"]:
-                    raise ValueError("round count mismatch")
-                row.update(transport.stats, verification=widths)
+                widths = observer.verify_request(row, totals, args, vocab)
+                row.update(transport.stats, verification=widths, id_range_valid=True)
                 emit(phase=("cold", "repeat", "edit")[i-1], **row)
                 expected = (0, args.length, changed // args.max_chunk * args.max_chunk)[i-1]
                 if row["cached"] != expected:
@@ -312,11 +347,12 @@ def run(args, emit):
                 rows.append(row)
         same = cache.compare_outputs(rows[0], rows[1])
         ok = all(x["ordered"] and x["visible_ms"] is not None for x in rows)
+        exact = all(x["exact_format"] for x in rows)
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        emit(phase="summary", all_ordered=ok, **same,
+        emit(phase="summary", all_ordered=ok, all_exact_format=exact, **same,
              max_child_rss_bytes=usage.ru_maxrss if sys.platform == "darwin" else None)
-        if not ok or not all(same.values()):
-            raise ValueError("retrieval or replay mismatch")
+        if not ok or not exact or not all(same.values()):
+            raise ValueError("retrieval, answer format or replay mismatch")
 
 
 def main(argv=None):

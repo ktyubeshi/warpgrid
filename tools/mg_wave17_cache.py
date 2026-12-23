@@ -328,7 +328,7 @@ def launch(args, slots, fd, *, snapshots=None):
         raise RuntimeError(f"abnormal exit ({proc.returncode}) or unused diagnostics")
 
 
-def request(session, args, turn, number, steps, *, snapshot_parts=None, transport=None):
+def request(session, args, turn, number, steps, *, snapshot_parts=None, transport=None, spec_counts=None):
     port, events = session[:2]
     reply = (transport or http)(port, args.timeout, turn.body)
     diags = diagnostics(events, number, args.smoke)
@@ -342,6 +342,8 @@ def request(session, args, turn, number, steps, *, snapshot_parts=None, transpor
     finish = choice["finish_reason"]
     ttft = status["ttft_ms"]
     rounds = state["speculative"]["steps"] - steps
+    if spec_counts is not None:
+        spec_counts.update(state["speculative"])
     exact = getattr(args, "inplace_reuse", "") == "exact"
     if (state["requests"]["total"] != number or status["req_id"] != f"req-{number}" or
             status["cancelled"] or status["error"] or status["finish_reason"] != finish or

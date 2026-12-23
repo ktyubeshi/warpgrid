@@ -105,6 +105,52 @@ class LongContext(unittest.TestCase):
         with self.assertRaises(ValueError):
             observer.diagnostics()
 
+    def test_verify_near_limit(self):
+        def run(*, budget=128, k=7, end="eos", req=1, invalid=0, count=7, dirty=False,
+                slot=0, extra="", draft=True, emit=True, hwm=0):
+            opts = long.options(["--model", "m", "--out", "p", "--max-seq-len", "1048576",
+                                 "--length", "1048448", "--tokens", str(budget)]
+                                + (["--dflash2", "a"] if draft else []))
+            obs = long.Progress(opts)
+            lines = ["[mg-startup] inplace_reuse=exact requested=exact"]
+            if draft:
+                lines += ["[warpgrid] MuseGlimmer DFlash2 loaded: draft_k=7",
+                          "[mg-width] requested=7 selected=7 configured=7 limit=none block=16 scratch_rows=16 source=df2"]
+            else:
+                lines.append("[mg-width] requested=omitted selected=0 configured=0 limit=none block=0 scratch_rows=16 source=plain")
+            if emit:
+                limit = "none" if k == 7 else "budget"
+                lines.append(f"[mg-round] req={req} slot=0 i=0 pos=1048448 remaining={budget-1} planned=7 "
+                             f"actual={k} verified={k} rows={k+1} accepted={k} committed={k+1} "
+                             f"source=chained limit={limit} end={end}")
+            generated = k + 2 if emit else 2
+            lines.append(f"[mg-id-range] req=1 count={generated} vocab=202048 invalid={invalid}")
+            list(obs.capture(x.encode() for x in lines + [extra]))
+            row = dict(req=1, slot=slot, prompt_count=1048448, generated=generated, spec_steps=int(emit),
+                       cache=dict(hwm=hwm), total_ms=10, ttft_ms=11 if dirty else 5,
+                       finish="stop" if end == "eos" else "length")
+            return obs.verify_request(row, dict(steps=int(emit), accepted=k if emit else 0,
+                                                drafted=count if emit else 0), opts, 202048)
+
+        self.assertEqual(run()["widths"], {"7": 1})
+        self.assertEqual(run(budget=9)["steps"], 1)  # EOS on the last allowed ID.
+        self.assertEqual(run(budget=9, end="length")["steps"], 1)
+        self.assertEqual(run(budget=5, k=3, count=3, end="length")["widths"], {"3": 1})
+        self.assertEqual(run(budget=2, end="length", emit=False)["widths"], {})
+        self.assertEqual(run(emit=False, draft=False)["steps"], 0)
+        for change in (dict(end="length"), dict(emit=False), dict(k=3, count=3), dict(req=2),
+                       dict(invalid=1), dict(count=6), dict(slot=1), dict(hwm=1048577), dict(dirty=True),
+                       dict(extra="[mg-elastic-startup] configured=7")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                run(**change)
+
+    def test_signed_and_prose_are_not_exact(self):
+        expected = ["13245", "32891", "13459"]
+        for content in ("-13245,32891,13459", "Here are the numbers 13245,32891,13459"):
+            result = long.score(content, expected)
+            self.assertTrue(result["ordered"])
+            self.assertFalse(result["exact_format"])
+
 
 class LayerCommands(unittest.TestCase):
     @staticmethod
