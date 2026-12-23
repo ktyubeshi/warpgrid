@@ -1059,7 +1059,15 @@ kernel void mg_nvfp4_gemv_t1(
     }
 }
 
+// The source fallback compiles several models in one translation unit.
+// Both kernels specialize a uint at index 0, separately for each function.
+// Declare the index once. Standalone libraries keep their original names.
+#ifndef WARPGRID_METAL_UINT_FC0
 constant uint kMgMultiM [[function_constant(0)]];
+#define WARPGRID_METAL_UINT_FC0 kMgMultiM
+#else
+#define kMgMultiM WARPGRID_METAL_UINT_FC0
+#endif
 
 inline float4 mg_unpack4(uint w16, float sc) {
     if (kMgNvfp4FastAlu) {

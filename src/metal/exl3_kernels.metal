@@ -5,7 +5,15 @@ using namespace mpp::tensor_ops;
 #endif
 using namespace metal;
 
+// The source fallback compiles several models in one translation unit.
+// Both kernels specialize a uint at index 0, separately for each function.
+// Declare the index once. Standalone libraries keep their original names.
+#ifndef WARPGRID_METAL_UINT_FC0
 constant uint kBitsX2 [[function_constant(0)]];
+#define WARPGRID_METAL_UINT_FC0 kBitsX2
+#else
+#define kBitsX2 WARPGRID_METAL_UINT_FC0
+#endif
 constant float kExl3InvSqrt128 = 0.08838834764831845f;
 
 inline void exl3_fwht128_f4(thread float& v0, thread float& v1, thread float& v2, thread float& v3, uint lane) {
