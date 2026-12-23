@@ -50,3 +50,28 @@ logit digest, both response channels, length and stop reason with the
 control. Also check the final fresh replay in each run. An echo of the
 same prompt is an independent test of the greedy replay path. Keep the
 timing of that operation separate from a conversation append.
+
+## M3 Ultra results
+
+The standalone model checks passed 12 strict extensions with the
+INT4 K=7 assistant and three without it. They included extending
+4,096 tokens by one, preserving a completed last call that becomes
+a KV-only call, a change of partition at 12,288 and a short suffix
+before a further partial call. The checked caches, first logits,
+predicted IDs and subsequent round matched a fresh run at each shape.
+
+A one-slot diagnostic session at `6c5209d` used 11 requests to
+grow to 16,384 tokens. Wave 38 with both short and append options
+recomputed 21,376 tokens across those requests, versus 30,592 with
+Wave 36. The seven appends reread 256 shared tokens, down from
+9,088. The one remaining overlap was the previous 256-row final
+call. All 11 prompt and output digests, the initial logits and
+stop reasons agreed across the two builds. Each final prompt was
+also checked in a new process. The KV allocation was 1,006 MiB in
+both cases. The repeat did no prefill. Correcting a value three
+turns earlier still required 4,608 rows in both builds.
+
+The regular test target on this build passed 414 Python tests, 440
+host tests and 103 Metal tests, plus the mock Metal submissions.
+Four host fixtures that refer to unavailable third-party GGUF files
+skipped their internal checks.
