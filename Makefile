@@ -9,7 +9,7 @@ COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp
 COMMON_HDRS += src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/host_test_filter.hpp src/exl3_format.hpp src/exl3_math.hpp
 
 COMMON_HDRS += src/models/muse_glimmer/tree_plan.hpp src/models/muse_glimmer/tree_round.hpp
-COMMON_HDRS += src/models/muse_glimmer/tiled_reuse.hpp src/models/muse_glimmer/greedy_replay.hpp src/models/muse_glimmer/snapshot_reuse.hpp
+COMMON_HDRS += src/models/muse_glimmer/tiled_reuse.hpp src/models/muse_glimmer/tiled_config.hpp src/models/muse_glimmer/greedy_replay.hpp src/models/muse_glimmer/snapshot_reuse.hpp
 
 ifeq ($(UNAME_S),Darwin)
 CXX := clang++

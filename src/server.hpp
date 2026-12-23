@@ -6,7 +6,7 @@
 #include "prefix_cache.hpp"
 #include "models/ergo/hicache.hpp"
 #include "models/muse_glimmer/config.hpp"
-#include "models/muse_glimmer/tiled_reuse.hpp"
+#include "models/muse_glimmer/tiled_config.hpp"
 #include "models/muse_glimmer/greedy_replay.hpp"
 #include "models/muse_glimmer/snapshot_reuse.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
@@ -76,12 +76,6 @@ inline bool can_resume_dspark_in_place(
     if (df2_swa <= 0) return true;
     int eff_cap = std::max(df2_swa, df2_cap);
     return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
-}
-
-// Unset and unknown modes preserve the cold partition. The explicit lcp
-// diagnostic can reproduce the historical partial-row numerical drift.
-inline bool mg_align_inplace_prefix(bool muse_metal, bool inplace, const char* mode) {
-    return muse_metal && inplace && (!mode || std::strcmp(mode, "lcp") != 0);
 }
 
 // Reusing a partial prompt chunk changes the projection and attention shapes
@@ -278,122 +272,22 @@ class OpenAIServer : public HttpServerBase {
         std::vector<int> slot_inplace_min_swa(max_slots, 0);
 #if defined(WARPGRID_METAL)
         const bool mg_metal = tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer;
-        const char* reuse_policy = mg_metal && use_inplace_cache
-            ? std::getenv("WARPGRID_MG_INPLACE_REUSE") : nullptr;
-        const bool combined = reuse_policy && std::strcmp(reuse_policy, "exact+tiled") == 0;
-        const bool request_tiles = combined || (reuse_policy && std::strcmp(reuse_policy, "tiled") == 0);
-        const bool request_exact = combined || (reuse_policy && std::strcmp(reuse_policy, "exact") == 0);
-        const bool replay_enabled = [&] {
-            if constexpr (requires { model_.last_prefill_logits(); model_.spec_ngram;
-                                     model_.flush_pending_dspark_commit(); })
-                return request_exact && !model_.spec_ngram && inplace_max_trunc > 0;
-            return false;
-        }();
-        const bool align_prefill = mg_align_inplace_prefix(mg_metal, use_inplace_cache, reuse_policy);
-        const bool int4_tiles = [&] {
-            if constexpr (requires(const ModelT& m) { m.supports_tiled_prefill_reuse(); })
-                return request_tiles && model_.supports_tiled_prefill_reuse();
-            return false;
-        }();
-        const char* nv_mode = request_tiles ? std::getenv("WARPGRID_MG_NVFP4_TILED_PREFILL") : nullptr;
-        const bool nvfp4_tiles = [&] {
-            if constexpr (requires(const ModelT& m) { m.supports_native_nvfp4_tiled_prefill_reuse(); })
-                return !int4_tiles && nv_mode && !std::strcmp(nv_mode, "1") &&
-                       model_.supports_native_nvfp4_tiled_prefill_reuse();
-            return false;
-        }();
-        if (nv_mode && !std::strcmp(nv_mode, "1"))
-            fprintf(stderr, "[mg-startup] nvfp4_tiled_prefill=%d requested=1\n", int(nvfp4_tiles));
-        const bool tiled_prefill = int4_tiles || nvfp4_tiles;
-        const char* short_mode = request_tiles ? std::getenv("WARPGRID_MG_SHORT_TILED_PREFILL") : nullptr;
-        const bool short_tiles = [&] {
-            if constexpr (requires(ModelT& m) { m.supports_short_tiled_prefill_reuse();
-                                               m.short_tiled_prefill_scope(0, 0, 0, 0); })
-                return int4_tiles && short_mode && !std::strcmp(short_mode, "1") &&
-                       model_.supports_short_tiled_prefill_reuse();
-            return false;
-        }();
-        if (short_mode && !std::strcmp(short_mode, "1"))
-            fprintf(stderr, "[mg-startup] short_tiled_prefill=%d requested=1\n", int(short_tiles));
-        const char* append_mode = request_tiles ? std::getenv("WARPGRID_MG_APPEND_TILED_PREFILL") : nullptr;
-        const bool append_tiles = [&] {
-            if constexpr (requires(const ModelT& m) { m.supports_short_tiled_prefill_reuse(); })
-                return int4_tiles && append_mode && !std::strcmp(append_mode, "1") &&
-                       (short_tiles || model_.supports_short_tiled_prefill_reuse());
-            return false;
-        }();
-        if (append_mode && !std::strcmp(append_mode, "1"))
-            fprintf(stderr, "[mg-startup] append_tiled_prefill=%d requested=1\n", int(append_tiles));
-        const char* partial_mode = request_tiles ? std::getenv("WARPGRID_MG_PARTIAL_TILED_PREFILL") : nullptr;
-        const bool partial_tiles = [&] {
-            if constexpr (requires(ModelT& m) { m.supports_short_final_tiled_prefill_reuse();
-                                               m.short_final_tiled_prefill_scope(0, 0, 0, 0, 0); })
-                return short_tiles && partial_mode && !std::strcmp(partial_mode, "1") &&
-                       model_.supports_short_final_tiled_prefill_reuse();
-            return false;
-        }();
-        if (partial_mode && !std::strcmp(partial_mode, "1"))
-            fprintf(stderr, "[mg-startup] partial_tiled_prefill=%d requested=1\n", int(partial_tiles));
-        const char* fine_mode = request_tiles ? std::getenv("WARPGRID_MG_FINE_APPEND") : nullptr;
-        const bool fine_requested = fine_mode && !std::strcmp(fine_mode, "1");
-        const bool fine_append = [&] {
-            if constexpr (requires(ModelT& m) { m.supports_fine_tiled_append();
-                                               m.fine_tiled_append_scope(0, 0, 0, 0, 0, 0); })
-                return fine_requested && partial_tiles && append_tiles && model_.supports_fine_tiled_append();
-            return false;
-        }();
-        if (fine_requested)
-            fprintf(stderr, "[mg-startup] fine_append=%d requested=1\n", int(fine_append));
-        const auto direct_mode = [&](int panel, const char* key) {
-            const char* mode = request_tiles ? std::getenv(key) : nullptr;
-            if (!mode || std::strcmp(mode, "1")) return false;
-            bool enabled = false;
-            if constexpr (requires(ModelT& m) { m.supports_direct_tiled_append(0);
-                                               m.direct_tiled_append_scope(0, 0, 0, 0, 0, 0, 0); })
-                enabled = partial_tiles && append_tiles && model_.supports_direct_tiled_append(panel);
-            fprintf(stderr, "[mg-startup] direct%d_append=%d requested=1\n", panel, int(enabled));
-            return enabled;
-        };
-        const bool direct32_append = direct_mode(32, "WARPGRID_MG_DIRECT32_APPEND");
-        const bool direct64_append = direct_mode(64, "WARPGRID_MG_DIRECT64_APPEND");
-        const int first_append = [&] {
-            const char* mode = request_tiles ? std::getenv("WARPGRID_MG_FIRST_APPEND") : nullptr;
-            if (!mode || !std::strcmp(mode, "0")) return 0;
-            const int align = !std::strcmp(mode, "128") ? 128 : !std::strcmp(mode, "32") ? 32 : 0;
-            int enabled = 0;
-            if constexpr (requires(ModelT& m) { m.supports_first_tiled_append(0);
-                                               m.first_tiled_append_scope(0, 0, 0, 0, 0, 0, 0); })
-                if (align && partial_tiles && append_tiles && model_.supports_first_tiled_append(align))
-                    enabled = align;
-            fprintf(stderr, "[mg-startup] first_append=%d requested=%d\n", enabled, align);
-            return enabled;
-        }();
-        const bool fine_edit = [&] {
-            const char* mode = request_tiles ? std::getenv("WARPGRID_MG_FINE_EDIT") : nullptr;
-            if (!mode || std::strcmp(mode, "1")) return false;
-            bool enabled = false;
-            if constexpr (requires(ModelT& m) { m.supports_fine_tiled_edit();
-                                               m.fine_tiled_edit_scope(0, 0, 0, 0, 0, 0, 0); })
-                enabled = replay_enabled && partial_tiles && append_tiles && model_.supports_fine_tiled_edit();
-            fprintf(stderr, "[mg-startup] fine_edit=%d requested=1\n", int(enabled));
-            return enabled;
-        }();
-        if (request_tiles || request_exact) {
-            const char* effective = replay_enabled ? (tiled_prefill ? "exact+tiled" : "exact")
-                                                   : (tiled_prefill ? "tiled" : "aligned");
-            fprintf(stderr, "[mg-startup] inplace_reuse=%s requested=%s\n", effective, reuse_policy);
-        }
+        auto tiles = mg_resolve_tiled_config(model_, mg_metal, use_inplace_cache, inplace_max_trunc, std::getenv);
+        tiles.log_startup();
 #else
-        constexpr bool nvfp4_tiles = false;
-        constexpr bool mg_metal = false, align_prefill = false, tiled_prefill = false, replay_enabled = false;
-        constexpr bool short_tiles = false, append_tiles = false, partial_tiles = false, fine_append = false;
-        constexpr bool direct32_append = false, direct64_append = false, fine_edit = false;
-        constexpr int first_append = 0;
+        constexpr bool mg_metal = false;
+        constexpr MgTiledConfig tiles{};
 #endif
-        bool branch_tiles = false;  // Resolved with the effective speculation policy below.
+        const bool align_prefill = tiles.align_prefill, replay_enabled = tiles.effective.exact;
+        const bool tiled_prefill = tiles.effective.tiled, nvfp4_tiles = tiles.effective.nvfp4;
+        const bool fine_edit = tiles.effective.fine_edit;
+        const bool& branch_tiles = tiles.effective.branch;  // Resolved after W8 initialization below.
+        const auto& tile_options = tiles.effective.options;
+        const bool short_tiles = tile_options.short_tiles, append_tiles = tile_options.append_tiles;
+        const bool partial_tiles = tile_options.partial_tiles, fine_append = tile_options.fine_append;
+        const bool direct32_append = tile_options.direct32_append, direct64_append = tile_options.direct64_append;
+        const int first_append = tile_options.first_append;
         const bool direct_append = direct32_append || direct64_append;
-        const MgTiledOptions tile_options{short_tiles, append_tiles, partial_tiles, fine_append,
-                                          direct32_append, direct64_append, first_append};
         std::vector<int> slot_chunk_end(align_prefill ? max_slots : 0, 0);
         std::vector<int> slot_prompt_end(tiled_prefill ? max_slots : 0, 0);
         std::vector<MgGreedyReplay> greedy_replay(replay_enabled ? max_slots : 0);
@@ -796,17 +690,17 @@ class OpenAIServer : public HttpServerBase {
                         w8_route_s.max_w(), model_.draft_k, d.int4_three_row.c_str(), d.quant_format.c_str());
             }
         }
-        const char* branch_mode = is_mg ? std::getenv("WARPGRID_MG_BRANCH_TILES") : nullptr;
-        if (branch_mode && !std::strcmp(branch_mode, "1")) {
-            if constexpr (requires(ModelT& m) { m.supports_branch_tiles(); m.branch_tile_hit(0, 0, 0, 0); })
-                branch_tiles = replay_enabled && partial_tiles && append_tiles && mg_fixed_k &&
-                               w8_route_s.mode() == MgW8RouteMode::Off &&
-                               !fine_append && !direct_append && !first_append && !fine_edit &&
-                               model_.supports_branch_tiles();
 #ifdef WARPGRID_MG_SERVER_PARITY
-            if (cache_probe.cut) branch_tiles = false;
+        const bool probe_cut = cache_probe.cut;
+#else
+        constexpr bool probe_cut = false;
 #endif
+        tiles.resolve_branch(model_, mg_fixed_k, w8_route_s.mode() != MgW8RouteMode::Off, probe_cut);
+        if (tiles.requested.branch)
             fprintf(stderr, "[mg-startup] branch_tiles=%d requested=1\n", int(branch_tiles));
+        if (mg_diag) {
+            if (const char* reason = tiles.first_fallback())
+                fprintf(stderr, "[mg-tile-fallback] reason=%s\n", reason);
         }
         (void)eff_mg_spec_policy;
 #else

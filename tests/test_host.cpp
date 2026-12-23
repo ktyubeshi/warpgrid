@@ -17518,6 +17518,119 @@ int main(int argc, char** argv) {
         EXPECT_EQ(mg_fine_edit_hit(2048,4080,4080,4137),0);
     });
 
+    run_test("muse_glimmer_tiled_config", []() {
+        using namespace ink;
+        struct Base {
+            bool int4 = true, native = false;
+            constexpr bool supports_tiled_prefill_reuse() const { return int4; }
+            constexpr bool supports_native_nvfp4_tiled_prefill_reuse() const { return native; }
+            constexpr bool supports_short_tiled_prefill_reuse() const { return true; }
+        };
+        struct Model : Base {
+            bool spec_ngram = false;
+            void last_prefill_logits() {}
+            void flush_pending_dspark_commit() {}
+            void short_tiled_prefill_scope(int,int,int,int) {}
+            void short_final_tiled_prefill_scope(int,int,int,int,int) {}
+            void fine_tiled_append_scope(int,int,int,int,int,int) {}
+            void direct_tiled_append_scope(int,int,int,int,int,int,int) {}
+            void first_tiled_append_scope(int,int,int,int,int,int,int) {}
+            void fine_tiled_edit_scope(int,int,int,int,int,int,int) {}
+            void branch_tile_hit(int,int,int,int) {}
+            constexpr bool supports_short_final_tiled_prefill_reuse() const { return true; }
+            constexpr bool supports_fine_tiled_append() const { return true; }
+            constexpr bool supports_direct_tiled_append(int panel) const { return panel == 32 || panel == 64; }
+            constexpr bool supports_first_tiled_append(int a) const { return a == 32 || a == 128; }
+            constexpr bool supports_fine_tiled_edit() const { return true; }
+            constexpr bool supports_branch_tiles() const { return true; }
+        } model;
+        // Candidate m3-ultra-coding settings. No preset or process environment changes.
+        struct Env {
+            const char* mode = "exact+tiled";
+            const char* fine = "1";
+            const char* first = nullptr;
+            bool append = true, extra = false, branch = false, native = false;
+            constexpr const char* operator()(std::string_view key) const {
+                if (key == "WARPGRID_MG_INPLACE_REUSE") return mode;
+                if (key == "WARPGRID_MG_SHORT_TILED_PREFILL" || key == "WARPGRID_MG_PARTIAL_TILED_PREFILL") return "1";
+                if (key == "WARPGRID_MG_APPEND_TILED_PREFILL" && append) return "1";
+                if (key == "WARPGRID_MG_FINE_APPEND") return fine;
+                if (key == "WARPGRID_MG_FIRST_APPEND") return first;
+                if (key == "WARPGRID_MG_NVFP4_TILED_PREFILL" && native) return "1";
+                if (key == "WARPGRID_MG_BRANCH_TILES" && branch) return "1";
+                if (extra && (key == "WARPGRID_MG_DIRECT32_APPEND" || key == "WARPGRID_MG_DIRECT64_APPEND" ||
+                              key == "WARPGRID_MG_FINE_EDIT")) return "1";
+                return nullptr;
+            }
+        };
+        auto resolve = [&](Env env, bool mg = true, bool inplace = true, int slack = 8192) {
+            return mg_resolve_tiled_config(model, mg, inplace, slack, env);
+        };
+        auto c = resolve({});
+        const auto& e = c.effective;
+        const auto& o = e.options;
+        EXPECT_TRUE(c.align_prefill && e.exact && e.tiled && !e.nvfp4 && !c.first_fallback());
+        EXPECT_TRUE(o.short_tiles && o.append_tiles && o.partial_tiles && o.fine_append);
+        EXPECT_TRUE(!o.direct32_append && !o.direct64_append && !o.first_append && !e.fine_edit && !e.branch);
+        c = resolve({.mode="exact"});
+        EXPECT_TRUE(e.exact && !e.tiled && !c.requested.options.fine_append && !o.fine_append);
+        c = resolve({.mode="tiled", .fine="0", .first="32", .extra=true});
+        EXPECT_TRUE(!e.exact && !e.fine_edit && !o.fine_append && o.direct32_append && o.direct64_append &&
+                    o.first_append == 32);
+        c = resolve({.mode="exact+tiled ", .extra=true});
+        EXPECT_TRUE(c.align_prefill && !e.exact && !e.tiled && !e.fine_edit);
+        EXPECT_TRUE(resolve({.mode=nullptr}).align_prefill && !resolve({.mode="lcp"}).align_prefill);
+        c = resolve({.fine="true", .first="64"});
+        EXPECT_TRUE(c.invalid_first && !o.first_append && !o.fine_append && !c.requested.options.fine_append);
+        EXPECT_TRUE(resolve({.first=""}).invalid_first && !resolve({.first="0"}).invalid_first);
+        c = resolve({.first="128", .append=false, .extra=true});
+        EXPECT_TRUE(o.partial_tiles && !o.append_tiles && !o.fine_append && !o.direct32_append &&
+                    !o.direct64_append && !o.first_append && !e.fine_edit);
+        EXPECT_TRUE(c.first_fallback() && std::string_view(c.first_fallback()) == "needs_append_partial");
+        c = resolve({}, false);
+        EXPECT_TRUE(!c.align_prefill && !e.exact && !e.tiled);
+        c = resolve({}, true, false);
+        EXPECT_TRUE(!c.align_prefill && !e.exact && !e.tiled);
+        EXPECT_TRUE(!resolve({}, true, true, 0).effective.exact);
+        model.spec_ngram = true;
+        EXPECT_TRUE(!resolve({}).effective.exact);
+        model.spec_ngram = false;
+
+        Base no_scope;
+        c = mg_resolve_tiled_config(no_scope, true, true, 8192, Env{});
+        EXPECT_TRUE(e.tiled && !e.exact && !o.short_tiles && o.append_tiles && !o.partial_tiles && !o.fine_append);
+        // A missing scope rejects even a positive capability query. Branch
+        // conflicts depend on effective routes, never the raw fine request.
+        struct NoFineScope : Model { void fine_tiled_append_scope(int,int,int,int,int,int) = delete; } no_fine;
+        c = mg_resolve_tiled_config(no_fine, true, true, 8192, Env{.branch=true});
+        c.resolve_branch(no_fine, true, false, false);
+        EXPECT_TRUE(c.requested.options.fine_append && !o.fine_append && e.branch);
+        struct Empty {} empty;
+        c = mg_resolve_tiled_config(empty, true, true, 8192, Env{.extra=true, .branch=true});
+        c.resolve_branch(empty, true, false, false);
+        EXPECT_TRUE(!e.tiled && !e.exact && !e.branch);
+        model.native = true;
+        EXPECT_TRUE(!resolve({.native=true}).effective.nvfp4);  // INT4 wins.
+        model.int4 = false;
+        EXPECT_TRUE(!resolve({}).effective.tiled);
+        c = resolve({.first="32", .extra=true, .native=true});
+        EXPECT_TRUE(e.tiled && e.nvfp4 && !o.short_tiles && !o.append_tiles && !o.partial_tiles &&
+                    !o.fine_append && !o.first_append && !o.direct32_append && !o.direct64_append && !e.fine_edit);
+        model.int4 = true;
+        c = resolve({.first="128", .extra=true, .branch=true});
+        c.resolve_branch(model, true, false, false);
+        EXPECT_TRUE(o.first_append == 128 && e.fine_edit && !e.branch);
+        c = resolve({.fine="0", .branch=true});
+        c.resolve_branch(model, true, false, false);
+        EXPECT_TRUE(e.branch && !c.first_fallback());
+        c.resolve_branch(model, false, false, false);
+        EXPECT_TRUE(!e.branch);
+        c.resolve_branch(model, true, true, false);
+        EXPECT_TRUE(!e.branch);
+        c.resolve_branch(model, true, false, true);
+        EXPECT_TRUE(!e.branch);
+    });
+
     run_test("muse_glimmer_tiled_prefill_reuse", []() {
         using namespace ink;
         MuseGlimmerConfig cfg;

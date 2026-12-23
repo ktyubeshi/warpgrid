@@ -12,6 +12,7 @@
 #error "Place -Itests/mg_mock before -Isrc and omit WARPGRID_METAL_PRECOMPILED"
 #endif
 #include "http_server_common.hpp"
+#include "models/muse_glimmer/tiled_config.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -238,6 +239,18 @@ void configure_tiled_int4(MuseGlimmerModel& model, MgFakeSubmission* cmd) {
     weight(p->df2_layers[0].k_proj,1024,6656); weight(p->df2_layers[0].v_proj,1024,6656);
 }
 
+// Use the actual model's capability methods, backed by the fake PSOs above.
+ink::MgTiledConfig coding_tiles(MuseGlimmerModel& model, bool native = false) {
+    auto env = [=](std::string_view key) -> const char* {
+        if (key == "WARPGRID_MG_INPLACE_REUSE") return "exact+tiled";
+        if (key == "WARPGRID_MG_NVFP4_TILED_PREFILL" && native) return "1";
+        if (key == "WARPGRID_MG_SHORT_TILED_PREFILL" || key == "WARPGRID_MG_APPEND_TILED_PREFILL" ||
+            key == "WARPGRID_MG_PARTIAL_TILED_PREFILL" || key == "WARPGRID_MG_FINE_APPEND") return "1";
+        return nullptr;
+    };
+    return ink::mg_resolve_tiled_config(model, true, !model.num_snapshots, 8192, env);
+}
+
 // The original 2048-row projection and split choices must survive even if
 // only 128, 256 or 384 rows are sent to this fake Metal command encoder.
 void check_short_tiled_prefill() {
@@ -270,8 +283,39 @@ void check_short_tiled_prefill() {
         const int old_k = model.draft_k;
         p->dev = (id<MTLDevice>)cmd;
         model.draft_k = 7;
+        const auto check_fine = [&](bool enabled) {
+            const auto c = coding_tiles(model);
+            const auto& o = c.effective.options;
+            CHECK(c.effective.exact && c.effective.tiled && !c.effective.nvfp4 && c.requested.options.fine_append);
+            CHECK(o.short_tiles && o.append_tiles && o.partial_tiles && o.fine_append == enabled);
+            CHECK(enabled ? !c.first_fallback() :
+                  c.first_fallback() && std::string_view(c.first_fallback()) == "fine_append_unsupported");
+        };
+        check_fine(true);
+        for (int layers : {4, 8, 16}) {
+            p->prefill_layers_per_command = layers;
+            check_fine(false);
+        }
+        p->prefill_layers_per_command = 0;
+        p->p_bf16_gemm64_sg8 = nil;
+        CHECK(!coding_tiles(model).effective.tiled);
+        MgFakeSubmission* narrow = [MgFakeSubmission new];
+        narrow.maxThreads = 128;
+        p->p_bf16_gemm64_sg8 = (id<MTLComputePipelineState>)narrow;
+        const auto limited = coding_tiles(model).effective.options;
+        CHECK(limited.short_tiles && limited.append_tiles && !limited.partial_tiles && !limited.fine_append);
+        p->p_bf16_gemm64_sg8 = s;
+        model.max_slots = 2;
+        const auto multi = coding_tiles(model).effective;
+        CHECK(!multi.tiled && multi.exact);
+        model.max_slots = 1;
+        model.num_snapshots = 1;
+        const auto snap = coding_tiles(model);
+        CHECK(!snap.align_prefill && !snap.effective.exact && !snap.effective.tiled);
+        model.num_snapshots = 0;
         p->resident_bf16_mode = ink::MgResidentBf16Mode::AllLinear;
-        CHECK(!supported());  // requested but unavailable
+        CHECK(!supported());
+        CHECK(!coding_tiles(model).effective.tiled);  // requested but unavailable
         p->resident_bf16_effective = ink::MgResidentBf16Mode::AllLinear;
         p->resident_bf16_active = true;
         auto fake = [&](NSUInteger bytes) {
@@ -291,6 +335,7 @@ void check_short_tiled_prefill() {
             l.mlp_down_bf16 = fake(265814016);
         }
         CHECK(p->resident_bf16_bytes == 50327453696ull && supported());
+        check_fine(false);
         CHECK(!model.supports_direct_tiled_append(32) && !model.supports_direct_tiled_append(64));
         deny(p->resident_bf16_mode, ink::MgResidentBf16Mode::Off);
         deny(p->resident_bf16_mode, ink::MgResidentBf16Mode::Ffn);
@@ -1001,6 +1046,10 @@ void check_native_nvfp4_tiles() {
     packed(p->df2_layers[0].k_proj,1024,6656);
     packed(p->df2_layers[0].v_proj,1024,6656);
     auto supported=[&] {return model.supports_native_nvfp4_tiled_prefill_reuse();};
+    CHECK(!coding_tiles(model).effective.tiled);
+    const auto native = coding_tiles(model, true).effective;
+    CHECK(native.tiled && native.nvfp4 && !native.options.short_tiles && !native.options.append_tiles &&
+          !native.options.partial_tiles && !native.options.fine_append);
     CHECK(supported() && !model.supports_tiled_prefill_reuse() &&
           !model.supports_short_tiled_prefill_reuse());
     auto deny=[&](auto& field,auto bad) {
