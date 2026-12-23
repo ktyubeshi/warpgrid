@@ -188,7 +188,7 @@ def read_event(line):
         elif key == "source":
             valid = value in ("inplace", "none", "snapshot")
         elif key == "reason":
-            valid = value in ("ok", "cold", "swa", "df2", "no_match")
+            valid = value in ("ok", "cold", "swa", "df2", "no_match", "partition")
         else:
             valid = re.fullmatch(r"-?\d+", value)
             if valid:
@@ -277,6 +277,8 @@ def launch(args, slots, fd):
         cmd.extend(["--dflash2", str(args.dflash2), "--draft-k", str(args.draft_k)])
     env = {k: v for k, v in os.environ.items() if not k.startswith(("WARPGRID_", "OTEL_"))}
     env.update(WARPGRID_MG_PREFIX_SNAPS="off", WARPGRID_MG_OPT_PROFILE="m3_ultra")
+    if not args.smoke:
+        env["WARPGRID_MG_INPLACE_REUSE"] = getattr(args, "inplace_reuse", "lcp")
     if args.split_cold or args.numeric_logits:
         env["WARPGRID_MG_PROBE_PREFILL_TRACE"] = "1"
     if getattr(args, "probe_cut", 0):
@@ -371,6 +373,7 @@ class Geometry:
     ring: int
     df2_window: int = 0
     df2_ring: int = 0
+    aligned_chunk: int = 0
 
 
 def verify(row, turn, previous, geo):
@@ -387,6 +390,8 @@ def verify(row, turn, previous, geo):
                prompt_rewind=plen-candidate if old else None)
     if not 0 <= hit <= candidate:
         raise ValueError("reuse exceeds tokenized LCP or skips final logits")
+    if geo.aligned_chunk and hit and (hit % geo.aligned_chunk or hit >= plen):
+        raise ValueError("reuse includes an incomplete or generated prefill chunk")
     if "cache" not in row:
         # B has strict whole-slot matching only. Its verifier HWM and DF2
         # interval are not observable from /status, never certify a rewind.
@@ -408,6 +413,7 @@ def verify(row, turn, previous, geo):
             (not prior.get("spec_steps") and hwm != max(end, old_hwm))):
         raise ValueError("impossible committed end or lost verification high water")
     row.update(source=c["source"], reason=c["reason"],
+               selected_rewind=hwm-hit if hit else None,
                physical_rewind=hwm-candidate if old else None,
                committed_rewind=end-candidate if old else None,
                retained_from=max(0, hwm-geo.ring))
@@ -592,6 +598,8 @@ def options(argv):
     p.add_argument("--cxx", default="c++")
     p.add_argument("--max-seq-len", type=int, default=65536)
     p.add_argument("--max-chunk", type=int, default=2048)
+    p.add_argument("--inplace-reuse", choices=("lcp", "aligned"), default="lcp",
+                   help="reuse the exact LCP or only complete non-final prefill chunks")
     p.add_argument("--tokens", type=int, default=16)
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--out", type=Path, help="fresh hash-only JSONL file")
@@ -620,6 +628,8 @@ def options(argv):
         p.error("split and numeric comparisons need a probe run with cold comparisons")
     if args.smoke and args.strict_logits:
         p.error("--strict-logits needs the probe")
+    if args.smoke and args.inplace_reuse == "aligned":
+        p.error("aligned reuse needs the probe")
     if (not 1 <= args.draft_k <= 15 or not 1 <= args.max_chunk <= SLACK or
             min(args.tokens, args.timeout, args.max_seq_len) < 1):
         p.error("invalid K, chunk, token limit, timeout or context size")
@@ -639,7 +649,8 @@ def main(argv=None):
         raise ValueError("expected a sliding-window model")
     ring = window + (max(args.max_chunk, 16) if args.smoke else SLACK)
     geo = Geometry(window, ring, df2_window,
-                   (max(2048, df2_window) + (0 if args.smoke else SLACK)) if df2_window else 0)
+                   (max(2048, df2_window) + (0 if args.smoke else SLACK)) if df2_window else 0,
+                   args.max_chunk if args.inplace_reuse == "aligned" else 0)
     tests = {}
     with tokenizer(args) as encode:
         for name in args.cases:

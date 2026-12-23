@@ -50,6 +50,15 @@ inline bool can_resume_dspark_in_place(
     return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
 }
 
+// Reusing a partial prompt chunk changes the projection and attention shapes
+// of the following prefill. Only previously completed non-final chunks have
+// the same input partition as a fresh execution. Decode rows never qualify.
+inline int mg_aligned_prefill_hit(int candidate, int prefilled, int chunk) {
+    if (candidate <= 0 || prefilled <= 0 || chunk <= 0) return 0;
+    const int reusable = std::min(candidate, prefilled);
+    return reusable - reusable % chunk;
+}
+
 // The verifier writes every proposed row even when only its first input
 // survives. Subsequent shorter turns cannot lower the physical high water.
 inline bool can_resume_sliding_kv_in_place(int hit, int high_water, int max_truncate,
@@ -223,6 +232,15 @@ class OpenAIServer : public HttpServerBase {
         std::vector<std::vector<int64_t>> slot_inplace_toks(max_slots);
         std::vector<int> slot_inplace_hwm(max_slots, 0);
         std::vector<int> slot_inplace_min_swa(max_slots, 0);
+#if defined(WARPGRID_METAL)
+        const char* reuse_policy = use_inplace_cache &&
+            tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer
+            ? std::getenv("WARPGRID_MG_INPLACE_REUSE") : nullptr;
+        const bool align_prefill = reuse_policy && std::strcmp(reuse_policy, "aligned") == 0;
+#else
+        constexpr bool align_prefill = false;
+#endif
+        std::vector<int> slot_chunk_end(align_prefill ? max_slots : 0, 0);
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
 
@@ -244,7 +262,8 @@ class OpenAIServer : public HttpServerBase {
         // Use the same watermarks for scheduling and admission. The target can
         // write all verification rows, while DF2 commits just the accepted input.
         auto inplace_hit_for = [&](int sid, const std::vector<int64_t>& keys) {
-            const int hit = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
+            int hit = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
+            if (align_prefill) hit = mg_aligned_prefill_hit(hit, slot_chunk_end[sid], model_.max_batch_tokens);
             if (!can_resume_sliding_kv_in_place(hit, slot_inplace_hwm[sid], inplace_max_trunc,
                                                 slot_inplace_min_swa[sid], model_.cfg.sliding_window_size))
                 return 0;
@@ -323,6 +342,7 @@ class OpenAIServer : public HttpServerBase {
                 prefix_cache.release_slot_blocks(slot_blocks[victim]);
                 slot_inplace_toks[victim].clear();
                 slot_inplace_hwm[victim] = 0;
+                if (align_prefill) slot_chunk_end[victim] = 0;
                 slot_inplace_min_swa[victim] = 0;
                 slot_dspark_valid[victim] = false;
                 slot_dspark_start[victim] = -1;
@@ -386,6 +406,7 @@ class OpenAIServer : public HttpServerBase {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
                 slot_inplace_toks[sid].clear();
                 slot_inplace_hwm[sid] = 0;
+                if (align_prefill) slot_chunk_end[sid] = 0;
                 slot_inplace_min_swa[sid] = 0;
                 slot_dspark_valid[sid] = false;
                 slot_dspark_start[sid] = -1;
@@ -613,11 +634,13 @@ class OpenAIServer : public HttpServerBase {
                             const auto& old = slot_inplace_toks[best_slot];
                             const auto end = std::mismatch(old.begin(), old.end(), req_cview.begin(), req_cview.end());
                             const int lcp = (int)(end.first - old.begin());
-                            const int candidate = match_inplace_slot_prefix_lcp(old, req_cview, inplace_max_trunc);
+                            const int raw = match_inplace_slot_prefix_lcp(old, req_cview, inplace_max_trunc);
+                            const int candidate = align_prefill
+                                ? mg_aligned_prefill_hit(raw, slot_chunk_end[best_slot], model_.max_batch_tokens) : raw;
                             const bool swa = can_resume_sliding_kv_in_place(candidate, hwm, inplace_max_trunc,
                                 slot_inplace_min_swa[best_slot], model_.cfg.sliding_window_size);
                             const char* reason = inplace_hit ? "ok" : old.empty() ? "cold" : !lcp ? "no_match" :
-                                                 swa ? "df2" : "swa";
+                                                 raw && !candidate ? "partition" : swa ? "df2" : "swa";
                             fprintf(stderr, "[mg-cache] req=%llu slot=%d committed=%zu hwm=%d lcp=%d hit=%d "
                                     "ds_start=%d ds_end=%d source=%s reason=%s\n",
                                     (unsigned long long)req->req_id, best_slot, old.size(), hwm, lcp, inplace_hit,
@@ -629,6 +652,7 @@ class OpenAIServer : public HttpServerBase {
                         req->slot_id = best_slot;
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
+                        if (align_prefill) slot_chunk_end[best_slot] = inplace_hit;
                         if (inplace_hit > 0) {
                             slot_inplace_hwm[best_slot] = hwm;
                             slot_inplace_toks[best_slot].resize(inplace_hit);
@@ -1134,6 +1158,9 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (use_inplace_cache) {
                     const auto& cvec = r->cache_keys;
+                    if (align_prefill && !last && n == model_.max_batch_tokens &&
+                        p == slot_chunk_end[r->slot_id] && r->images.empty() && !encoder_only)
+                        slot_chunk_end[r->slot_id] = p + n;
 #ifdef WARPGRID_MG_SERVER_PARITY
                     if (cache_probe.cut) {
                         // No incomplete prefix is available for a later request, even on cancellation.

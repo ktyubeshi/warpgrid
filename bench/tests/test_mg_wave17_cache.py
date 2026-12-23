@@ -71,6 +71,21 @@ class Cases(unittest.TestCase):
 
 
 class Oracle(unittest.TestCase):
+    def test_aligned_reuse_excludes_partial_and_generated_rows(self):
+        seed, turn = trial("wrap-after")
+        geo = cache.Geometry(GEO.window, GEO.ring, GEO.df2_window, GEO.df2_ring, 2048)
+        previous = (seed, diagnostic(None, seed, 0))
+        row = diagnostic(seed, turn, 8192)
+        cache.verify(row, turn, previous, geo)
+        self.assertEqual(row["selected_rewind"], len(seed.ids) - 8192)
+        with self.assertRaisesRegex(ValueError, "prefill chunk"):
+            cache.verify(diagnostic(seed, turn, 10236), turn, previous, geo)
+        seed, turn = trial("rewind1")
+        longer = cache.Turn(turn.body, seed.ids + turn.ids[-2:])
+        with self.assertRaisesRegex(ValueError, "prefill chunk"):
+            cache.verify(diagnostic(seed, longer, len(seed.ids)), longer,
+                         (seed, diagnostic(None, seed, 0)), geo)
+
     def validate(self, name, hit, **kwargs):
         seed, turn = trial(name)
         row = diagnostic(seed, turn, hit, **kwargs)
