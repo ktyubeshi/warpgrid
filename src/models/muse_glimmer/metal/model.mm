@@ -590,6 +590,13 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_attn_gqa_devq64 = nil;
     id<MTLComputePipelineState> p_attn_gqa_direct = nil;
     id<MTLComputePipelineState> p_attn_gqa_reduce = nil;
+    // Optional M=8 verification experiment. Never replace the normal
+    // pipelines used by the prefill planner, profile gates or short tiles.
+    struct CanonicalGqa {
+        id<MTLComputePipelineState> sram = nil, devq = nil;
+        id<MTLComputePipelineState> tree_sram = nil, tree_devq = nil;
+    };
+    std::unique_ptr<CanonicalGqa> canonical_gqa;
     id<MTLComputePipelineState> p_attn_b = nil;
     id<MTLComputePipelineState> p_attn_p = nil;
     id<MTLComputePipelineState> p_lm1 = nil;
@@ -3835,6 +3842,52 @@ struct MuseGlimmerModel::Impl {
         return std::min(ml_rec, o_rec);
     }
 
+    void configure_canonical_gqa(const char* flag, const MuseGlimmerConfig& cfg, int slots, int k) {
+        canonical_gqa.reset();
+        if (!flag || std::strcmp(flag, "1")) return;
+        if (slots != 1 || k != 7 || !df2_loaded || !metal4_lib || !has_int4_weights || has_nvfp4_weights ||
+            opt_profile_effective != MgOptProfile::M3Ultra || !mg_is_m3_ultra_gpu_name(gpu_name.c_str()) ||
+            cfg.num_attention_heads != 32 || cfg.num_key_value_heads != 2 || cfg.head_dim != 128 ||
+            cfg.sliding_window != 2048 || cfg.hidden_size != 6656 || cfg.num_hidden_layers != 52 ||
+            gqa_attn_mode != -1 || attn_split_kv_mode != -1 || gqa_balanced_split_enabled ||
+            !p_attn_gqa_sram32 || !has_e6_devq_psos() || !d_q_gqa) {
+            fprintf(stderr, "[mg-canonical-gqa] requested=1 enabled=0 reason=route\n");
+            return;
+        }
+        auto load = [&](const char* name) -> id<MTLComputePipelineState> {
+            auto ps = make_pso_optional(name);
+            return ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= 256 ? ps : nil;
+        };
+        auto x = std::make_unique<CanonicalGqa>();
+        x->sram = load("mg_abs_gqa_sram_32x64");
+        x->devq = load("mg_abs_gqa_devq_64x64");
+        x->tree_sram = load("mg_abs_tree_gqa_sram_32x64");
+        x->tree_devq = load("mg_abs_tree_gqa_devq_64x64");
+        if (!x->sram || !x->devq || !x->tree_sram || !x->tree_devq) {
+            fprintf(stderr, "[mg-canonical-gqa] requested=1 enabled=0 reason=pipeline\n");
+            return;
+        }
+        canonical_gqa = std::move(x);
+        fprintf(stderr, "[mg-canonical-gqa] requested=1 enabled=1 rows=8\n");
+    }
+
+    // Only the Q grid gains a group. All results, including split scratch,
+    // are indexed by the eight physical input rows. Keep the original planner.
+    void check_canonical_gqa(const MetalLayerWeights& w, const MgAttnPlan& plan,
+                             uint32_t start, uint32_t window, uint32_t groups, bool branched) const {
+        const auto sp = plan.splits_actual;
+        const uint32_t first = window && start >= window ? start - window + 1u : 0u;
+        if (uint64_t(start) + 8 - first > w.kv_cap || !sp || sp > kMgMaxAttnSplits ||
+            (sp > 1 && (!plan.uses_reduce || !p_attn_gqa_reduce ||
+                        size_t(8) * sp > attn_scratch_records_per_head(32))))
+            throw std::logic_error("invalid canonical M=8 attention bounds");
+        const auto& ids = w.is_sliding ? swa_layer_ids : full_layer_ids;
+        if (trace_dispatch && !ids.empty() && &w == &layers[size_t(ids.front())])
+            fprintf(stderr, "[mg-canonical-gqa] tree=%d pos=%u rows=8 window=%u kernel=%s groups=%u "
+                            "splits=%u balanced=%d\n", int(branched), start, window,
+                    mg_attn_kernel_name(plan.kernel), groups, sp, int(gqa_balanced_split_enabled));
+    }
+
     MgAttnPlan make_attn_plan(const MetalLayerWeights& lw, const MuseGlimmerConfig& cfg,
                               uint32_t T, uint32_t start_pos,
                               uint32_t Hq, uint32_t Hkv, uint32_t HD,
@@ -3987,7 +4040,8 @@ struct MuseGlimmerModel::Impl {
 
     void encode_single_slot_attn(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights& lw,
                                  const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
-                                 uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD, uint32_t cold_rows = 0) {
+                                 uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD, uint32_t cold_rows = 0,
+                                 bool verify = false) {
         const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
         // Resolve the cold split and kernel choice. QK, the grouped Q stride,
         // the absolute position and all data writes still cover only T rows.
@@ -4056,6 +4110,12 @@ struct MuseGlimmerModel::Impl {
             // Keep the cold attention decision. Only substitute the KV
             // operand layout on unsplit, non-ring full-attention layers.
             auto attention = use_devq ? p_attn_gqa_devq64 : p_attn_gqa_sram32;
+            uint32_t groups = (T + bt - 1u) / bt;
+            if (canonical_gqa && verify && T == 8 && !cold_rows && !slot_id && G == 16) {
+                groups = (start_pos % bt + T + bt - 1u) / bt;
+                check_canonical_gqa(lw, plan, start_pos, sw, groups, false);
+                attention = use_devq ? canonical_gqa->devq : canonical_gqa->sram;
+            }
             if (p_attn_gqa_direct && !lw.is_sliding && !slot_id &&
                 mg_tiled_attention(plan) && plan.fallback_reason == MgAttnFallback::None &&
                 T >= 17u && T <= kMgReuseChunk && start_pos <= lw.kv_cap && T <= lw.kv_cap - start_pos &&
@@ -4073,7 +4133,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:part_ml_b offset:0 atIndex:5];
             [enc setBuffer:part_o_b offset:0 atIndex:6];
             [enc setBytes:&gp length:sizeof(gp) atIndex:7];
-            [enc dispatchThreadgroups:MTLSizeMake(Hkv, (T + bt - 1u) / bt, sp)
+            [enc dispatchThreadgroups:MTLSizeMake(Hkv, groups, sp)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             if (sp > 1u && plan.uses_reduce) {
                 [enc setComputePipelineState:p_attn_gqa_reduce];
@@ -4215,6 +4275,7 @@ struct MuseGlimmerModel::Impl {
         p_attn_gqa_devq64 = nil;
         p_attn_gqa_direct = nil;
         p_attn_gqa_reduce = nil;
+        canonical_gqa.reset();
         tree.reset();
         p_df2_select_top16 = nil;
         int4_psos = {};
@@ -4322,6 +4383,7 @@ struct MuseGlimmerModel::Impl {
         d.packed_unpack = mg_packed_unpack_mode_name(packed_unpack_enabled, lm_head_bn64_enabled);
         d.opt_profile_req = mg_opt_profile_name(opt_profile_req);
         d.opt_profile = mg_opt_profile_name(opt_profile_effective);
+        d.canonical_gqa = bool(canonical_gqa);
         d.gpu_df2_verify = mg_gpu_df2_verify_mode_name(gpu_df2_verify_mode);
         d.prepack_req = mg_prepack_mode_name(prepack_req);
         d.prepack_eff = mg_prepack_mode_name(prepack_eff);
@@ -5111,14 +5173,20 @@ struct MuseGlimmerModel::Impl {
         if (gqa) {
             MgAttnGqaParams a{w.slot_stride, rows, pos, 32, 2, 128, w.kv_cap, window,
                               0, splits, rows, gqa_balanced_split_enabled ? 1u : 0u, 0};
-            [enc setComputePipelineState:(devq ? x.devq : x.sram)];
+            auto attention = devq ? x.devq : x.sram;
+            const bool absolute = canonical_gqa && rows == 8;
+            if (absolute) {
+                check_canonical_gqa(w, plan, pos, window, rows, true);
+                attention = devq ? canonical_gqa->tree_devq : canonical_gqa->tree_sram;
+            }
+            [enc setComputePipelineState:attention];
             [enc setBuffer:(devq ? d_q_gqa : d_q) offset:0 atIndex:0];
             [enc setBuffer:d_gate offset:0 atIndex:1];
             [enc setBuffer:w.k_cache offset:0 atIndex:2];
             [enc setBuffer:w.v_cache offset:0 atIndex:3];
             [enc setBuffer:d_attn_out offset:0 atIndex:4];
-            [enc setBuffer:d_attn_part_ml offset:0 atIndex:5];
-            [enc setBuffer:d_attn_part_o offset:0 atIndex:6];
+            [enc setBuffer:(absolute && splits == 1 ? d_q : d_attn_part_ml) offset:0 atIndex:5];
+            [enc setBuffer:(absolute && splits == 1 ? d_q : d_attn_part_o) offset:0 atIndex:6];
             [enc setBytes:&a length:sizeof(a) atIndex:7];
             bind_path(8);
             [enc dispatchThreadgroups:MTLSizeMake(2, rows, splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -5265,7 +5333,7 @@ struct MuseGlimmerModel::Impl {
             parity_capture(enc, l, "gate", d_gate, Qdim);
 #endif
             if (tree_verify) encode_tree_attention(enc, lw, cfg, start_pos, size_t(l));
-            else encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, cold_rows);
+            else encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, cold_rows, all_logits);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "attention", d_attn_out, Qdim);
 #ifdef WARPGRID_MG_O_REPLAY
@@ -5513,7 +5581,7 @@ struct MuseGlimmerModel::Impl {
                              split_dequant ? stage : nullptr, all_logits);
             });
             run_timed(prof.attn_ms, [&](id<MTLComputeCommandEncoder> enc) {
-                encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
+                encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, 0, all_logits);
             });
             run_stage(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
                 encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, nullptr,
@@ -7252,6 +7320,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     }
 
     impl_->configure_mlp_panels(cfg, max_slots);
+    impl_->configure_canonical_gqa(std::getenv("WARPGRID_MG_CANONICAL_GQA"), cfg, max_slots, draft_k);
     impl_->wait_count = 0;
     impl_->gpu_cb_ms = 0.0;
     impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

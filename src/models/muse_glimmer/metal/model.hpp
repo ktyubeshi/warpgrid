@@ -86,6 +86,7 @@ public:
         std::string packed_unpack;
         std::string opt_profile_req;
         std::string opt_profile;
+        bool canonical_gqa = false;
         std::string gpu_df2_verify;
         std::string prepack_req = "off";
         std::string prepack_eff = "off";

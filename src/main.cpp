@@ -3246,6 +3246,7 @@ int main(int argc, char** argv) {
                    << ",\"tree_nodes\":" << tree_cfg.nodes
                    << ",\"tree_trace\":" << (tree_cfg.trace ? "true" : "false")
                    << ",\"tree_scratch_bytes\":" << tree_cfg.scratch_bytes
+                   << ",\"canonical_gqa\":" << (sd.canonical_gqa ? "true" : "false")
                    << ",\"target_verify_capacity\":" << mgmodel.target_verify_capacity
                    << ",\"lookup_req\":\"" << wg_json_escape(lreq) << "\""
                    << ",\"lookup_eff\":\"" << wg_json_escape(leff) << "\""
@@ -3674,6 +3675,7 @@ int main(int argc, char** argv) {
                              << ",\"tree_nodes\":" << tree_cfg.nodes
                              << ",\"tree_trace\":" << (tree_cfg.trace ? "true" : "false")
                              << ",\"tree_scratch_bytes\":" << tree_cfg.scratch_bytes
+                             << ",\"canonical_gqa\":" << (sd.canonical_gqa ? "true" : "false")
                              << ",\"target_verify_capacity\":" << mgmodel.target_verify_capacity
                              << ",\"lookup_req\":\"" << wg_json_escape(ink::mg_lookup_mode_name(lookup_env.mode)) << "\""
                              << ",\"lookup_eff\":\"" << wg_json_escape(lookup_eff_str) << "\""

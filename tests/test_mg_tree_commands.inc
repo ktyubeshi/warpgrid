@@ -23,6 +23,7 @@
     int issued, failAt, failAllocation, allocations, loaded;
     int qkCount, gatherCount, tapsCount, scoreCount, prepareCount, buildCount;
     std::vector<NSUInteger> contextRows;
+    std::vector<MTLSize> canonicalGroups;
     Fault failure;
     std::function<void(int)> completed;
     std::vector<std::string> order;
@@ -89,6 +90,11 @@
 }
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {
     [super dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+    if ([pipeline hasPrefix:@"mg_abs_"]) {
+        CHECK(groups.width == 2 && groups.height <= 8 && groups.depth >= 1 &&
+              groups.depth <= ink::kMgMaxAttnSplits && threads.width == 256);
+        canonicalGroups.push_back(groups);
+    }
     if ([pipeline isEqual:@"mg_tree_scores"]) {
         ++scoreCount;
         CHECK(groups.width == 97 && threads.width == 256);
@@ -663,9 +669,112 @@ void tree_reentry_guards() {
     }
 }
 
+void tree_canonical_gqa() {
+    {
+        TreeMock t;
+        const auto cmd = t.cmd;
+        const auto p = t.p;
+        auto enable = [&](const char* flag, int slots = 1, int k = 7) {
+            p->configure_canonical_gqa(flag,t.model.cfg,slots,k);
+            return bool(p->canonical_gqa);
+        };
+        const int prior = cmd->loaded;
+        CHECK(!enable(nullptr) && !enable("0") && !enable("on") && !enable("1x"));
+        CHECK(!enable("1",2) && !enable("1",1,2));
+        p->gpu_name = "Apple M5 Max";
+        CHECK(!enable("1"));
+        p->gpu_name = "Apple M3 Ultra";
+        p->opt_profile_effective = ink::MgOptProfile::Auto;
+        CHECK(!enable("1"));
+        p->opt_profile_effective = ink::MgOptProfile::M3Ultra;
+        p->gqa_balanced_split_enabled = true;
+        CHECK(!enable("1"));
+        p->gqa_balanced_split_enabled = false;
+        p->gqa_attn_mode = 1;
+        CHECK(!enable("1"));
+        p->gqa_attn_mode = -1;
+        p->attn_split_kv_mode = 16;
+        CHECK(!enable("1"));
+        p->attn_split_kv_mode = -1;
+        p->metal4_lib = false;
+        CHECK(!enable("1"));
+        p->metal4_lib = true;
+        p->df2_loaded = false;
+        CHECK(!enable("1"));
+        p->df2_loaded = true;
+        p->has_int4_weights = false;
+        CHECK(!enable("1"));
+        p->has_int4_weights = true;
+        p->has_nvfp4_weights = true;
+        CHECK(!enable("1"));
+        p->has_nvfp4_weights = false;
+        p->attn_split_kv_mode = ink::kMgDecodeSplits;
+        CHECK(!enable("1") && cmd->loaded == prior);
+        p->attn_split_kv_mode = -1;
+        cmd->missing = @"mg_abs_tree_gqa_sram_32x64";
+        CHECK(!enable("1"));
+        cmd->missing = nil;
+        cmd->narrow = @"mg_abs_gqa_devq_64x64";
+        CHECK(!enable("1"));
+        cmd->narrow = nil;
+        CHECK(enable("1") && !cmd->allocations);
+
+        auto issue = [&](uint32_t pos, int layer, uint32_t rows = 8, bool verify = true) {
+            cmd->canonicalGroups.clear();
+            p->encode_single_slot_attn((id<MTLComputeCommandEncoder>)cmd, p->layers[layer],
+                                       t.model.cfg,rows,pos,0,32,2,128,0,verify);
+        };
+        issue(8211,0,8,false);  // eight-row prefill tail
+        CHECK(cmd->canonicalGroups.empty());
+        issue(8211,0,7);        // shortened verify
+        CHECK(cmd->canonicalGroups.empty());
+        issue(300,0);           // ordinary short decode
+        CHECK(cmd->canonicalGroups.empty());
+        for (uint32_t offset = 0; offset < 4; ++offset) {
+            issue(8212 + offset,0);
+            CHECK(cmd->canonicalGroups.size() == 1 && cmd->canonicalGroups[0].height == 4 + offset % 2 &&
+                  cmd->canonicalGroups[0].depth == 16 && cmd->order.back() == "mg_abs_gqa_sram_32x64");
+            issue(12288 + offset,3);
+            CHECK(cmd->canonicalGroups.size() == 1 && cmd->canonicalGroups[0].height == 2 + (offset != 0u) &&
+                  cmd->canonicalGroups[0].depth == 32 && cmd->order.back() == "mg_abs_gqa_devq_64x64");
+        }
+        auto tiny = [MgTreeMockBuffer new];
+        tiny.byteCount = 8 * 3 * 32 * 128 * sizeof(float);
+        p->d_attn_part_o = (id<MTLBuffer>)tiny;
+        issue(8211,0);
+        CHECK(cmd->canonicalGroups.size() == 1 && cmd->canonicalGroups[0].height == 5 &&
+              cmd->canonicalGroups[0].depth == 3);
+        p->attn_split_kv_mode = 0;
+        p->d_attn_part_o = p->d_attn_part_ml = nil;
+        issue(8211,0);
+        CHECK(cmd->canonicalGroups.size() == 1 && cmd->canonicalGroups[0].depth == 1);
+        CHECK(!enable("0"));
+        issue(8211,0);
+        CHECK(cmd->canonicalGroups.empty());
+    }
+    for (const char* mode : {"cpu","gpu","split"}) {
+        TreeMock t;
+        t.p->configure_canonical_gqa("1",t.model.cfg,1,7);
+        t.start(mode);
+        MgTreeRound r{};
+        CHECK(t.run(r,12291) && r.count == 4);
+        CHECK(t.cmd->canonicalGroups.size() == 52);
+        for (size_t i = 0; i < 52; ++i) {
+            auto groups = t.cmd->canonicalGroups[i];
+            CHECK(groups.height == 8 && groups.depth == (i % 4 == 3 ? 32u : 16u));
+        }
+    }
+    TreeMock wide;
+    wide.p->configure_canonical_gqa("1",wide.model.cfg,1,7);
+    wide.start("cpu","15");
+    MgTreeRound r{};
+    CHECK(wide.run(r,8211) && wide.cmd->canonicalGroups.empty());
+}
+
 void check_mg_tree_commands() {
     tree_mode_guards();
     TreeEnvironment env;
+    tree_canonical_gqa();
     tree_round_guards();
     tree_reentry_guards();
     tree_pending_abort();

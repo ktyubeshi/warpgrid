@@ -180,6 +180,53 @@ class TreeBench(unittest.TestCase):
         self.assertEqual(result["aggregate"]["tree7-cpu"]["speed_vs_chain7"]["geomean"], 2)
         self.assertIsNone(self.run_mock(opts, rescale)["off_vs_previous"]["plain"]["first_ttft_speed"])
 
+    def test_canonical_gqa_scope(self):
+        key = bench.PREFIX+"CANONICAL_GQA"
+        opts = ["--default-off", "--baseline-binary", sys.executable]
+        seen = set()
+
+        def inspect(mode, flags, t, *unused):
+            name = t["variant"]
+            seen.add(name)
+            enabled = name in ("chain7", "chain7-split", "tree7-cpu", "tree7-gpu")
+            self.assertEqual(flags["env"].get(key), "1" if enabled else None)
+            if not name.startswith("previous-"):
+                flags["canonical_gqa"] = enabled
+
+        with patch.dict("os.environ", {key: "1"}):
+            result = self.run_mock([*opts, "--canonical-gqa"], inspect)
+            self.assertEqual(seen, set(list(bench.MODES)[:5]) | {"previous-plain", "previous-chain7"})
+            self.assertTrue(result["canonical_gqa"] and result["candidate_consistent"])
+            self.assertIn("canonical_vs_previous", result)
+            self.assertNotIn("off_vs_previous", result)
+            self.run_mock([*opts, "--trace", "--canonical-gqa"], inspect)
+            # A pre-option binary omits the key. Inherited flags must be stripped.
+            self.run_mock(opts, lambda mode, f, *_: self.assertNotIn(key, f["env"]))
+            self.run_mock(opts, lambda mode, f, *_: f.update(canonical_gqa=False))
+
+    def test_canonical_gqa_effective_boolean(self):
+        for variant, wrong in (("chain7", None), ("chain7", False), ("chain7-split", 1),
+                               ("tree7-cpu", "true"), ("tree7-gpu", False), ("plain", 0), ("plain", None),
+                               ("previous-plain", True), ("previous-chain7", True)):
+            def corrupt(mode, f, t, *unused):
+                name = t["variant"]
+                f["canonical_gqa"] = bool(f["draft_k"]) and not name.startswith("previous-")
+                if name == variant:
+                    if wrong is None:
+                        del f["canonical_gqa"]
+                    else:
+                        f["canonical_gqa"] = wrong
+            with self.subTest(variant=variant, wrong=wrong), self.assertRaises(SystemExit):
+                self.run_mock(["--canonical-gqa", "--baseline-binary", sys.executable], corrupt)
+        with self.assertRaises(SystemExit):
+            self.run_mock(mutate=lambda mode, f, *_: f.update(canonical_gqa=True))
+
+    def test_canonical_gqa_rejects_n15_before_launch(self):
+        for name in ("tree15-cpu", "tree15-gpu"):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.run_mock(["--canonical-gqa", "--variants", "plain", "chain7", name],
+                              lambda *_: self.fail("unexpected launch"))
+
     def test_off_speed_rejects_changed_work(self):
         def drift(mode, f, t, d, r, dump):
             if t["variant"] == "previous-chain7":

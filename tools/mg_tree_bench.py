@@ -2,8 +2,10 @@
 
 Use a new private --out each time. Raw prompts, dumps and diagnostic traces stay
 inside it. --trace checks every tree against mg_tree_replay and disables speed
-claims. Run without --trace for timing. Plain and the unmodified chained K=7
-are always controls. --baseline-binary adds the previous plain and K=7 builds.
+claims. Run without --trace for timing. Plain and chained K=7 are always
+controls. --baseline-binary adds the previous plain and K=7 builds.
+--canonical-gqa applies to current K=7 draft variants including the chain
+control. It leaves plain and previous binaries unchanged and excludes N=15.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -126,6 +128,9 @@ def configurations(args):
     require({"plain", "chain7"} <= set(args.variants), "include plain and chain7")
     require(len(args.variants) == len(set(args.variants)), "duplicate variant")
     require(not args.trace or any(MODES[n][0] != "off" for n in args.variants), "trace requires a live route")
+    canonical = getattr(args, "canonical_gqa", False)
+    require(not canonical or all(MODES[n][1] == 7 for n in args.variants),
+            "--canonical-gqa does not support N=15")
     result = {}
     for old, binary in [(False, args.binary), (True, args.baseline_binary)]:
         if binary is None:
@@ -137,6 +142,8 @@ def configurations(args):
             mode, nodes = MODES[name]
             env = dict(OPT_PROFILE="m3_ultra", W8_ROUTE="off", PREFIX_SNAPS="0")
             trace = args.trace and mode != "off"
+            if canonical and not old and name != "plain":
+                env["CANONICAL_GQA"] = "1"
             if not old and not (args.default_off and mode == "off"):
                 env.update(TREE_MODE=mode, TREE_NODES=str(nodes), TREE_TRACE=str(int(trace)))
             result[("previous-" if old else "") + name] = dict(
@@ -199,6 +206,12 @@ def startup(st, cfg, run, args, identities):
             and all(f.get(key, "off") == "off" for key in
                     ("int4_three_row", "int4_three_row_heads", "int4_three_row_1sg")),
             "unexpected verifier override")
+    # Earlier controls may omit this flag. An opt-in run requires the
+    # current binary to report an explicit boolean, including for plain.
+    opted_in = getattr(args, "canonical_gqa", False) and not cfg["old"]
+    if opted_in or "canonical_gqa" in f:
+        require(f.get("canonical_gqa") is (opted_in and bool(cfg["draft"])),
+                "missing or inconsistent canonical_gqa")
     scratch = 0
     if not cfg["old"] or "tree_eff" in f:
         live = cfg["mode"] != "off"
@@ -541,8 +554,11 @@ def summarize(rows, configs, args):
             report["cases"].setdefault(case, {})[name] = info
         report["aggregate"][name] = dict(used=used, branched=branched,
             speed_vs_chain7=speed(exact, args.seed), same_length_diagnostic=speed(length_only, args.seed))
+    if getattr(args, "canonical_gqa", False):
+        report["canonical_gqa"] = True
     if not args.trace and "previous-plain" in configs:
-        report["off_vs_previous"] = dict(
+        comparison = "canonical_vs_previous" if report.get("canonical_gqa") else "off_vs_previous"
+        report[comparison] = dict(
             distinct_binaries=configs["plain"]["binary_sha"] != configs["previous-plain"]["binary_sha"],
             default_off=args.default_off, plain=off_speeds(groups, "plain", args),
             chain7=off_speeds(groups, "chain7", args))
@@ -652,6 +668,8 @@ def main(argv=None):
         p.add_argument("--"+key, required=True, type=Path)
     p.add_argument("--baseline-binary", type=Path, help="add previous plain and chained controls")
     p.add_argument("--default-off", action="store_true", help="omit TREE_* overrides for plain and chain7")
+    p.add_argument("--canonical-gqa", action="store_true",
+                   help="use absolute-position GQA for current K=7 drafts, including chain7 (N=7 only)")
     p.add_argument("--check-prompts", action="store_true", help="verify prompt IDs using the W17 tokenizer helper")
     p.add_argument("--cxx", default="c++", help="compiler for --check-prompts or exact prefix cases")
     p.add_argument("--variants", nargs="+", choices=MODES, default=list(MODES)[:5])
