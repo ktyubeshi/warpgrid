@@ -21,9 +21,14 @@ process after changing them.
 |---|---|
 | unset or off | Existing execution. No tree scratch or tree pipeline creation. |
 | shadow | Collect the original proposal evidence in a diagnostic JSONL run. Verification stays on the chain. |
-| split | Keep the seven actual chain inputs but pass them through the two-submission tree path as a control. |
+| split | Keep the seven actual chain inputs and use separate commands for scores, verification and gather. |
 | cpu | Score on Metal, wait for the scores, plan on the CPU, then submit verification. |
-| gpu | Score, plan and verify within one command buffer. |
+| gpu | Score, plan and verify within one command buffer. Gather in a second command by default. |
+
+The optional [GPU walk](muse_glimmer_wave99.md) can select and gather
+the accepted rows in the verification command. The [absolute-position
+attention experiment](muse_glimmer_wave78.md) is a separate option
+for eight-row verification.
 
 Set `WARPGRID_MG_TREE_NODES` to 7 or leave it unset. The draft depth
 is seven. Seven proposal nodes and one anchor make eight physical
@@ -61,8 +66,10 @@ attention selection, even when the chosen path is shorter.
 Start at the anchor and follow a child only when it matches the target
 prediction. Gather the accepted **inputs** from every layer's private
 K/V and the five assistant tap buffers. The last prediction becomes
-the next anchor. The gather also updates assistant history. Wait for
-command completion before publishing the result. The server records
+the next anchor. In the default GPU route, the gather also updates
+assistant history. The optional GPU walk can carry the projection over
+to the start of the next command. Check completion of the target writes
+and validate the path before publishing the result. The server records
 only committed positions in the reuse watermark. On cancellation,
 invalid plan, command failure or inconsistent commit, discard the slot
 state. Do not retry a partially submitted round on top of it.
