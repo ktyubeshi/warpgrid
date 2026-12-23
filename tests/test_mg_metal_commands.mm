@@ -15,6 +15,7 @@
 #include "models/muse_glimmer/tiled_config.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string_view>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -1257,8 +1258,32 @@ public:
 
 #include "test_mg_tree_commands.inc"
 
+// A self-consistent safetensors file can still be too short for the model.
+static void check_target_norm_width() {
+    const std::string header = R"({"model.norm.weight":{"dtype":"BF16","shape":[7],"data_offsets":[0,14]}})";
+    const uint64_t length = header.size();
+    std::string data(reinterpret_cast<const char*>(&length), sizeof(length));
+    data += header;
+    data.append(14, '\0');
+    auto path = (std::filesystem::temp_directory_path() / "mg-norm-XXXXXX").string();
+    const int fd = mkstemp(path.data());
+    CHECK(fd >= 0);
+    CHECK(write(fd, data.data(), data.size()) == ssize_t(data.size()));
+    CHECK(close(fd) == 0);
+    TreeMock t;
+    try { t.model.st.open(path); }
+    catch (...) { unlink(path.c_str()); throw; }
+    CHECK(unlink(path.c_str()) == 0);
+    auto load = [&](uint32_t d) { return t.p->load_bf16(t.model.st, "model.norm.weight", d); };
+    // The 16-byte minimum allocation would mask the missing eighth element.
+    tree_throws([&]{ load(8); }, "Short BF16 tensor model.norm.weight");
+    CHECK(!t.cmd->allocations && !t.p->weight_bytes_total);
+    CHECK(load(7) && load(6));  // exact width and padded storage
+}
+
 int main() {
     @autoreleasepool {
+        check_target_norm_width();
         check_mg_tree_commands();
         check_native_nvfp4_tiles();
         check_context_bounds();

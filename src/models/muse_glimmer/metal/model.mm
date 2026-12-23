@@ -2006,10 +2006,17 @@ struct MuseGlimmerModel::Impl {
         return b;
     }
 
-    id<MTLBuffer> load_bf16(SafetensorsFile& st, const std::string& name) {
+    id<MTLBuffer> load_bf16(SafetensorsFile& st, const std::string& name, uint32_t min_elements = 0) {
         const auto& info = st.info(name);
         if (info.dtype != "BF16") {
             throw std::runtime_error("Expected BF16 tensor for " + name + ", got " + info.dtype);
+        }
+        // Target RMSNorm reads D BF16 weights. Check the tensor before
+        // Metal allocation rounds up a short buffer. End padding is valid.
+        if (info.nbytes < size_t(min_elements) * sizeof(uint16_t)) {
+            throw std::runtime_error("Short BF16 tensor " + name + ": expected at least " +
+                                     std::to_string(min_elements) + " elements, got " +
+                                     std::to_string(info.nbytes / sizeof(uint16_t)));
         }
         id<MTLBuffer> buf = alloc_shared(info.nbytes);
         st.read_into(name, buf.contents, info.nbytes);
@@ -6756,7 +6763,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->weight_bytes_total = 0;
     impl_->embed_tokens = impl_->load_nvfp4(st, lm_prefix + ".embed_tokens", (uint32_t)cfg.vocab_size, D);
     impl_->lm_head = impl_->load_nvfp4(st, "lm_head", (uint32_t)cfg.vocab_size, D);
-    impl_->final_norm = impl_->load_bf16(st, lm_prefix + ".norm.weight");
+    impl_->final_norm = impl_->load_bf16(st, lm_prefix + ".norm.weight", D);
 
     const int sliding_kv_cap = cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens);
     inplace_max_trunc_ = cfg.inplace_max_truncate_for(max_seq_len, max_batch_tokens);
@@ -6776,10 +6783,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         lw.slot_stride = (uint64_t)lw.kv_cap * (uint64_t)KVdim;
 
         const std::string lp = lm_prefix + ".layers." + std::to_string(l);
-        lw.input_layernorm = impl_->load_bf16(st, lp + ".input_layernorm.weight");
-        lw.post_attention_layernorm = impl_->load_bf16(st, lp + ".post_attention_layernorm.weight");
-        lw.pre_feedforward_layernorm = impl_->load_bf16(st, lp + ".pre_feedforward_layernorm.weight");
-        lw.post_feedforward_layernorm = impl_->load_bf16(st, lp + ".post_feedforward_layernorm.weight");
+        lw.input_layernorm = impl_->load_bf16(st, lp + ".input_layernorm.weight", D);
+        lw.post_attention_layernorm = impl_->load_bf16(st, lp + ".post_attention_layernorm.weight", D);
+        lw.pre_feedforward_layernorm = impl_->load_bf16(st, lp + ".pre_feedforward_layernorm.weight", D);
+        lw.post_feedforward_layernorm = impl_->load_bf16(st, lp + ".post_feedforward_layernorm.weight", D);
 
         lw.q_proj = impl_->load_nvfp4(st, lp + ".self_attn.q_proj", Qdim, D);
         lw.k_proj = impl_->load_nvfp4(st, lp + ".self_attn.k_proj", KVdim, D);
