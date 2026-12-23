@@ -598,8 +598,8 @@ def options(argv):
     p.add_argument("--cxx", default="c++")
     p.add_argument("--max-seq-len", type=int, default=65536)
     p.add_argument("--max-chunk", type=int, default=2048)
-    p.add_argument("--inplace-reuse", choices=("lcp", "aligned"), default="lcp",
-                   help="reuse the exact LCP or only complete non-final prefill chunks")
+    p.add_argument("--inplace-reuse", choices=("lcp", "aligned"),
+                   help="default to full prefill chunks, use lcp only to reproduce historical drift")
     p.add_argument("--tokens", type=int, default=16)
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--out", type=Path, help="fresh hash-only JSONL file")
@@ -612,6 +612,8 @@ def options(argv):
     p.add_argument("--cases", default="all", help="all or comma-separated from " + ", ".join(CASES))
     p.add_argument("--cold-cases", help="all, none or comma-separated subset (default all, none with --smoke)")
     args = p.parse_args(argv)
+    if args.inplace_reuse is None:
+        args.inplace_reuse = "lcp" if args.smoke else "aligned"
     try:
         args.cases = selection(args.cases, CASES)
         cold = args.cold_cases or ("none" if args.smoke else "all")

@@ -50,6 +50,12 @@ inline bool can_resume_dspark_in_place(
     return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
 }
 
+// Unset and unknown modes preserve the cold partition. The explicit lcp
+// diagnostic can reproduce the historical partial-row numerical drift.
+inline bool mg_align_inplace_prefix(bool muse_metal, bool inplace, const char* mode) {
+    return muse_metal && inplace && (!mode || std::strcmp(mode, "lcp") != 0);
+}
+
 // Reusing a partial prompt chunk changes the projection and attention shapes
 // of the following prefill. Only previously completed non-final chunks have
 // the same input partition as a fresh execution. Decode rows never qualify.
@@ -233,12 +239,12 @@ class OpenAIServer : public HttpServerBase {
         std::vector<int> slot_inplace_hwm(max_slots, 0);
         std::vector<int> slot_inplace_min_swa(max_slots, 0);
 #if defined(WARPGRID_METAL)
-        const char* reuse_policy = use_inplace_cache &&
-            tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer
+        const bool mg_metal = tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer;
+        const char* reuse_policy = mg_metal && use_inplace_cache
             ? std::getenv("WARPGRID_MG_INPLACE_REUSE") : nullptr;
-        const bool align_prefill = reuse_policy && std::strcmp(reuse_policy, "aligned") == 0;
+        const bool align_prefill = mg_align_inplace_prefix(mg_metal, use_inplace_cache, reuse_policy);
 #else
-        constexpr bool align_prefill = false;
+        constexpr bool mg_metal = false, align_prefill = false;
 #endif
         std::vector<int> slot_chunk_end(align_prefill ? max_slots : 0, 0);
         RadixPrefixCache prefix_cache;
@@ -293,11 +299,10 @@ class OpenAIServer : public HttpServerBase {
         std::vector<float> logits;
         std::vector<float> verify_logits;
 #if defined(WARPGRID_METAL)
-        const bool mg_metal = tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer;
         const char* trace_width_env = mg_metal ? std::getenv("WARPGRID_MG_WIDTH_TRACE") : nullptr;
         const bool trace_width = trace_width_env && std::strcmp(trace_width_env, "1") == 0;
 #else
-        constexpr bool mg_metal = false, trace_width = false;
+        constexpr bool trace_width = false;
 #endif
 #ifdef WARPGRID_MG_SERVER_PARITY
         const MgCacheProbe cache_probe(mg_metal);
