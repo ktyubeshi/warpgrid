@@ -321,6 +321,10 @@ public:
     void configure_df2_tree(int32_t eos, int32_t eos_alt, bool can_collect_shadow);
     const MgTreeConfig& df2_tree_config() const { return tree_config_; }
     void discard_unsubmitted_tree_context(int slot);
+    // Single-slot HTTP prefill only. Pass the prompt's admission hit and
+    // a non-null first for the last greedy call. A decline owns no work.
+    bool try_continue_tree_prefill(const int32_t* tokens, int rows, int pos, int slot,
+                                   int cached, int32_t* first);
     bool supports_dflash2_tree() const { return tree_config_.active(); }
     // False means no tree dispatch. A submitted failure throws and must not
     // be retried as a chain. A client disconnect is reported in the result.

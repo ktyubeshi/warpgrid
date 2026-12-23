@@ -8316,6 +8316,48 @@ static void mg_check_target_batch(const MuseGlimmerModel& m, int B, int L,
     for (int b = 0; b < B; ++b) mg_check_target_span(m, slots[b], positions[b], L);
 }
 
+// The HTTP worker normally enters a new public forward for each chunk.
+// Continue only inside one request, like the inner loop of a CLI prefill.
+// No new persistent state or command buffer is needed.
+bool MuseGlimmerModel::try_continue_tree_prefill(const int32_t* tokens, int rows, int pos, int slot,
+                                                 int cached, int32_t* first) {
+    auto& p = *impl_;
+    p.require_tree_idle();
+    const auto& pc = p.pending_df2_commit;
+    if (!tree_config_.gpu_walk || !p.tree || !pc.valid || pc.from_tree || slot || pc.slot_id ||
+        max_slots != 1 || num_snapshots || max_batch_tokens != kMgReuseChunk || draft_k != 7 ||
+        !p.df2_loaded || !p.df2_fusion_enabled || !p.p_df2_k_rope_store_ring_kv ||
+        p.kv_only_prefill_mode != 3 || spec_ngram || profile_stages || p.inflight_hook ||
+        p.prefill_layers_per_command || p.resident_bf16_mode != MgResidentBf16Mode::Off ||
+        p.short_tile.rows || pc.cold_rows || pc.aux_tok_offset || pc.count != kMgReuseChunk ||
+        pos < kMgReuseChunk || pos % kMgReuseChunk || pc.start_pos != pos - kMgReuseChunk ||
+        cached < 0 || cached > pc.start_pos || p.slot_prefilled_pos.at(0) != pos ||
+        p.df2_precommitted_len.at(0) || rows < 1 || rows > kMgReuseChunk ||
+        (!first && rows != kMgReuseChunk)) return false;
+
+    mg_check_target_span(*this, slot, pos, rows);
+    if (!tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
+    if (!p.d_tokens.contents || p.d_tokens.length < size_t(rows) * sizeof(int32_t))
+        throw std::logic_error("invalid Tree prefill token storage");
+    // Same non-rewinding, single-chunk state transition as the checked
+    // forwards. Layer zero consumes the old taps before any target writes.
+    std::memcpy(p.d_tokens.contents, tokens, size_t(rows) * sizeof(int32_t));
+    const auto need = first ? MgOutputNeed::LastGreedy : MgOutputNeed::KvOnly;
+    try {
+        if (!p.run_forward_single_slot(cfg, uint32_t(rows), uint32_t(pos), 0, need, false) ||
+            p.pending_df2_commit.valid)
+            throw std::logic_error("incomplete Tree prefill continuation");
+    } catch (...) {
+        // Even a command allocation failure is fatal to this worker. Do
+        // not retry the old projection on a new command during teardown.
+        p.pending_df2_commit = {};
+        throw;
+    }
+    p.slot_prefilled_pos[0] = pos + rows;
+    if (first) *first = static_cast<const int32_t*>(p.d_out_ids.contents)[0];
+    return true;
+}
+
 void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
     (void)forward_kv_only_checked(h_tokens, T, start_pos, slot_id, 0, nullptr);
 }

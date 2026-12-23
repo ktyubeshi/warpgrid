@@ -736,6 +736,19 @@ class OpenAIServer : public HttpServerBase {
 #else
         constexpr bool probe_cut = false;
 #endif
+        [[maybe_unused]] const bool merge_tree_prefill = [&] {
+            if constexpr (requires { model_.df2_tree_config().gpu_walk; }) {
+                const char* opt = mg_metal ? std::getenv("WARPGRID_MG_TREE_PREFILL_MERGE") : nullptr;
+                if (opt && std::strcmp(opt, "1") == 0) {
+                    const bool on = model_.df2_tree_config().gpu_walk && mg_fixed_k && !force_verify_k &&
+                        !w8_route_s.active() && !probe_cut && max_slots == 1 && use_inplace_cache &&
+                        !model_.num_snapshots && model_.max_batch_tokens == kMgReuseChunk && model_.draft_k == 7;
+                    fprintf(stderr, "[mg-tree-prefill-config] requested=1 enabled=%d\n", int(on));
+                    return on;
+                }
+            }
+            return false;
+        }();
         tiles.resolve_branch(model_, mg_fixed_k, w8_route_s.mode() != MgW8RouteMode::Off, probe_cut);
         if (tiles.requested.branch)
             fprintf(stderr, "[mg-startup] branch_tiles=%d requested=1\n", int(branch_tiles));
@@ -1421,6 +1434,22 @@ class OpenAIServer : public HttpServerBase {
                     if (!replay) model_.set_next_forward_is_prefill(true);
                 }
                 int32_t first_tok = 0;
+#if defined(WARPGRID_METAL)
+                const auto try_prefill_merge = [&] {
+                    if constexpr (requires { model_.try_continue_tree_prefill(r->prompt_ids.data(),
+                                                n, p, r->slot_id, r->cached_tokens, &first_tok); }) {
+                        // The first call can never borrow an earlier request's
+                        // pending projection, even at a contiguous position.
+                        if (p > r->cached_tokens && !encoder_only && r->can_commit_ds && r->images.empty() &&
+                            r->temperature == 0 && !r->grammar && !r->dry_tracker.enabled() &&
+                            !r->cancel_layers && !r->cancel_last_layers && r->max_tokens >= 9 &&
+                            !r->think_tracker.may_trigger_within(8))
+                            return model_.try_continue_tree_prefill(r->prompt_ids.data() + p, n, p,
+                                r->slot_id, r->cached_tokens, last ? &first_tok : nullptr);
+                    }
+                    return false;
+                };
+#endif
                 if (replay) {
                     // The normal prefill call waits for deferred writes. Make
                     // the same check before publishing any replayed output.
@@ -1435,6 +1464,12 @@ class OpenAIServer : public HttpServerBase {
                     }
                     first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
                                              model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
+#if defined(WARPGRID_METAL)
+                } else if (merge_tree_prefill && try_prefill_merge()) {
+                    if (mg_diag)
+                        fprintf(stderr, "[mg-tree-prefill-merge] req=%llu pos=%d rows=%d final=%d\n",
+                                (unsigned long long)r->req_id, p, n, int(last));
+#endif
                 } else if (!last) {
                     if constexpr (requires { model_.forward_kv_only_checked(r->prompt_ids.data(), n, p,
                                                                      r->slot_id, 0, &r->cancelled); }) {

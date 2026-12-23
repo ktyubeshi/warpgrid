@@ -1,6 +1,6 @@
 // CPU-only tests. The wrapper, encoders, completion checks, planner and walk
 // are real. Only the selector, device plan and target values are synthetic.
-// The inherited host storage fits every shared payload (at most 6,208
+// The inherited host storage fits every shared payload (at most 8,192
 // bytes). Only the encoded length and offset matter for private buffers.
 @interface MgTreeMockBuffer : MgFakeSubmission
 @property NSUInteger byteCount;
@@ -171,8 +171,8 @@ struct TreeMock {
     enum class Payload { None, Score, Ready, Unwritten, Plan, Target, FirstStop, FullPath };
     Payload payload = Payload::None;
     int corrupt_walk = 0;
-    void gpu_storage() {
-        p->d_tokens = [cmd newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    void gpu_storage(NSUInteger token_bytes = 64) {
+        p->d_tokens = [cmd newBufferWithLength:token_bytes options:MTLResourceStorageModeShared];
         p->b_aux_taps = [cmd newBufferWithLength:2048*6656*2 options:MTLResourceStorageModePrivate];
         for (const auto& layer : p->layers) {
             ((MgFakeResidentBuffer*)layer.k_cache).device = p->dev;
@@ -653,6 +653,7 @@ void tree_reentry_guards() {
             rejects([&]{ m.forward_kv_only(&token, 1, pos); });
             rejects([&]{ (void)m.forward_and_greedy(&token, 1, pos); });
             rejects([&]{ (void)m.forward_and_greedy_checked(&token, 0, pos, 0, out[0], 0, nullptr); });
+            rejects([&]{ (void)m.try_continue_tree_prefill(&token, 1, pos, sid, 0, out); });
             rejects([&]{ m.forward_logits(&token, 1, pos, logits); });
             rejects([&]{ m.forward_batch_decode_greedy(&token, &sid, &pos, 1, out); });
             rejects([&]{ m.forward_batch_decode_logits(&token, &sid, &pos, 1, logits); });
@@ -962,7 +963,73 @@ void tree_canonical_gqa() {
     CHECK(wide.run(r,8211) && wide.cmd->canonicalGroups.empty());
 }
 
+void tree_prefill_merge_cases() {
+    TreeEnvironment clean;
+    setenv("WARPGRID_MG_TREE_GPU_WALK", "1", 1);
+    std::vector<int32_t> tokens(2048, 42);
+    const auto seed = [](TreeMock& t, const char* mode = "gpu") {
+        t.gpu_storage(8192);
+        t.configure_mode(mode);
+        // The worker just finished [0,2048) and scheduled its full DF2 commit.
+        t.p->slot_prefilled_pos[0] = 2048;
+        t.model.commit_dspark_context(2048, 0);
+        CHECK(t.model.has_pending_dspark_commit() && t.cmd->issued == 0);
+    };
+    for (const int rows : {1,1280,2048}) {
+        TreeMock t;
+        seed(t);
+        auto tag = [MgTreeMockPipeline new];
+        tag.name = @"mock_embed";
+        tag.width = 32;
+        t.p->p_embed = t.p->int4_psos.p_embed = (id<MTLComputePipelineState>)tag;
+        CHECK(t.model.try_continue_tree_prefill(tokens.data(),2048,2048,0,0,nullptr));
+        CHECK(t.cmd.waits == 1 && t.p->slot_prefilled_pos[0] == 4096);
+        CHECK((t.cmd->order == std::vector<std::string>{"mock_context","mock_embed"}));
+        t.model.commit_dspark_context(2048,2048);
+        int32_t first = -1;
+        static_cast<int32_t*>(t.p->d_out_ids.contents)[0] = 42;
+        CHECK(t.model.try_continue_tree_prefill(tokens.data(),rows,4096,0,2048,&first));
+        CHECK(first == 42 && t.cmd.waits == 2 && t.p->slot_prefilled_pos[0] == 4096 + rows);
+        CHECK(!t.model.has_pending_dspark_commit());
+        t.model.commit_dspark_context(rows,4096);
+        t.payload = TreeMock::Payload::FullPath;
+        MgTreeRound r;
+        CHECK(t.run(r,4096+rows,7,9,0,first) && r.count == 8);
+        CHECK(t.cmd.waits == 3 && t.cmd.commits == 3 && t.model.has_pending_dspark_commit());
+        CHECK((t.cmd->contextRows == std::vector<NSUInteger>{2048,2048,NSUInteger(rows)}));
+        t.model.discard_unsubmitted_tree_context(0);
+    }
+    for (int which = 0; which < 9; ++which) {
+        TreeMock t;
+        seed(t,which == 0 ? "cpu" : "gpu");
+        int32_t first = -1;
+        if (which == 1) t.p->pending_df2_commit.cold_rows = 2048;
+        if (which == 2) t.p->pending_df2_commit.from_tree = true;
+        if (which == 3) t.p->pending_df2_commit.start_pos++;
+        if (which == 4) t.p->slot_prefilled_pos[0]--;
+        if (which == 5) t.p->prefill_layers_per_command = 4;
+        if (which == 6) t.model.set_inflight_hook([]{});
+        if (which == 7) t.p->pending_df2_commit.count = 1024;
+        CHECK(!t.model.try_continue_tree_prefill(tokens.data(),1280,2048,0,which == 8 ? 2048 : 0,&first));
+        CHECK(first == -1 && t.cmd->issued == 0 && t.model.has_pending_dspark_commit());
+        t.p->pending_df2_commit = {};
+    }
+    for (auto fault : {Fault::Buffer,Fault::Encoder,Fault::Failed,Fault::Incomplete,Fault::Error}) {
+        TreeMock t;
+        seed(t);
+        t.cmd->failAt = 1;
+        t.cmd->failure = fault;
+        int32_t first = -1;
+        tree_throws([&]{ t.model.try_continue_tree_prefill(tokens.data(),1280,2048,0,0,&first); },
+                    "Metal forward");
+        CHECK(first == -1 && t.p->slot_prefilled_pos[0] == 2048 && !t.model.has_pending_dspark_commit());
+        t.model.flush_pending_dspark_commit();
+        CHECK(t.cmd->issued == 1 && t.cmd.commits == t.cmd.waits && !t.p->tree->busy);
+    }
+}
+
 void check_mg_tree_commands() {
+    tree_prefill_merge_cases();
     tree_device_commit_cases();
     tree_mode_guards();
     TreeEnvironment env;
