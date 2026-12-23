@@ -620,11 +620,173 @@ static void self_test() {
     std::cout << "Wave 17 CPU metric checks passed\n";
 }
 
+// Target-only replay, including candidate rows that the next call will overwrite.
+struct History {
+    struct Call { unsigned pos, m, committed; std::array<int32_t, 8> ids{}; };
+    unsigned prompt, pos, m, row, previous, discarded = 0;
+    int32_t truth;
+    std::vector<int32_t> plain;
+    std::vector<Call> calls;
+};
+
+static History read_history(unsigned vocab) {
+    History h{};
+    std::string tag;
+    auto token = [vocab](int32_t& id) {
+        require((std::cin >> id) && id >= 0 && unsigned(id) < vocab, "invalid history token");
+    };
+    require((std::cin >> tag >> h.prompt >> h.pos >> h.m >> h.row >> h.previous) && tag == "WG17H1" &&
+            0 < h.prompt && h.prompt <= 2048 && h.pos >= h.prompt && h.m >= 2 && h.m <= 8 &&
+            h.pos <= 65536-h.m && h.row < h.m && h.previous <= h.pos-h.prompt, "invalid history header");
+    token(h.truth);
+    h.plain.resize(h.pos+h.row+2);
+    for (auto& id : h.plain) token(id);
+    require(h.truth != h.plain.back(), "expected differing predictions");
+    unsigned cursor = h.prompt;
+    h.calls.resize(h.previous+1);
+    for (unsigned i = 0; i <= h.previous; ++i) {
+        auto& c = h.calls[i];
+        const bool last = i == h.previous;
+        require((std::cin >> c.pos >> c.m >> c.committed) && c.pos == cursor && c.m >= 2 && c.m <= 8 &&
+                c.committed > 0 && c.committed <= c.m && c.pos <= 65536-c.m &&
+                (last ? c.pos == h.pos && c.m == h.m && c.committed > h.row : c.pos+c.committed <= h.pos),
+                "invalid round geometry");
+        for (unsigned j = 0; j < c.m; ++j) token(c.ids[j]);
+        unsigned n = last ? h.row+1 : c.committed;
+        for (unsigned j = 0; j < n; ++j)
+            require(c.ids[j] == h.plain[c.pos+j], "changed prefix before selection");
+        if (n < c.m) {
+            int32_t next = last ? h.truth : h.plain[c.pos+n];
+            require((next == c.ids[n]) == (n < c.committed), "inconsistent draft acceptance");
+        }
+        if (!last) h.discarded += c.m-c.committed;
+        cursor += c.committed;
+    }
+    require(!(std::cin >> tag), "trailing history input");
+    return h;
+}
+
+enum class Prior { Serial, Overwrite, Trace };
+struct Prediction {
+    int32_t token = -1;
+    unsigned mismatches = 0, first = 0;
+    const char* lm = nullptr;
+    std::vector<float> logits;
+};
+
+// LastGreedy for plain generation, AllGreedy for actual verified blocks.
+// Never feed a recomputed prediction back into the fixed history.
+static Prediction follow(auto& model, const History& h, Prior prior, bool wide) {
+    Prediction out;
+    auto check = [&](int32_t id, unsigned absolute) {
+        if (id != h.plain.at(absolute)) {
+            if (!out.mismatches) out.first = absolute+1-h.prompt;
+            ++out.mismatches;
+        }
+    };
+    model.reset_cache();
+    check(model.forward_and_greedy(h.plain.data(), h.prompt, 0), h.prompt);
+    for (unsigned i = 0; i <= h.previous; ++i) {
+        const bool last = i == h.previous;
+        const auto& c = h.calls[i];
+        const unsigned check_rows = last ? h.row : c.committed;
+        std::array<int32_t, 8> ids{};
+        if (last ? wide : prior == Prior::Trace) {
+            model.forward_verify_greedy(c.ids.data(), c.m, c.pos, ids.data());
+            if (!last && c.committed < c.m) model.rollback_conv_states(c.committed);
+        } else {
+            unsigned n = last ? h.row+1 : prior == Prior::Serial ? c.committed : c.m;
+            for (unsigned j = 0; j < n; ++j)
+                ids[j] = model.forward_and_greedy(&c.ids[j], 1, c.pos+j);
+        }
+        for (unsigned j = 0; j < check_rows; ++j) check(ids[j], c.pos+j+1);
+        if (last) out.token = ids[h.row];
+    }
+    return out;
+}
+
+static int history_replay(const char* path) {
+    Model model;
+    model.load(path, 65536, 2048, 1);
+    auto* p = ink::MgTestAccess::impl(model);
+    const unsigned v = model.cfg.vocab_size;
+    require(p->opt_profile_effective == ink::MgOptProfile::M3Ultra && p->prepack_eff == ink::MgPrepackMode::Off &&
+            p->lm_head.is_int4 && !p->df2_loaded && v >= 2 && model.target_verify_capacity >= 8 &&
+            p->d_logits_f32.length >= size_t(8)*v*sizeof(float), "requires target-only INT4 m3_ultra, no prepack");
+    const auto h = read_history(v);
+    auto run = [&](Prior prior, bool wide) {
+        auto r = follow(model, h, prior, wide);
+        require(r.token >= 0 && unsigned(r.token) < v, "invalid greedy result");
+        // Fast argmax can bypass d_logits_f32. Project the retained final norm
+        // separately at the SAME row count. Keep the actual greedy result above.
+        const unsigned m = wide ? h.m : 1;
+        Frame materialized;
+        frame = &materialized;
+        submit(p, [&](Encoder enc) { p->encode_lm_head(enc, m, model.cfg); });
+        frame = nullptr;
+        r.lm = lm_name(p, materialized.lm, m);
+        const auto* x = static_cast<const float*>(p->d_logits_f32.contents) + (wide ? size_t(h.row)*v : 0);
+        require(std::all_of(x, x+v, [](float f){ return std::isfinite(f); }), "nonfinite history logits");
+        r.logits.assign(x, x+v);
+        return r;
+    };
+    const auto a = run(Prior::Serial, false), b = run(Prior::Serial, true);
+    const auto c = run(Prior::Overwrite, true);
+    const auto d = run(Prior::Trace, false), e = run(Prior::Trace, true);
+    const int32_t plain = h.plain.back();
+    const bool matched = !(a.mismatches || b.mismatches || c.mismatches || d.mismatches || e.mismatches);
+    const bool valid = matched && a.token == plain;
+    std::cout << std::setprecision(10)
+              << "generated_1,start,m,selected,prior_rounds,prior_committed,prior_discarded,fast_argmax,"
+                 "split_kv_mode,multi_m,prefix_match,serial_match,reproduced,reference,variant,greedy_flip,logit_flip,"
+                 "changed,max_abs,l2_error,l2_mode";
+    for (auto side : {"ref", "test"})
+        for (auto key : {"mismatches", "first_mismatch_1", "greedy_plain", "greedy_trace", "lm_pso",
+                         "logits_agree_greedy", "gap", "plain_minus_trace"})
+            std::cout << ',' << key << '_' << side;
+    std::cout << '\n';
+    auto pair = [&](const char* ref, const Prediction& r, const char* name, const Prediction& t) {
+        auto s = compare(r.logits.data(), t.logits.data(), v);
+        auto x = top_two(r.logits.data(), v), y = top_two(t.logits.data(), v);
+        std::cout << h.pos+h.row+2-h.prompt << ',' << h.pos << ',' << h.m << ',' << h.row << ','
+                  << h.previous << ',' << h.pos-h.prompt << ',' << h.discarded << ',' << p->fast_argmax_enabled
+                  << ',' << p->attn_split_kv_mode << ',' << p->linear_multi_m_max << ',' << matched
+                  << ',' << (a.token == plain) << ',' << (valid && e.token == h.truth) << ',' << ref << ',' << name << ',' << (r.token != t.token)
+                  << ',' << (x.arg != y.arg) << ',' << s.changed << ',' << s.peak << ',' << s.error()
+                  << ',' << (s.ref_l2 == 0 ? "absolute" : "relative");
+        auto side = [&](const Prediction& q, Top z) {
+            std::cout << ',' << q.mismatches << ',' << q.first << ',' << (q.token == plain)
+                      << ',' << (q.token == h.truth) << ',' << q.lm << ',' << (z.arg == unsigned(q.token))
+                      << ',' << z.gap() << ',' << (double(q.logits[plain])-q.logits[h.truth]);
+        };
+        side(r, x);
+        side(t, y);
+        std::cout << '\n';
+    };
+    pair("serial_t1", a, "serial_wide", b);
+    pair("serial_wide", b, "overwrite_wide", c);
+    pair("overwrite_wide", c, "trace_wide", e);
+    pair("serial_t1", a, "trace_t1", d);
+    pair("serial_wide", b, "trace_wide", e);
+    pair("trace_t1", d, "trace_wide", e);
+    pair("serial_t1", a, "trace_wide", e);
+    return valid ? 0 : 2;
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--self-test") {
             self_test();
             return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--history-check") {
+            auto h = read_history(INT32_MAX);
+            std::cout << "history rounds=" << h.previous << " discarded=" << h.discarded
+                      << " generated_1=" << h.pos+h.row+2-h.prompt << '\n';
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--history") {
+            @autoreleasepool { return history_replay(argv[2]); }
         }
         bool full_fp32 = argc > 1 && std::string_view(argv[argc-1]) == "--full-fp32-o";
         if (full_fp32) --argc;
