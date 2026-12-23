@@ -151,17 +151,19 @@ void run(const char* path) {
     impl->queue = [impl->dev newCommandQueue];
     if (!impl->queue) throw std::runtime_error("Metal queue unavailable");
     const auto oracle = reference(impl);
+    const auto three = impl->compile_specialized_pso("mg_exact_int4_m3n2x8", {}, false, false);
     NSError* error = nil;
     NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
     impl->lib = [impl->dev newLibraryWithURL:url error:&error];
     if (!impl->lib)
         throw std::runtime_error(error ? error.localizedDescription.UTF8String : "candidate library unavailable");
     Kernel kernels[] = {
+        {"mg_exact_int4_m3n2x8",3,2,three},
         {"mg_exact_int4_m2n2",2,2}, {"mg_exact_int4_m4n1",4,1}, {"mg_exact_int4_m4n2",4,2},
         {"mg_exact_int4_m8n1",8,1}, {"mg_exact_int4_m8n2",8,2}
     };
     for (auto& k : kernels)
-        k.pso = impl->compile_specialized_pso(k.name, {}, false, false);
+        if (!k.pso) k.pso = impl->compile_specialized_pso(k.name, {}, false, false);
     // All K are valid INT4 multiples of 256. Cover 8, 16, 24 and 32 active
     // lanes in the final iteration, plus actual projection input widths.
     const uint32_t shapes[][2] = {

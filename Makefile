@@ -40,11 +40,14 @@ src/metal/deepseek_v41_kernels.air: src/metal/deepseek_v41_kernels.metal
 src/metal/muse_glimmer_kernels.air: src/models/muse_glimmer/metal/kernels.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/muse_glimmer/metal/kernels.metal -o src/metal/muse_glimmer_kernels.air
 
+src/metal/muse_glimmer_int4_three_row.air: src/models/muse_glimmer/metal/int4_m3n2x8.metal src/models/muse_glimmer/metal/int4_heads.h
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c $< -o $@
+
 src/metal/nemochonk_kernels.air: src/models/nemochonk/metal/kernels.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/nemochonk/metal/kernels.metal -o src/metal/nemochonk_kernels.air
 
-src/metal/kernels.metallib: src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air
-	xcrun -sdk macosx metallib src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air -o src/metal/kernels.metallib
+src/metal/kernels.metallib: src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air
+	xcrun -sdk macosx metallib src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air -o src/metal/kernels.metallib
 
 src/metal/kernels_metallib_embed.hpp: src/metal/kernels.metallib
 	xxd -i src/metal/kernels.metallib | sed -e 's/unsigned char .*=/static const unsigned char kMetalLibBytes[] =/' -e 's/unsigned int .*=/static const unsigned int kMetalLibLen =/' > src/metal/kernels_metallib_embed.hpp
@@ -92,7 +95,9 @@ tools/mg_wave16_%.metallib: src/models/muse_glimmer/metal/kernels.metal
 	xcrun -sdk macosx metallib $@.air -o $@
 	rm -f $@.air
 
-tools/mg_exact_int4.metallib: tools/mg_exact_int4.metal
+tools/mg_exact_wide.metallib: tools/mg_exact_wide.metal tools/mg_exact_heads.metal tools/mg_exact_gate.metal tools/mg_exact_int4.metal src/models/muse_glimmer/metal/int4_m3n2x8.metal src/models/muse_glimmer/metal/int4_heads.h
+tools/mg_exact_int4.metallib: tools/mg_exact_int4.metal src/models/muse_glimmer/metal/int4_m3n2x8.metal
+tools/mg_exact_wide.metallib tools/mg_exact_int4.metallib:
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c $< -o $@.air
 	xcrun -sdk macosx metallib $@.air -o $@
 	rm -f $@.air
@@ -126,7 +131,7 @@ test: tests/test_host tests/test_metal_kernels tools/mg_lookup_replay
 	./tests/test_metal_kernels
 
 clean:
-	rm -rf $(TARGET) tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
+	rm -rf $(TARGET) tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)

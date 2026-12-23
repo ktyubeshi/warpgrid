@@ -1,29 +1,15 @@
 // Standalone Muse Glimmer INT4 verification experiment. Compile with
 // -O2 -fno-fast-math, matching the embedded one-token GEMV.
-#include <metal_stdlib>
-using namespace metal;
-
-struct MgNvfp4GemvParams {
-    uint M, N, K;
-    float gscale;
-};
+#ifndef MG_EXACT_WITH_DOWN
+#define MG_INT4_BASE_ONLY
+#endif
+#include "../src/models/muse_glimmer/metal/int4_m3n2x8.metal"
+#undef MG_INT4_BASE_ONLY
+using MgNvfp4GemvParams = MgInt4GemvParams;
 
 struct MgExactWeights16 {
     float4 a, b, c, d;
 };
-
-// Each half2 holds nibbles i and i+4, multiplied by 2^-24 by the
-// reinterpretation. Match the m3_ultra packed subnormal path in GEMV.
-inline void mg_exact_unpack8(uint q, float scale24, float bias,
-                             thread float4& lo, thread float4& hi) {
-    const uint mask = 0x000f000fu;
-    const float2 a = float2(as_type<half2>(q & mask));
-    const float2 b = float2(as_type<half2>((q >> 4u) & mask));
-    const float2 c = float2(as_type<half2>((q >> 8u) & mask));
-    const float2 d = float2(as_type<half2>((q >> 12u) & mask));
-    lo = fma(float4(a.x, b.x, c.x, d.x), float4(scale24), float4(bias));
-    hi = fma(float4(a.y, b.y, c.y, d.y), float4(scale24), float4(bias));
-}
 
 inline MgExactWeights16 mg_exact_unpack16(uint2 q, float2 so) {
     const float scale24 = so.x * 16777216.0f;
@@ -49,18 +35,6 @@ inline float2 mg_exact_dot16(device const uint4* x8,
     v.x = dot(f.a, a) + dot(f.b, b) + dot(f.c, c) + dot(f.d, d);
     v.y = Cols == 2 ? dot(g.a, a) + dot(g.b, b) + dot(g.c, c) + dot(g.d, d) : 0.0f;
     return v;
-}
-
-template<uint Cols>
-inline void mg_exact_store(device bfloat* y, constant MgNvfp4GemvParams& p,
-                           uint m, uint n, uint lane, float2 sum) {
-    const float a = simd_sum(sum.x) * p.gscale;
-    const float b = Cols == 2 ? simd_sum(sum.y) * p.gscale : 0.0f;
-    if (lane == 0u && m < p.M) {
-        y[ulong(m) * p.N + n] = bfloat(a);
-        if (Cols == 2 && n + 1u < p.N)
-            y[ulong(m) * p.N + n + 1u] = bfloat(b);
-    }
 }
 
 // Expand the row indices at compile time to avoid dynamic indexing of
