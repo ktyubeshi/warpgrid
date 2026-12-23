@@ -24,6 +24,14 @@
 // The same object stands in for the queue, command buffer, encoder and tiny
 // host-visible buffers. Dispatches never execute. A failed command must throw
 // before the caller can copy anything from these fake output buffers.
+@interface MgFakeResidentBuffer : NSObject
+@property NSUInteger length;
+@property MTLStorageMode storageMode;
+@property (nonatomic, strong) id<MTLDevice> device;
+@end
+@implementation MgFakeResidentBuffer
+@end
+
 @interface MgFakeSubmission : NSObject {
     int32_t words[2048];
 }
@@ -248,6 +256,71 @@ void check_short_tiled_prefill() {
     deny(p->df2_fc.K,128u); deny(p->attn_split_kv_mode,4);
     deny(p->p_bf16_gemm128_sg8,nil); deny(p->p_attn_gqa_devq64,nil);
     deny(p->int4_psos.p_dequant_qkvg,nil); deny(p->int4_psos.p_dequant_bf16,nil);
+    // No Metal allocation. Verify that the five immutable BF16 buffers
+    // in every layer form a complete, device-local, unaliased inventory.
+    {
+        auto dev = p->dev;
+        const int old_k = model.draft_k;
+        p->dev = (id<MTLDevice>)cmd;
+        model.draft_k = 7;
+        p->resident_bf16_mode = ink::MgResidentBf16Mode::AllLinear;
+        CHECK(!supported());  // requested but unavailable
+        p->resident_bf16_effective = ink::MgResidentBf16Mode::AllLinear;
+        p->resident_bf16_active = true;
+        auto fake = [&](NSUInteger bytes) {
+            MgFakeResidentBuffer* f = [MgFakeResidentBuffer new];
+            f.length = bytes;
+            f.storageMode = MTLStorageModePrivate;
+            f.device = p->dev;
+            p->resident_bf16_bytes += bytes;
+            ++p->load_dequant_calls;
+            return (id<MTLBuffer>)f;
+        };
+        for (auto& l : p->layers) {
+            l.qkvg_bf16 = fake(115867648);
+            l.o_proj_bf16 = fake(54525952);
+            l.mlp_gate_bf16 = fake(265814016);
+            l.mlp_up_bf16 = fake(265814016);
+            l.mlp_down_bf16 = fake(265814016);
+        }
+        CHECK(p->resident_bf16_bytes == 50327453696ull && supported());
+        deny(p->resident_bf16_mode, ink::MgResidentBf16Mode::Off);
+        deny(p->resident_bf16_mode, ink::MgResidentBf16Mode::Ffn);
+        deny(p->resident_bf16_effective, ink::MgResidentBf16Mode::Ffn);
+        deny(p->resident_bf16_active, false);
+        deny(p->load_dequant_calls, 259u);
+        deny(p->resident_bf16_bytes, p->resident_bf16_bytes-1);
+        deny(p->prepack_eff, ink::MgPrepackMode::GateUpPair);
+        deny(p->prefill_layers_per_command, 4);
+        deny(p->int4_psos.p_dequant_flat, s);
+        deny(model.draft_k, 3);
+        deny(model.draft_k, 15);
+        deny(p->layers[2].mlp_gate_bf16, p->layers[51].mlp_down_bf16);
+        deny(p->d_w_deq, p->layers[5].o_proj_bf16);
+        for (auto& l : p->layers) {
+            deny(l.qkvg_bf16, nil);
+            deny(l.o_proj_bf16, nil);
+            deny(l.mlp_gate_bf16, nil);
+            deny(l.mlp_up_bf16, nil);
+            deny(l.mlp_down_bf16, nil);
+        }
+        auto* f = (MgFakeResidentBuffer*)p->layers[51].mlp_down_bf16;
+        --f.length; CHECK(!supported()); ++f.length;
+        f.storageMode = MTLStorageModeShared; CHECK(!supported());
+        f.storageMode = MTLStorageModePrivate;
+        f.device = nil; CHECK(!supported()); f.device = p->dev;
+        CHECK(supported());
+        for (auto& l : p->layers) {
+            l.qkvg_bf16 = l.o_proj_bf16 = nil;
+            l.mlp_gate_bf16 = l.mlp_up_bf16 = l.mlp_down_bf16 = nil;
+        }
+        p->dev = dev;
+        model.draft_k = old_k;
+        p->resident_bf16_mode = p->resident_bf16_effective = ink::MgResidentBf16Mode::Off;
+        p->resident_bf16_active = false;
+        p->load_dequant_calls = p->resident_bf16_bytes = 0;
+        CHECK(supported());
+    }
     auto reject = [&](auto fn) {
         bool caught = false;
         try { fn(); } catch (const std::logic_error&) { caught=true; }

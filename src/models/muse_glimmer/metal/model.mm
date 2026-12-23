@@ -25,6 +25,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 namespace ink {
 
@@ -2396,6 +2397,39 @@ struct MuseGlimmerModel::Impl {
 
     bool has_e6_devq_psos() const {
         return p_qk_gqa != nil && p_attn_gqa_devq64 != nil;
+    }
+
+    // Only the complete all_linear inventory has the same BF16 inputs as a
+    // cold prefill in this route. A requested downgrade or a missing buffer
+    // must never silently mix projected and dynamically unpacked panels.
+    bool tiled_weights_ready(int k) const {
+        if (resident_bf16_mode == MgResidentBf16Mode::Off)
+            return !resident_bf16_active && resident_bf16_effective == MgResidentBf16Mode::Off &&
+                   !resident_bf16_bytes && !load_dequant_calls;
+        if (resident_bf16_mode != MgResidentBf16Mode::AllLinear ||
+            resident_bf16_effective != MgResidentBf16Mode::AllLinear || !resident_bf16_active ||
+            !dev || layers.size() != 52 || load_dequant_calls != 5 * layers.size() ||
+            prepack_eff != MgPrepackMode::Off || int4_psos.p_dequant_flat ||
+            prefill_layers_per_command || (df2_loaded && k != 7)) return false;
+        constexpr size_t d = 6656, inner = 19968, q = 4096, kv = 256;
+        constexpr size_t qkvg_bytes = 2 * d * (2 * q + 2 * kv);
+        constexpr size_t out_bytes = 2 * q * d, ffn_bytes = 2 * inner * d;
+        if (resident_bf16_bytes != layers.size() * (qkvg_bytes + out_bytes + 3 * ffn_bytes))
+            return false;
+        std::unordered_set<const void*> seen;
+        seen.reserve(load_dequant_calls);
+        const auto valid = [&](id<MTLBuffer> b, size_t bytes) {
+            return b && b.length == bytes && b.device == dev && b.storageMode == MTLStorageModePrivate &&
+                   b != d_w_deq && b != d_norm && b != d_hidden && b != d_q && b != d_k &&
+                   b != d_v && b != d_gate && b != d_sub_out && b != d_mlp_gate && b != d_mlp_up &&
+                   b != d_mlp_act && b != d_attn_out && seen.insert((__bridge const void*)b).second;
+        };
+        for (const auto& l : layers) {
+            if (!valid(l.qkvg_bf16, qkvg_bytes) || !valid(l.o_proj_bf16, out_bytes) ||
+                !valid(l.mlp_gate_bf16, ffn_bytes) || !valid(l.mlp_up_bf16, ffn_bytes) ||
+                !valid(l.mlp_down_bf16, ffn_bytes)) return false;
+        }
+        return true;
     }
 
     void configure_mlp_panels(const MuseGlimmerConfig& cfg, int slots) {
@@ -7170,7 +7204,7 @@ bool MuseGlimmerModel::supports_tiled_prefill_reuse() const {
     route.metal4 = p.metal4_lib;
     route.adaptive_bf16 = p.prefill_gemm_mode != 0 && p.has_e5_bf16_qkvg(true) &&
                           p.has_e5_bf16_swiglu_ep(true) && p.p_k_kv_write != nil;
-    route.stock_prefill = !profile_stages && !spec_ngram && !p.resident_bf16_active &&
+    route.stock_prefill = !profile_stages && !spec_ngram && p.tiled_weights_ready(draft_k) &&
                           p.kv_only_prefill_mode == 3 && p.attn_split_kv_mode == -1 &&
                           !p.w9_direct && !p.w9_sg4 && !p.w9_flat && p.w10_tile == "off" &&
                           p.mlp_panels == MgMlpPanels::Off;

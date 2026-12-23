@@ -230,9 +230,15 @@ class Progress:
         self.append_startup = []
         self.nvfp4_tiles = getattr(args, "nvfp4_tiles", False)
         self.native_startup = []
+        self.resident_tiles = getattr(args, "resident_tiles", False)
+        self.resident_bf16 = getattr(args, "resident_bf16", None)
+        self.resident_startup = []
 
     def configure(self, env):
         env["WARPGRID_MG_WIDTH_TRACE"] = "1"
+        if self.resident_bf16 is not None:
+            env["WARPGRID_MG_RESIDENT_BF16"] = self.resident_bf16
+            env["WARPGRID_MG_PREPACK"] = "off"
         if self.nvfp4_tiles:
             env["WARPGRID_MG_NVFP4_TILED_PREFILL"] = "1"
         if self.append_tiles:
@@ -247,6 +253,13 @@ class Progress:
             env["WARPGRID_MG_PREFILL_COMMAND_TRACE"] = "1"
         if self.cfg["policy"] == "fixed":
             env["WARPGRID_MG_SPEC_POLICY"] = "fixed"
+
+    def verify_resident_startup(self):
+        # The model emits this only after all load-time commands completed.
+        expected = [b"[warpgrid] MuseGlimmer resident BF16 all_linear active: "
+                    b"260 matrices (46.87 GiB), load_dequant_calls=260"] if self.resident_tiles else []
+        if self.resident_startup != expected:
+            raise ValueError("missing or unexpected resident BF16 inventory")
 
     def verify_native_startup(self):
         expected = ["[mg-startup] nvfp4_tiled_prefill=1 requested=1"] if self.nvfp4_tiles else []
@@ -265,6 +278,7 @@ class Progress:
             raise ValueError("inconsistent request limits or engine timing")
         mode = args.inplace_reuse
         wanted = ["[mg-startup] append_tiled_prefill=1 requested=1"] if self.append_tiles else []
+        self.verify_resident_startup()
         self.verify_native_startup()
         if self.append_startup != wanted:
             raise ValueError("unexpected append startup or fallback")
@@ -297,6 +311,8 @@ class Progress:
         for line in lines:
             self.commands.observe(line)
             self.tiles.observe(line)
+            if line.startswith(b"[warpgrid] MuseGlimmer resident BF16 "):
+                self.resident_startup.append(line.strip())
             if line.startswith(b"[mg-startup] nvfp4_tiled_prefill="):
                 self.native_startup.append(line.decode("ascii").strip())
             if line.startswith(b"[mg-startup] append_tiled_prefill="):
@@ -377,6 +393,11 @@ def options(argv=None, *, session=False, edits=False):
                    default="exact+tiled" if session else "exact")
     p.add_argument("--short-tiles", action="store_true",
                    help="verify 128, 256 and 384-row resumes of an original full 2048-row projection")
+    weights = p.add_mutually_exclusive_group()
+    weights.add_argument("--resident-control", action="store_true",
+                         help="explicitly disable residency and prepack for a paired control")
+    weights.add_argument("--resident-tiles", action="store_true",
+                         help="require all 260 resident INT4 BF16 projections and exact+tiled reuse")
     p.add_argument("--partial-tiles", action="store_true",
                    help="verify short resumes of eligible partial final chunks")
     if session:
@@ -406,6 +427,14 @@ def options(argv=None, *, session=False, edits=False):
     if not session and args.nvfp4_tiles and (args.inplace_reuse != "exact+tiled" or args.short_tiles or
                                            not args.dflash2 or args.draft_k != 7):
         p.error("--nvfp4-tiles requires exact+tiled, a K=7 assistant and no short tile override")
+    if args.resident_tiles or args.resident_control:
+        if (args.inplace_reuse != "exact+tiled" or args.layers_per_command or
+                getattr(args, "nvfp4_tiles", False) or (args.dflash2 and args.draft_k != 7)):
+            p.error("resident checks require exact+tiled, INT4, plain or K=7, and stock command boundaries")
+        args.resident_bf16 = "all_linear" if args.resident_tiles else "off"
+        args.prepack = "off"
+    else:
+        args.resident_bf16 = args.prepack = None
     if args.partial_tiles and not args.short_tiles:
         p.error("--partial-tiles requires --short-tiles")
     if session and args.append_tiles and args.inplace_reuse != "exact+tiled":
@@ -446,6 +475,7 @@ def measured(args, emit, vocab, geo, *, growing=False, label="server"):
     observer = Progress(args)
     with probe(args, observer) as session:
         state = cache.http(session[0], args.timeout)
+        observer.verify_resident_startup()
         observer.commands.verify_startup()
         rp = state["runtime_profile"]
         cap, _, _ = observer.diagnostics()
@@ -486,6 +516,7 @@ def run(args, emit):
          changed_at=changed, digest=cold.digest, edited_digest=edit.digest, layers_per_command=args.layers_per_command,
          seed=args.seed, chunk=args.max_chunk, max_tokens=args.tokens, edited_first=args.edited_first,
          inplace_reuse=args.inplace_reuse, short_tiles=args.short_tiles, partial_tiles=args.partial_tiles,
+         resident_tiles=args.resident_tiles, resident_bf16=args.resident_bf16, prepack=args.prepack,
          nvfp4_tiles=args.nvfp4_tiles,
          expected_edit_hit=expected_edit_hit(args.length, changed, geo),
          k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),

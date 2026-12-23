@@ -165,6 +165,46 @@ class LongContext(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "NVFP4"):
                     observer.verify_native_startup()
 
+    def test_complete_resident_inventory_only(self):
+        base = ["--model", "m", "--out", "o", "--resident-tiles"]
+        policy = ["--inplace-reuse", "exact+tiled"]
+        assistant = ["--dflash2", "a"]
+        for extra in ([], policy+["--layers-per-command", "4"], policy+assistant+["--nvfp4-tiles"],
+                      policy+assistant+["--draft-k", "3"], policy+assistant+["--draft-k", "15"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                long.options(base+extra)
+        event = (b"[warpgrid] MuseGlimmer resident BF16 all_linear active: "
+                 b"260 matrices (46.87 GiB), load_dequant_calls=260\n")
+        for extra in ([], assistant):
+            opts = long.options(base + policy + extra)
+            for lines in ([], [event, event], [event.replace(b"all_linear", b"ffn")],
+                          [event.replace(b"260", b"259")], [event]):
+                observer = long.Progress(opts)
+                env = {}
+                observer.configure(env)
+                self.assertEqual(env["WARPGRID_MG_RESIDENT_BF16"], "all_linear")
+                self.assertEqual(env["WARPGRID_MG_PREPACK"], "off")
+                list(observer.capture(lines))
+                if lines == [event]:
+                    observer.verify_resident_startup()
+                else:
+                    with self.assertRaisesRegex(ValueError, "resident"):
+                        observer.verify_resident_startup()
+        for opts in (base+policy+["--resident-control"], base[:-1]+["--resident-control"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                long.options(opts)
+        paired = long.Progress(long.options(base[:-1]+policy+["--resident-control"]))
+        env = {}
+        paired.configure(env)
+        self.assertEqual(env["WARPGRID_MG_RESIDENT_BF16"], "off")
+        self.assertEqual(env["WARPGRID_MG_PREPACK"], "off")
+        paired.verify_resident_startup()
+        off = long.Progress(long.options(base[:-1] + policy))
+        off.verify_resident_startup()
+        list(off.capture([event]))
+        with self.assertRaisesRegex(ValueError, "resident"):
+            off.verify_resident_startup()
+
     def test_startup_and_width(self):
         args = long.options(["--model", "m", "--dflash2", "a", "--out", "tmp"])
         observer = long.Progress(args)
