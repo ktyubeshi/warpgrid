@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 #include "../src/safetensors.hpp"
@@ -13536,6 +13537,125 @@ int main(int argc, char** argv) {
                 }
             }
         });
+        run_test("muse_glimmer_metal_swa_inplace_truncation_reuse", []() {
+            auto p_qk = g_ctx.pso("mg_qk_norm_rope_kv_write");
+            auto p_attn = g_ctx.pso("mg_attn_gated_decode");
+            auto p_attn_p = g_ctx.pso("mg_attn_gated_prefill");
+            EXPECT_TRUE(p_qk != nil && p_attn != nil && p_attn_p != nil);
+
+            const uint32_t Hq = 4u, Hkv = 2u, HD = 128u;
+            const uint32_t W = 16u;
+            const uint32_t slack = 16u;
+            const uint32_t kv_cap = W + slack;
+            const uint32_t prefix_len = 24u;
+            const uint32_t turn2_suffix = 6u;
+            const uint32_t turn2_total = prefix_len + turn2_suffix;
+            const uint64_t slot_stride = (uint64_t)kv_cap * Hkv * HD;
+
+            std::mt19937 rng(777u);
+            std::uniform_real_distribution<float> fdist(-0.5f, 0.5f);
+            auto make_bufs = [&](uint32_t T) {
+                std::vector<uint16_t> q(T * Hq * HD), g(T * Hq * HD), k(T * Hkv * HD), v(T * Hkv * HD);
+                for (auto& x : q) x = f32_to_bf16(fdist(rng));
+                for (auto& x : g) x = f32_to_bf16(fdist(rng));
+                for (auto& x : k) x = f32_to_bf16(fdist(rng));
+                for (auto& x : v) x = f32_to_bf16(fdist(rng));
+                return std::make_tuple(std::move(q), std::move(g), std::move(k), std::move(v));
+            };
+            auto [q_pref, g_pref, k_pref, v_pref] = make_bufs(prefix_len);
+            auto [q_suf2, g_suf2, k_suf2, v_suf2] = make_bufs(turn2_suffix);
+            auto [q_dec, g_dec, k_dec, v_dec] = make_bufs(1u);
+
+            std::vector<uint16_t> q_full(turn2_total * Hq * HD), g_full(turn2_total * Hq * HD);
+            std::vector<uint16_t> k_full(turn2_total * Hkv * HD), v_full(turn2_total * Hkv * HD);
+            std::copy(q_pref.begin(), q_pref.end(), q_full.begin());
+            std::copy(q_suf2.begin(), q_suf2.end(), q_full.begin() + q_pref.size());
+            std::copy(g_pref.begin(), g_pref.end(), g_full.begin());
+            std::copy(g_suf2.begin(), g_suf2.end(), g_full.begin() + g_pref.size());
+            std::copy(k_pref.begin(), k_pref.end(), k_full.begin());
+            std::copy(k_suf2.begin(), k_suf2.end(), k_full.begin() + k_pref.size());
+            std::copy(v_pref.begin(), v_pref.end(), v_full.begin());
+            std::copy(v_suf2.begin(), v_suf2.end(), v_full.begin() + v_pref.size());
+
+            auto bkc = g_ctx.buf(2u * slot_stride * 2u);
+            auto bvc = g_ctx.buf(2u * slot_stride * 2u);
+            struct MgQkRopeParams {
+                uint32_t T; uint32_t start_pos; uint32_t Hq; uint32_t Hkv; uint32_t HD;
+                uint32_t kv_cap; uint32_t slot_id; uint64_t slot_stride;
+                float rope_theta; float eps; float qk_scale;
+            };
+            struct MgAttnParams {
+                uint32_t T; uint32_t start_pos; uint32_t Hq; uint32_t Hkv; uint32_t HD;
+                uint32_t kv_cap; uint32_t sliding_window; uint32_t slot_id; uint64_t slot_stride;
+            };
+            auto run_step = [&](const std::vector<uint16_t>& hq, const std::vector<uint16_t>& hg,
+                                const std::vector<uint16_t>& hk, const std::vector<uint16_t>& hv,
+                                uint32_t T, uint32_t start_pos, uint32_t slot_id, bool use_prefill,
+                                std::vector<uint16_t>& out) {
+                auto bq = g_ctx.buf(hq.size() * 2u, hq.data());
+                auto bg = g_ctx.buf(hg.size() * 2u, hg.data());
+                auto bk = g_ctx.buf(hk.size() * 2u, hk.data());
+                auto bv = g_ctx.buf(hv.size() * 2u, hv.data());
+                auto bout = g_ctx.buf(hq.size() * 2u);
+                MgQkRopeParams qkp{T, start_pos, Hq, Hkv, HD, kv_cap, slot_id, slot_stride, 500000.0f, 1e-5f, 3.87f};
+                MgAttnParams attnp{T, start_pos, Hq, Hkv, HD, kv_cap, W, slot_id, slot_stride};
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                [enc setComputePipelineState:p_qk];
+                [enc setBuffer:bq offset:0 atIndex:0];
+                [enc setBuffer:bk offset:0 atIndex:1];
+                [enc setBuffer:bv offset:0 atIndex:2];
+                [enc setBuffer:bkc offset:0 atIndex:3];
+                [enc setBuffer:bvc offset:0 atIndex:4];
+                [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setComputePipelineState:(use_prefill ? p_attn_p : p_attn)];
+                [enc setBuffer:bq offset:0 atIndex:0];
+                [enc setBuffer:bg offset:0 atIndex:1];
+                [enc setBuffer:bkc offset:0 atIndex:2];
+                [enc setBuffer:bvc offset:0 atIndex:3];
+                [enc setBuffer:bout offset:0 atIndex:4];
+                [enc setBytes:&attnp length:sizeof(attnp) atIndex:5];
+                if (use_prefill) {
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq, (T + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                } else {
+                    [enc dispatchThreadgroups:MTLSizeMake(Hq, T, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                }
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                out.resize(hq.size());
+                std::memcpy(out.data(), bout.contents, out.size() * 2u);
+            };
+
+            // Both long cases wrap the ring. At the limit the earliest
+            // required key is the first one left in the physical allocation.
+            for (uint32_t turn1_gen : {1u, slack - 1u, slack}) {
+                auto [q_gen1, g_gen1, k_gen1, v_gen1] = make_bufs(turn1_gen);
+                std::vector<uint16_t> unused, out_reuse_suf, out_reuse_dec, out_fresh_all, out_fresh_dec;
+                run_step(q_pref, g_pref, k_pref, v_pref, prefix_len, 0u, 0u, true, unused);
+                run_step(q_gen1, g_gen1, k_gen1, v_gen1, turn1_gen, prefix_len, 0u, false, unused);
+                run_step(q_suf2, g_suf2, k_suf2, v_suf2, turn2_suffix, prefix_len, 0u, true, out_reuse_suf);
+                run_step(q_dec, g_dec, k_dec, v_dec, 1u, turn2_total, 0u, false, out_reuse_dec);
+
+                run_step(q_full, g_full, k_full, v_full, turn2_total, 0u, 1u, true, out_fresh_all);
+                run_step(q_dec, g_dec, k_dec, v_dec, 1u, turn2_total, 1u, false, out_fresh_dec);
+
+                EXPECT_TRUE(out_reuse_suf.size() == q_suf2.size());
+                EXPECT_TRUE(out_fresh_all.size() == q_full.size());
+                EXPECT_TRUE(out_reuse_dec.size() == q_dec.size());
+                EXPECT_TRUE(out_fresh_dec.size() == q_dec.size());
+                for (size_t i = 0; i < out_reuse_suf.size(); ++i) {
+                    float got = bf16_to_f32(out_reuse_suf[i]);
+                    float ref = bf16_to_f32(out_fresh_all[q_pref.size() + i]);
+                    EXPECT_TRUE(std::fabs(got - ref) < 2e-2f);
+                }
+                for (size_t i = 0; i < out_reuse_dec.size(); ++i) {
+                    float got = bf16_to_f32(out_reuse_dec[i]);
+                    float ref = bf16_to_f32(out_fresh_dec[i]);
+                    EXPECT_TRUE(std::fabs(got - ref) < 2e-2f);
+                }
+            }
+        });
         run_test("nemochonk_wide_residual_parity", []() {
             auto p_emb = g_ctx.pso("nc_embed_broadcast");
             auto p_wr = g_ctx.pso("nc_wide_residual_write");
@@ -14800,7 +14920,7 @@ int main(int argc, char** argv) {
                 const int32_t bt_save[3] = {2, 5, 9};
                 model.set_slot_block_table(0, bt_save, 3);
                 (void)model.forward_and_greedy(prefix.data(), (int)prefix.size(), 0, 0);
-                model.save_boundary_snapshot(0, 1);
+                EXPECT_TRUE(model.save_boundary_snapshot(0, 1));
 
                 // Overwrite slot 0 sliding-window ring and full blocks 3..4
                 const int32_t bt_over[5] = {2, 5, 9, 11, 13};
@@ -14817,7 +14937,9 @@ int main(int argc, char** argv) {
                 model.reset_cache(1);
                 const int32_t bt_res1[4] = {2, 5, 9, 11};
                 model.set_slot_block_table(1, bt_res1, 4);
-                EXPECT_TRUE(model.restore_boundary_snapshot(1, 1));
+                EXPECT_TRUE(!model.restore_boundary_snapshot(1, 1, 128, false));
+                EXPECT_TRUE(!model.restore_boundary_snapshot(1, 1, 192, true));
+                EXPECT_TRUE(model.restore_boundary_snapshot(1, 1, 192, false));
                 model.forward_logits(suf1.data(), (int)suf1.size(), 192, got1, 1);
                 EXPECT_TRUE(ref1.size() == (size_t)V && got1.size() == (size_t)V);
                 float max_abs1 = 0.0f;
@@ -14856,7 +14978,7 @@ int main(int argc, char** argv) {
 
                 // Unaligned save rejection: slot 0 is at 209 (192 + 17) after suf2
                 model.set_slot_block_table(0, bt_res0, 4);
-                model.save_boundary_snapshot(0, 2);
+                EXPECT_TRUE(!model.save_boundary_snapshot(0, 2));
                 EXPECT_TRUE(!model.restore_boundary_snapshot(1, 2));
 
                 // Partial block overwrite (start_pos=140 inside block 2 [128..192)) + re-save + cross-slot restore
@@ -14966,7 +15088,7 @@ int main(int argc, char** argv) {
                 df2_model.draft_k = 5;
                 df2_model.load(base.string(), 512, 128, 2);
                 EXPECT_TRUE(df2_model.snapshots_include_dspark());
-                EXPECT_TRUE(df2_model.dspark_kv_cap() >= 64);
+                EXPECT_TRUE(df2_model.dspark_kv_cap() == ink::MuseGlimmerConfig::dflash2_kv_cap_for(64));
 
                 std::vector<int32_t> pfx(192), ov(90);
                 std::uniform_int_distribution<int32_t> tdist2(0, V - 1);
@@ -14978,7 +15100,8 @@ int main(int argc, char** argv) {
                 df2_model.set_slot_block_table(0, bt_d0, 3);
                 int32_t anchor0 = df2_model.forward_and_greedy(pfx.data(), 192, 0, 0);
                 df2_model.commit_dspark_context(192, 0, 0, 0);
-                df2_model.save_boundary_snapshot(0, 0);
+                EXPECT_TRUE(df2_model.save_boundary_snapshot(0, 0, true));
+                EXPECT_TRUE(df2_model.save_boundary_snapshot(0, 1, false));
                 (void)df2_model.forward_and_greedy(ov.data(), 90, 192, 0);
                 df2_model.commit_dspark_context(90, 192, 0, 0);
 
@@ -14992,7 +15115,8 @@ int main(int argc, char** argv) {
                 const int32_t bt_d1[4] = {1, 3, 7, 10};
                 df2_model.reset_cache(1);
                 df2_model.set_slot_block_table(1, bt_d1, 4);
-                EXPECT_TRUE(df2_model.restore_boundary_snapshot(1, 0));
+                EXPECT_TRUE(!df2_model.restore_boundary_snapshot(1, 1, 192, true));
+                EXPECT_TRUE(df2_model.restore_boundary_snapshot(1, 0, 192, true));
                 int32_t drafts_got[5] = {};
                 df2_model.draft_tokens(anchor_ref, 192, 5, drafts_got, 1);
                 for (int i = 0; i < 5; ++i) {
@@ -15004,6 +15128,40 @@ int main(int argc, char** argv) {
                 ink::MuseGlimmerModel model0;
                 model0.load(base.string(), 512, 128, 2);
                 EXPECT_TRUE(model0.num_snapshots == 0);
+                EXPECT_TRUE(model0.inplace_prefix_max_truncate() == 512);
+            }
+            {
+                // Verify six rows, commit two and rewind the same slot. An
+                // independent cold slot sees only the actual branch tokens.
+                EnvGuard eg0("WARPGRID_MG_PREFIX_SNAPS", "0");
+                ink::MuseGlimmerModel m;
+                m.dflash2_dir = (base / "df2").string();
+                m.draft_k = 5;
+                m.load(base.string(), 512, 128, 2);
+                EXPECT_TRUE(m.num_snapshots == 0 && m.inplace_prefix_max_truncate() == 512);
+                std::vector<int32_t> prefix(192), suffix(12);
+                std::uniform_int_distribution<int32_t> tok(0, V - 1);
+                for (auto& t : prefix) t = tok(rng);
+                for (auto& t : suffix) t = tok(rng);
+                std::vector<float> logits[2];
+                int32_t drafts[2][5] = {};
+                for (int sid : {0, 1}) {
+                    m.reset_cache(sid);
+                    const int32_t anchor = m.forward_and_greedy(prefix.data(), 192, 0, sid);
+                    m.commit_dspark_context(192, 0, sid);
+                    if (sid == 0) {
+                        int32_t vin[6] = {anchor, 1, 2, 3, 4, 5}, out[6] = {};
+                        m.forward_verify_greedy(vin, 6, 192, out, sid);
+                        m.rollback_conv_states(2, sid);
+                        m.commit_dspark_context(2, 192, sid);
+                        EXPECT_TRUE(!m.spec_seed_history(sid, prefix.data(), 192));
+                    }
+                    m.forward_logits(suffix.data(), (int)suffix.size(), 192, logits[sid], sid);
+                    m.commit_dspark_context((int)suffix.size(), 192, sid);
+                    m.draft_tokens(7, 192 + (int)suffix.size(), 5, drafts[sid], sid);
+                }
+                EXPECT_TRUE(logits[0].size() == (size_t)V && logits[0] == logits[1]);
+                EXPECT_TRUE(std::equal(drafts[0], drafts[0] + 5, drafts[1]));
             }
             {
                 EnvGuard ega("WARPGRID_MG_PREFIX_SNAPS", "auto");

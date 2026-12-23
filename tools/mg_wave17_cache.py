@@ -1,0 +1,533 @@
+"""Loopback partial-prefix oracle for the Muse Glimmer Metal server (Wave 17.2).
+
+Build tools/mg_server_probe for cache, ID and logits diagnostics. Use --smoke
+with an uninstrumented baseline, --plan to validate geometry without a GPU.
+Each case starts with an empty server. Cold comparison uses a fresh process
+for each selected follow-up. No prompts, generated text or raw logs are saved.
+"""
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+from http.client import HTTPConnection
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import re
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+
+
+HOST = "127.0.0.1"
+SLACK = 8192
+CASES = ("repeat", "rewind1", "delete1", "delete8191", "delete8192", "delete8193",
+         "end-edit", "return", "middle", "strip-thought", "wrap-before", "wrap-after",
+         "switch", "hwm")
+# The helper uses exactly the server's tokenizer and chat template. Its only
+# inputs are the public model tokenizer and synthetic requests on stdin.
+ENCODER = r"""
+#include <iostream>
+#include "tokenizer.hpp"
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    ink::Tokenizer tok;
+    tok.load(argv[1]);
+    tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        for (auto id : tok.encode_chat(json::parse(line))) std::cout << id << ' ';
+        std::cout << std::endl;
+    }
+}
+"""
+
+
+@contextmanager
+def tokenizer(args):
+    with tempfile.TemporaryDirectory() as tmp:
+        helper = Path(tmp) / "encode"
+        subprocess.run([args.cxx, "-std=c++20", "-O1", "-I", str(args.source_root / "src"),
+                        "-x", "c++", "-", "-o", str(helper)], input=ENCODER, text=True,
+                       cwd=tmp, check=True)
+        proc = subprocess.Popen([str(helper), str(args.model / "tokenizer.json")],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                text=True, stderr=subprocess.DEVNULL)
+
+        def encode(body):
+            proc.stdin.write(json.dumps(body) + "\n")
+            proc.stdin.flush()
+            ids = tuple(map(int, proc.stdout.readline().split()))
+            if not ids:
+                raise RuntimeError("temporary tokenizer failed")
+            return ids
+        try:
+            yield encode
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait()
+
+
+def common(left, right):
+    return next((i for i, (a, b) in enumerate(zip(left, right)) if a != b),
+                min(len(left), len(right)))
+
+
+@dataclass
+class Turn:
+    body: dict
+    ids: tuple
+
+    @property
+    def digest(self):
+        return hashlib.sha256(struct.pack(f"<{len(self.ids)}i", *self.ids)).hexdigest()
+
+
+def user(text):
+    return dict(role="user", content=text)
+
+
+def plan(name, encode, ring, tokens):
+    """Keep the single-output-token seed's physical and logical ends equal."""
+    def turn(messages, limit=1):
+        body = dict(model="Muse-Glimmer-1.5", messages=messages, temperature=0,
+                    max_tokens=limit, stream=False, reasoning_effort="low")
+        return Turn(body, encode(body))
+
+    size = {"wrap-before": ring - 1, "wrap-after": ring + 1}.get(name, ring + 2048)
+    header = ("Return only the value of answer from this C++ code. Ignore the comment.\n"
+              "const int answer = 37;\n//")
+    if name == "hwm":
+        header = ("List integers 1 through 100, separated by commas. Ignore this comment.\n//")
+    start = len(turn([user(header)]).ids)
+    # Every space-prefixed word below should encode as one token. Check the
+    # complete result after templating, including EOT, START, assistant.
+    words = " blue green red white black gold light dark sky night day water earth stone tree".split()
+    pads = [" " + words[(i * 7 + i // 29) % len(words)] for i in range(size - start)]
+    base = [user(header + "".join(pads))]
+    seed = turn(base, 64 if name == "hwm" else 1)
+    if len(seed.ids) != size:
+        raise ValueError(f"{name} cannot realize exact seed length with this tokenizer")
+    trailer = size - common(seed.ids, turn([user(header)]).ids) - len(pads)
+
+    def cut(distance, limit=tokens):
+        drop = distance - trailer
+        if not 0 < drop < len(pads):
+            raise ValueError("invalid deletion distance")
+        target = turn([user(header + "".join(pads[:-drop]))], limit)
+        if size - len(target.ids) != drop or size - common(seed.ids, target.ids) != distance:
+            raise ValueError("deletion missed the requested physical rewind")
+        return target
+
+    def edited(index, limit=tokens):
+        changed = pads.copy()
+        changed[index] = " purple"
+        return turn([user(header + "".join(changed))], limit)
+
+    if name == "repeat":
+        return [seed, turn(base, tokens)]
+    if name == "rewind1":
+        # Another user turn replaces just the final 'assistant' header token.
+        target = turn(base + [user("Return only that integer.")], tokens)
+        if size - common(seed.ids, target.ids) != 1:
+            raise ValueError("one-row header rewind could not be realized")
+        return [seed, target]
+    if name.startswith("delete"):
+        # One literal word costs an extra three rows of chat trailer. Larger
+        # distances are physical rewinds, so remove three fewer content words.
+        return [seed, cut(1 + trailer if name == "delete1" else int(name[6:]))]
+    if name == "return":
+        return [seed, edited(-2, 1), turn(base, tokens)]
+    if name == "switch":
+        other = turn([user("Different task.\n" + "".join(pads))])
+        return [seed, other, edited(-2)]
+    if name == "hwm":
+        # Shorten once after several verify rounds, then try to recover rows
+        # beyond the *old* high water even though the new turn is shorter.
+        return [seed, cut(2048, 1), cut(SLACK + 1)]
+    if name == "strip-thought":
+        answer = dict(role="assistant", content="37")
+        last = user("Repeat the integer.")
+        history = dict(answer, reasoning_content="The assignment sets answer to thirty-seven.")
+        return [turn(base + [history, last]), turn(base + [answer, last], tokens)]
+    if name in ("wrap-before", "wrap-after", "end-edit", "middle"):
+        return [seed, edited(len(pads) // 2 if name == "middle" else -2)]
+    raise ValueError("unknown case")
+
+
+# Parse an allowlist only. Drop server startup text, model paths and all other
+# diagnostics without ever persisting a subprocess transcript.
+PROBES = {"cache": "req slot committed hwm lcp hit ds_start ds_end source reason",
+          "ids": "req prompt_count prompt_sha256 count sha256",
+          "logits": "req count sha256 finite argmax"}
+
+
+def read_event(line):
+    match = re.match(r"\[mg-(cache|ids|logits)\] (.+)", line)
+    if not match:
+        m = re.match(r"\[warpgrid\] req slot=(\d+) prompt=(\d+) cached=(\d+) gen=(\d+) ", line)
+        return ("request", tuple(map(int, m.groups()))) if m else None
+    kind, pairs = match.groups()
+    data = {}
+    for field in pairs.split():
+        key, _, value = field.partition("=")
+        if key.endswith("sha256"):
+            valid = re.fullmatch("[a-f0-9]{64}", value)
+        elif key == "source":
+            valid = value in ("inplace", "none", "snapshot")
+        elif key == "reason":
+            valid = value in ("ok", "cold", "swa", "df2", "no_match")
+        else:
+            valid = re.fullmatch(r"-?\d+", value)
+            if valid:
+                value = int(value)
+        if key in data or not valid:
+            raise ValueError("invalid probe field")
+        data[key] = value
+    if set(data) != set(PROBES[kind].split()):
+        raise ValueError("incomplete or unexpected probe fields")
+    return kind, data
+
+
+def collect(pipe, events):
+    for raw in pipe:
+        try:
+            event = read_event(raw.decode("utf-8", "replace"))
+            if event:
+                events.put(event)
+        except ValueError:
+            events.put(("invalid", None))
+
+
+def diagnostics(events, number, smoke):
+    seen = {}
+    while len(seen) < (1 if smoke else 4):
+        try:
+            name, data = events.get(timeout=10)
+        except queue.Empty:
+            raise RuntimeError("missing server diagnostics, use the probe or --smoke") from None
+        if name == "invalid" or name in seen or (name != "request" and
+                                                 (smoke or data["req"] != number)):
+            raise ValueError("unexpected or duplicate server diagnostics")
+        seen[name] = data
+    return seen
+
+
+def http(port, timeout, body=None):
+    conn = HTTPConnection(HOST, port, timeout=timeout)
+    try:
+        if body is None:
+            conn.request("GET", "/status")
+        else:
+            conn.request("POST", "/v1/chat/completions", json.dumps(body),
+                         {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"loopback HTTP {response.status}")
+        return json.load(response)
+    finally:
+        conn.close()
+
+
+@contextmanager
+def server(args, slots):
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        port = sock.getsockname()[1]
+    cmd = [str(args.binary), "--model", str(args.model), "--max-slots", str(slots),
+           "--max-seq-len", str(args.max_seq_len), "--max-chunk", str(args.max_chunk),
+           "--host", HOST, "--port", str(port)]
+    if args.dflash2:
+        cmd.extend(["--dflash2", str(args.dflash2), "--draft-k", str(args.draft_k)])
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("WARPGRID_", "OTEL_"))}
+    env.update(WARPGRID_MG_PREFIX_SNAPS="off", WARPGRID_MG_OPT_PROFILE="m3_ultra")
+    proc = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, cwd=args.source_root)
+    events = queue.Queue()
+    reader = threading.Thread(target=collect, args=(proc.stderr, events), daemon=True)
+    reader.start()
+    try:
+        until = time.monotonic() + args.timeout
+        while time.monotonic() < until:
+            if proc.poll() is not None:
+                raise RuntimeError(f"server failed at startup with status {proc.returncode}")
+            try:
+                state = http(port, args.timeout)
+                break
+            except ConnectionRefusedError:
+                time.sleep(0.1)
+        else:
+            raise TimeoutError("server startup timeout")
+        if (state["max_slots"] != slots or state["max_seq_len"] != args.max_seq_len or
+                state["requests"]["total"] or state["dflash2_enabled"] != bool(args.dflash2)):
+            raise ValueError("unexpected server configuration or nonempty server")
+        yield port, events
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            reader.join()
+            proc.stderr.close()
+    if proc.returncode or not events.empty():
+        raise RuntimeError(f"abnormal exit ({proc.returncode}) or unused diagnostics")
+
+
+def request(session, args, turn, number, steps):
+    port, events = session
+    reply = http(port, args.timeout, turn.body)
+    diags = diagnostics(events, number, args.smoke)
+    state = http(port, args.timeout)
+    status = state["recent_requests"][0]
+    usage = reply["usage"]
+    n, generated = usage["prompt_tokens"], usage["completion_tokens"]
+    hit = usage["prompt_tokens_details"]["cached_tokens"]
+    slot, sn, sh, sg = diags["request"]
+    choice = reply["choices"][0]
+    finish = choice["finish_reason"]
+    ttft = status["ttft_ms"]
+    rounds = state["speculative"]["steps"] - steps
+    if (state["requests"]["total"] != number or status["req_id"] != f"req-{number}" or
+            status["cancelled"] or status["error"] or status["finish_reason"] != finish or
+            finish not in ("length", "stop") or not math.isfinite(ttft) or ttft < 0 or rounds < 0 or
+            any(type(x) is not int for x in (n, hit, generated)) or n != len(turn.ids) or
+            not 0 <= hit < n or not 1 <= generated <= turn.body["max_tokens"] or
+            (n, hit, generated) != (sn, sh, sg) or (n, hit, generated) !=
+            (status["prompt_tokens"], status["cached_tokens"], status["completion_tokens"])):
+        raise ValueError("inconsistent HTTP usage, token counts, status or request summary")
+    row = dict(req=number, slot=slot, prompt_count=n, prompt_sha256=turn.digest,
+               generated=generated, cached=hit, recomputed=n-hit, finish=finish,
+               ttft_ms=ttft, total_ms=status["total_ms"], spec_steps=rounds)
+    for field in ("content", "reasoning_content"):
+        text = choice["message"].get(field) or ""
+        row[field + "_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+    if not args.smoke:
+        ids, cache, logits = (diags[k] for k in ("ids", "cache", "logits"))
+        if (ids["count"] != generated or ids["prompt_count"] != n or
+                ids["prompt_sha256"] != turn.digest or cache["slot"] != slot or cache["hit"] != hit):
+            raise ValueError("probe disagrees with tokenizer or request")
+        if logits["finite"] != 1 or not 0 <= logits["argmax"] < logits["count"]:
+            raise ValueError("nonfinite logits or invalid argmax")
+        row.update(cache=cache, logits=logits, ids_sha256=ids["sha256"])
+    return row
+
+
+
+@dataclass(frozen=True)
+class Geometry:
+    window: int
+    ring: int
+    df2_window: int = 0
+    df2_ring: int = 0
+
+
+def verify(row, turn, previous, geo):
+    """Validate the selected slot, independently of the server's rejection reason."""
+    n = len(turn.ids)
+    hit = row["cached"]
+    old, prior = previous or (None, {})
+    plen = len(old.ids) if old else 0
+    raw = common(old.ids, turn.ids) if old else 0
+    candidate = min(raw, n - 1)  # recompute the final token even on an exact repeat
+    if old and raw == plen < n and prior["generated"] > 1:
+        raise ValueError("cannot infer generated continuation LCP from a hash")
+    row.update(lcp=raw, candidate=candidate, prompt_length_delta=n-plen,
+               prompt_rewind=plen-candidate if old else None)
+    if not 0 <= hit <= candidate:
+        raise ValueError("reuse exceeds tokenized LCP or skips final logits")
+    if "cache" not in row:
+        # B has strict whole-slot matching only. Its verifier HWM and DF2
+        # interval are not observable from /status, never certify a rewind.
+        if hit and (hit != plen or prior["generated"] != 1):
+            raise ValueError("uncertified partial hit on the uninstrumented baseline")
+        row.update(source="unprobed", reason="unprobed", physical_rewind=None)
+        return
+    c = row["cache"]
+    end, hwm = c["committed"], c["hwm"]
+    if (c["lcp"] != raw or c["hit"] != hit or c["slot"] != row["slot"] or
+            c["source"] != ("inplace" if hit else "none") or (c["reason"] == "ok") != bool(hit)):
+        raise ValueError("inconsistent cache diagnostic for selected slot")
+    old_hwm = prior["cache"]["hwm"] if prior.get("cached") else 0
+    # The last output need not have been used as an input. A verifier may
+    # have written extra rejected rows, but a one-token seed cannot do so.
+    minimum_end = plen + prior["generated"] - 1 if old else 0
+    if (not minimum_end <= end <= minimum_end + int(bool(old and prior["spec_steps"])) or
+            hwm < max(end, old_hwm) or
+            (not prior.get("spec_steps") and hwm != max(end, old_hwm))):
+        raise ValueError("impossible committed end or lost verification high water")
+    row.update(source=c["source"], reason=c["reason"],
+               physical_rewind=hwm-candidate if old else None,
+               committed_rewind=end-candidate if old else None,
+               retained_from=max(0, hwm-geo.ring))
+    if not hit:
+        return  # conservative recomputation is always allowed
+    if (hit > end or hwm-hit > geo.ring-geo.window or
+            max(0, hit-geo.window) < max(0, hwm-geo.ring)):
+        raise ValueError("reuse exceeds target SWA retention")
+    if geo.df2_window and n-hit < geo.df2_window:
+        # A whole new DF2 window can be re-primed from new taps. A shorter
+        # suffix requires the previous contiguous interval, even after wrap.
+        start, written = c["ds_start"], c["ds_end"]
+        need = max(0, hit-geo.df2_window)
+        inherited = prior["cache"]["ds_start"] if prior["cached"] else 0
+        if not (max(0, inherited, written-geo.df2_ring) <= start <= need and
+                hit <= written <= end):
+            raise ValueError("reuse exceeds DF2 retention")
+
+
+def compare(warm, cold):
+    if cold["cached"] or any(warm[k] != cold[k] for k in ("prompt_sha256", "prompt_count")):
+        raise ValueError("contaminated or different cold input")
+    same = all(warm[k] == cold[k] for k in ("generated", "finish", "content_sha256", "reasoning_content_sha256"))
+    result = dict(response_match=same, ids_match=None, logits_match=None, argmax_match=None)
+    if "ids_sha256" in warm:
+        result.update(ids_match=warm["ids_sha256"] == cold["ids_sha256"],
+                      logits_match=warm["logits"]["sha256"] == cold["logits"]["sha256"],
+                      argmax_match=warm["logits"]["argmax"] == cold["logits"]["argmax"])
+    return result
+
+
+def run_case(args, name, turns, geo, emit):
+    slots = 2 if name == "switch" else 1
+    history = {}
+    rows = []
+    steps = 0
+    with server(args, slots) as session:
+        for number, turn in enumerate(turns, 1):
+            row = request(session, args, turn, number, steps)
+            steps += row["spec_steps"]
+            row.update(case=name, stage="warm" if rows else "seed", slots=slots)
+            try:
+                if not 0 <= row["slot"] < slots:
+                    raise ValueError("invalid slot")
+                verify(row, turn, history.get(row["slot"]), geo)
+                if name == "hwm" and number == 1 and args.dflash2 and row["spec_steps"] < 2:
+                    raise ValueError("hwm seed failed to exercise multiple DF2 rounds")
+                if name == "switch" and number == 2 and row["slot"] == rows[0]["slot"]:
+                    raise ValueError("second slot was not exercised")
+            except ValueError as exc:
+                emit(dict(row, failure=str(exc)))
+                raise
+            history[row["slot"]] = turn, row
+            rows.append(row)
+            emit(row)
+    failures = 0
+    if name in args.cold_cases:
+        for number, (turn, warm) in enumerate(zip(turns[1:], rows[1:]), 2):
+            with server(args, slots) as session:
+                cold = request(session, args, turn, 1, 0)
+                verify(cold, turn, None, geo)
+            result = compare(warm, cold)
+            emit(dict(cold, case=name, stage="cold", slots=slots, warm_req=number,
+                      warm_ttft_ms=warm["ttft_ms"], **result))
+            if (not result["response_match"] or result["ids_match"] is False or
+                    (args.strict_logits and result["logits_match"] is False)):
+                failures += 1
+    return failures
+
+
+
+def selection(value, choices):
+    if value == "all":
+        return tuple(choices)
+    names = tuple(value.split(","))
+    if not set(names) <= set(choices) or len(names) != len(set(names)):
+        raise ValueError("unknown, duplicate or unselected case")
+    return names
+
+
+def options(argv):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--model", required=True, type=Path)
+    p.add_argument("--binary", type=Path, help="tools/mg_server_probe, or warpgrid with --smoke")
+    p.add_argument("--dflash2", type=Path, help="assistant model directory, omit for plain")
+    p.add_argument("--draft-k", type=int, default=15)
+    p.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
+    p.add_argument("--cxx", default="c++")
+    p.add_argument("--max-seq-len", type=int, default=65536)
+    p.add_argument("--max-chunk", type=int, default=2048)
+    p.add_argument("--tokens", type=int, default=16)
+    p.add_argument("--timeout", type=int, default=300)
+    p.add_argument("--out", type=Path, help="fresh hash-only JSONL file")
+    p.add_argument("--plan", action="store_true", help="CPU tokenizer checks only")
+    p.add_argument("--smoke", action="store_true", help="baseline B without probes, no rewind certification")
+    p.add_argument("--strict-logits", action="store_true", help="also fail on first-logits hash changes")
+    p.add_argument("--cases", default="all", help="all or comma-separated from " + ", ".join(CASES))
+    p.add_argument("--cold-cases", help="all, none or comma-separated subset (default all, none with --smoke)")
+    args = p.parse_args(argv)
+    try:
+        args.cases = selection(args.cases, CASES)
+        cold = args.cold_cases or ("none" if args.smoke else "all")
+        args.cold_cases = () if cold == "none" else selection(cold, args.cases)
+    except ValueError as exc:
+        p.error(str(exc))
+    if not args.plan and (not args.binary or not args.out):
+        p.error("supply --binary and --out for a loopback run")
+    if args.smoke and args.strict_logits:
+        p.error("--strict-logits needs the probe")
+    if (not 1 <= args.draft_k <= 15 or not 1 <= args.max_chunk <= SLACK or
+            min(args.tokens, args.timeout, args.max_seq_len) < 1):
+        p.error("invalid K, chunk, token limit, timeout or context size")
+    for key in ("binary", "source_root", "model", "dflash2"):
+        if getattr(args, key):
+            setattr(args, key, getattr(args, key).resolve())
+    return args
+
+
+def main(argv=None):
+    args = options(argv)
+    config = json.loads((args.model / "config.json").read_text())
+    window = config.get("text_config", config).get("sliding_window", 2048)
+    df2_window = (json.loads((args.dflash2 / "config.json").read_text()).get("sliding_window", 2048)
+                  if args.dflash2 else 0)
+    if window <= 0 or (args.dflash2 and df2_window <= 0):
+        raise ValueError("expected a sliding-window model")
+    ring = window + (max(args.max_chunk, 16) if args.smoke else SLACK)
+    geo = Geometry(window, ring, df2_window,
+                   (max(2048, df2_window) + (0 if args.smoke else SLACK)) if df2_window else 0)
+    tests = {}
+    with tokenizer(args) as encode:
+        for name in args.cases:
+            # Use the same boundary seeds on B and C, except the actual ring
+            # wrap tests which straddle each build's physical capacity.
+            size = ring if name.startswith("wrap-") else window + SLACK
+            turns = plan(name, encode, size, args.tokens)
+            if any(len(t.ids) + t.body["max_tokens"] > args.max_seq_len for t in turns):
+                raise ValueError("context too small for test inputs")
+            tests[name] = turns
+    if args.plan:
+        for name, turns in tests.items():
+            for i, turn in enumerate(turns[1:], 1):
+                old = turns[0 if name == "switch" else i-1]
+                raw = common(old.ids, turn.ids)
+                print(json.dumps(dict(case=name, req=i+1, prior_prompt_count=len(old.ids),
+                                      prompt_count=len(turn.ids), lcp=raw, ring=ring,
+                                      prompt_rewind=len(old.ids)-min(raw, len(turn.ids)-1))))
+        return 0
+    flags = dict(probe=not args.smoke, dflash2=bool(args.dflash2), profile="m3_ultra",
+                 draft_k_requested=args.draft_k if args.dflash2 else 0,
+                 max_seq_len=args.max_seq_len, max_chunk=args.max_chunk, prefix_snaps="off",
+                 tokens=args.tokens, binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+                 **vars(geo))
+    with args.out.open("x") as log:
+        def emit(row):
+            data = json.dumps(dict(row, flags=flags), allow_nan=False)
+            print(data, file=log, flush=True)
+            print(data, flush=True)
+        failures = sum(run_case(args, name, turns, geo, emit) for name, turns in tests.items())
+    return int(failures != 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

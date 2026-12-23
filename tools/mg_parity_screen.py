@@ -1,4 +1,4 @@
-"""Serial, single-slot Muse Glimmer INT4 greedy parity and timing screen on Metal."""
+"""Serial, single-slot Muse Glimmer INT4 or NVFP4 greedy parity and timing screen on Metal."""
 import argparse
 from dataclasses import asdict, dataclass, field
 import hashlib
@@ -66,7 +66,7 @@ def variants(args):
             if spec in NARROW_PRESETS:
                 result[name].env[PREFIX + "W8_ROUTE"] = NARROW_PRESETS[spec]
         else:
-            require(name not in PRESETS and re.fullmatch("[0-7]", k), f"expected NAME:K for {spec}")
+            require(name not in PRESETS and re.fullmatch("[0-9]|1[0-5]", k), f"expected NAME:K for {spec}")
             result[name] = Variant(int(k), args.binary)
 
     def candidate(name):
@@ -131,7 +131,7 @@ def check_startup(st, v, run, args, fingerprints):
     require(st["run_id"] == run["run_id"] and st["variant"] == run["variant"], "wrong startup")
     require(st["binary_sha256"] == v.sha256, "binary changed")
     require(st["fallback_reason"] == "none" and f["trace_diag"] is False, "fallback or trace")
-    require(f["env"] == v.env and f["quant_format"] == "int4", "wrong environment or format")
+    require(f["env"] == v.env and f["quant_format"] == args.quant_format, "wrong environment or format")
     require(count(f, "max_slots") == 1 and count(f, "max_chunk") == args.chunk
             and count(f, "max_seq_len") == 65536, "wrong geometry")
     require(count(f, "draft_k") == v.k and f["dflash2_loaded"] is bool(v.k), "wrong DF2 mode")
@@ -153,17 +153,41 @@ def check_startup(st, v, run, args, fingerprints):
             require(st[key] and fingerprints.setdefault(key, st[key]) == st[key], f"different {key}")
 
 
-def audit_narrow(rounds, diag, trial, route="narrow"):
+def audit_budget(rounds, trial, k, tokens):
+    """Check fixed K at each input position, including the last scalar token."""
+    bounded = "scalar_fallbacks" in trial
+    scalar = count(trial, "scalar_fallbacks") if bounded else 0
+    remaining = tokens - 1  # prefill returns the first token
+    for row in rounds:
+        require(("planned_k" in row) == bounded, "incomplete width evidence")
+        if bounded:
+            require(count(row, "planned_k") == k, "wrong planned K")
+        expected = min(k, remaining - 1) if bounded else k
+        require(count(row, "draft_k") == expected > 0, "wrong DF2 width")
+        if row["source"] == "df2_chained":
+            require(count(row, "verify_k") == expected, "wrong verify width")
+        if bounded:
+            require(count(row, "verify_m") <= remaining, "verify exceeds output budget")
+        remaining -= count(row, "emitted")
+    require(scalar == 0 or (scalar == 1 and remaining == 1), "unexpected scalar fallback")
+    require(tokens - 1 - remaining + scalar == count(trial, "emitted"), "incomplete speculative output")
+    return scalar
+
+
+def audit_narrow(rounds, diag, trial, route="narrow", *, tokens=None):
     """Wave 14's suffix validator deliberately accepts only widths 4 through 64."""
     require(len(rounds) == count(trial, "spec_rounds") > 0, f"missing {route} rounds")
-    suffix = accepted = total = 0
+    total = audit_budget(rounds, trial, 2, tokens) if tokens is not None else 0
+    suffix = accepted = 0
     for i, r in enumerate(rounds):
         require(count(r, "round_idx") == i and r["source"] in ("df2_chained", "w8_suffix"),
                 f"unexpected {route} round")
-        require(count(r, "draft_k") == count(r, "verify_k") == 2 and count(r, "verify_m") == 3,
+        k = count(r, "draft_k")
+        require((k == 2 or (k == 1 and tokens is not None and r["source"] == "df2_chained"))
+                and count(r, "verify_k") == k and count(r, "verify_m") == k + 1,
                 f"wrong {route} width")
         emitted = count(r, "emitted")
-        require(0 < emitted <= count(r, "accepted") + 1 <= 3 and emitted == count(r, "committed_inputs"),
+        require(0 < emitted <= count(r, "accepted") + 1 <= k + 1 and emitted == count(r, "committed_inputs"),
                 f"{route} commit")
         total += emitted
         if r["source"] == "w8_suffix":
@@ -200,12 +224,12 @@ def check_trial(trial, diag, rounds, dump, v, uid, args):
         require(count(diag, "w8_suffix_rounds") == count(diag, "w8_df2_rounds") == 0,
                 "unexpected history dispatch")
     if route in NARROW_PRESETS.values():
-        audit_narrow(rounds, diag, trial, route)
+        audit_narrow(rounds, diag, trial, route, tokens=args.tokens)
     elif v.k:
-        audit(rounds, diag, trial, route, "df2" if route == "off" else "either")
+        scalar = audit_budget(rounds, trial, v.k, args.tokens)
+        audit(rounds, diag, dict(trial, emitted=emitted-scalar), route,
+              "df2" if route == "off" else "either", max_chain_rows=v.k+1)
         for r in rounds:
-            require(count(r, "draft_k") == v.k and
-                    (r["source"] != "df2_chained" or r["verify_k"] == v.k), "wrong DF2 width")
             require(r["emitted"] <= r["accepted"] + 1, "too many emitted tokens")
     else:
         require(not rounds and count(trial, "spec_rounds") == count(diag, "light_df2_chained_calls")
@@ -218,6 +242,8 @@ def check_trial(trial, diag, rounds, dump, v, uid, args):
     info = {k: trial[k] for k in (*TIMES, "emitted", "stop_reason", "prompt_tokens", "prompt_sha256",
                                   "output_sha256", "spec_rounds")}
     return dict(info, counters=counters, decode_tok_s=1000 * emitted / trial["decode_ms"],
+                verified=sum(r["verify_k"] for r in rounds), accepted=sum(r["accepted"] for r in rounds),
+                scalar_fallbacks=trial.get("scalar_fallbacks", 0),
                 prompt_ids=ids, gen_ids=gen)
 
 
@@ -333,11 +359,12 @@ def main(argv=None):
     for key in ("binary", "model", "out"):
         parser.add_argument("--" + key, required=True, type=Path)
     parser.add_argument("--assistant", type=Path, help="required for DF2 variants")
+    parser.add_argument("--quant-format", choices=("int4", "nvfp4"), default="int4")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--suite", choices=("screen", "validation", "all"), default="all")
     selection.add_argument("--cases", nargs="+", choices=(*SCREEN, *VALIDATION, "2k", "8k", "32k"))
     parser.add_argument("--variants", nargs="+", default=["k2", "k7", "k2_decode"],
-                        help=f"{' '.join(PRESETS)} or NAME:K (0-7). Plain is always added.")
+                        help=f"{' '.join(PRESETS)} or NAME:K (0-15). Plain is always added.")
     parser.add_argument("--baseline", help="also report speedups over this variant (default k2_decode if present)")
     for flag, form in (("binary-for", "NAME=PATH"), ("env", "NAME:KEY=VALUE"),
                        ("expect", "NAME:FLAG=VALUE"), ("require", "NAME:POSITIVE_COUNTER"),

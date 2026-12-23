@@ -127,6 +127,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
+#if defined(WARPGRID_METAL)
+#include "models/muse_glimmer/metal/model.hpp"
+#endif
 #include "models/muse_glimmer/spec_lookup.hpp"
 #include "models/muse_glimmer/suffix_drafter.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
@@ -17153,6 +17156,177 @@ int main(int argc, char** argv) {
     run_test("test_sampling_defaults_and_explicit_greedy", test_sampling_defaults_and_explicit_greedy);
     run_test("test_dflash2_speculative_temperature_gate", test_dflash2_speculative_temperature_gate);
     run_test("test_dflash2_inplace_prefix_resume", test_dflash2_inplace_prefix_resume);
+    run_test("muse_glimmer_metal_inplace_prefix_cache_contract", []() {
+#if defined(WARPGRID_METAL)
+        static_assert(requires(const ink::MuseGlimmerModel& m) {
+            { m.inplace_prefix_max_truncate() } -> std::convertible_to<int>;
+            { m.dspark_kv_cap() } -> std::convertible_to<int>;
+            { m.inplace_dflash2_retention() } -> std::convertible_to<int>;
+        });
+#endif
+        ink::MuseGlimmerConfig cfg;
+        cfg.sliding_window = 2048;
+        EXPECT_EQ(cfg.sliding_kv_cap_for(32768, 512), 10240);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(32768, 512), 8192);
+        EXPECT_EQ(cfg.sliding_kv_cap_for(4096, 512), 4096);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(4096, 512), 4096);
+        EXPECT_EQ(cfg.sliding_kv_cap_for(32768, 16384), 18432);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(32768, 16384), 16384);
+        EXPECT_EQ(ink::MuseGlimmerConfig::dflash2_kv_cap_for(2048), 10240);
+        EXPECT_EQ(ink::MuseGlimmerConfig::dflash2_kv_cap_for(4096), 12288);
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 10240));
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 2048));
+
+        // First wrap and repeated rewinds. Shortening the logical length
+        // does not bring back the 2048 rows already overwritten by the ring.
+        int start = -1, written = 0;
+        ink::record_dspark_commit(start, written, 0, 10240, 10240);
+        EXPECT_EQ(start, 0);
+        ink::record_dspark_commit(start, written, 10240, 12288, 10240);
+        EXPECT_EQ(start, 2048);
+        EXPECT_EQ(written, 12288);
+        std::vector<int64_t> old(written, 7);
+        for (int cut : {0, 1, 8191, 8192, 8193}) {
+            std::vector<int64_t> edited(written - cut, 7);
+            edited.push_back(8);
+            int hit = ink::match_inplace_slot_prefix_lcp(old, edited, 8192);
+            EXPECT_EQ(hit, cut <= 8192 ? written - cut : 0);
+            EXPECT_EQ(ink::can_resume_dspark_in_place(start, written, written - cut,
+                                                      (int)edited.size(), 2048, 10240), cut <= 8192);
+        }
+        // A 16-row verification accepted only its anchor at 12272. Even
+        // after rewinding the logical prefix to 6000, the physical end stays
+        // at 12288. The 4095 hit fits the token list but falls outside SWA.
+        old.resize(6000);
+        std::vector<int64_t> next(4095, 7);
+        next.push_back(8);
+        EXPECT_EQ(ink::match_inplace_slot_prefix_lcp(old, next, 8192), 4095);
+        EXPECT_TRUE(ink::can_resume_sliding_kv_in_place(4095, 12273, 8192, 0, 2048));
+        EXPECT_TRUE(!ink::can_resume_sliding_kv_in_place(4095, 12288, 8192, 0, 2048));
+        EXPECT_TRUE(ink::can_resume_sliding_kv_in_place(4096, 12288, 8192, 0, 2048));
+        EXPECT_TRUE(!ink::can_resume_sliding_kv_in_place(4096, 12288, 8192, 2049, 2048));
+        written = 6000;
+        ink::record_dspark_commit(start, written, 6000, 6016, 10240);
+        EXPECT_EQ(start, 2048);
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(start, written, 4095, 4096, 2048, 10240));
+        ink::record_dspark_commit(start, written, 9000, 9200, 10240);
+        EXPECT_EQ(start, 9000);
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(start, written, 9200, 9210, 2048, 10240));
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(start, written, 9200, 11248, 2048, 10240));
+
+        struct CheckedSnapshot {
+            int calls = 0;
+            bool save_boundary_snapshot(int, int32_t, bool) { ++calls; return false; }
+        } checked;
+        ink::RadixPrefixCache cache;
+        cache.init(2, 1);
+        std::vector<int32_t> page{cache.alloc_block()}, prompt(65, 42);
+        cache.publish_prefix(prompt, 1, page, cache.alloc_snapshot());
+        cache.release_slot_blocks(page);
+        auto pin = cache.acquire_prefix(prompt);
+        EXPECT_TRUE(!ink::save_prefix_snapshot(checked, cache, 1, cache.alloc_snapshot(), false));
+        EXPECT_EQ(checked.calls, 0);
+        cache.release_snapshot_pin(pin.snap_id);
+        cache.release_slot_blocks(pin.phys_blocks);
+        EXPECT_TRUE(!ink::save_prefix_snapshot(checked, cache, 1, cache.alloc_snapshot(), true));
+        EXPECT_EQ(checked.calls, 1);
+        EXPECT_EQ(cache.peek_prefix_hit(prompt), 0);
+        EXPECT_EQ(cache.alloc_snapshot(), 0);
+        EXPECT_EQ(cache.alloc_snapshot(), -1);
+
+        struct MuseInplaceServerModel : cov::ScriptedModel {
+            std::atomic<int> first_prefill{-1}, first_commit{-1}, verified{0}, first_slot{-1};
+            int stop_id = 2;
+            int inplace_prefix_max_truncate() const { return 8192; }
+            int max_dspark_slots() const { return max_slots; }
+            int dspark_swa_window() const { return 2048; }
+            int dspark_kv_cap() const { return 10240; }
+            int inplace_dflash2_retention() const { return dspark_kv_cap(); }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void reset_cache(int = 0) {}
+            void commit_dspark_context(int, int pos, int = 0, int = 0) {
+                int empty = -1;
+                first_commit.compare_exchange_strong(empty, pos);
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int pos, int sid = 0) {
+                int empty = -1;
+                if (first_prefill.compare_exchange_strong(empty, pos)) first_slot = sid;
+                return 7;
+            }
+            void draft_tokens(int32_t, int, int k, int32_t* out, int = 0,
+                              const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {
+                std::fill_n(out, k, 7);
+            }
+            void forward_verify_greedy(const int32_t*, int n, int, int32_t* out, int = 0) {
+                std::fill_n(out, n, 7);
+                out[n - 1] = stop_id;
+                ++verified;
+            }
+            void forward_batch_verify_greedy(const int32_t* in, const int32_t* slots, const int32_t* pos,
+                                             int batch, int n, int32_t* out) {
+                for (int b = 0; b < batch; ++b)
+                    forward_verify_greedy(in + b * n, n, pos[b], out + b * n, slots[b]);
+            }
+            void commit_dspark_context_batch(const int32_t* counts, const int32_t* pos, const int32_t* slots,
+                                             const int32_t* offsets, int batch) {
+                for (int b = 0; b < batch; ++b)
+                    commit_dspark_context(counts[b], pos[b], slots[b], offsets[b]);
+            }
+        };
+        auto& fx = cov::server_fixture();
+        auto* mm = new MuseInplaceServerModel;
+        mm->cfg = fx.model->cfg;
+        mm->cfg.sliding_window_size = 2048;
+        mm->stop_id = fx.tok->eos_id;
+        mm->max_slots = 4;
+        mm->num_snapshots = 0;
+        mm->max_seq_len = 32768;
+        mm->num_kv_blocks = mm->max_seq_len / ink::kKvBlockSize * mm->max_slots;
+        mm->max_batch_tokens = 512;
+        mm->draft_k = 4;
+        mm->dflash2_dir = "scripted";
+        const int port = cov::start_server<MuseInplaceServerModel>([&](int p) {
+            return new ink::OpenAIServer<MuseInplaceServerModel>(*mm, *fx.tok, "muse-glimmer-test", p);
+        });
+        EXPECT_TRUE(port > 0);
+        auto request = [&](int bytes, bool next_turn) {
+            mm->first_prefill = -1;
+            mm->first_commit = -1;
+            mm->verified = 0;
+            std::string body = R"({"model":"muse-glimmer-test","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":")";
+            body += std::string(bytes, 'x') + R"( turn1"})";
+            if (next_turn) body += R"(,{"role":"assistant","content":"short reply"},{"role":"user","content":"turn2 question"})";
+            body += "]}";
+            return cov::http_req(port, "POST", "/v1/chat/completions", body);
+        };
+        auto cold = request(12288, false);
+        EXPECT_EQ(cold.status, 200);
+        EXPECT_EQ(mm->first_prefill.load(), 0);
+        const int plen = json::parse(cold.body)["usage"]["prompt_tokens"].as_int();
+        EXPECT_TRUE(plen > 12288);
+        EXPECT_EQ(mm->first_commit.load(), plen - mm->dspark_kv_cap());
+        EXPECT_TRUE(mm->verified.load() > 0);
+        auto follow = request(12288, true);
+        EXPECT_EQ(follow.status, 200);
+        EXPECT_TRUE(mm->first_prefill.load() >= 12288);
+        EXPECT_EQ(mm->first_commit.load(), mm->first_prefill.load());
+        EXPECT_TRUE(mm->verified.load() > 0);
+        auto inside = request(6000, false);
+        EXPECT_EQ(inside.status, 200);
+        EXPECT_TRUE(mm->first_prefill.load() >= 6000);
+        EXPECT_EQ(mm->first_commit.load(), mm->first_prefill.load());
+        EXPECT_TRUE(mm->verified.load() > 0);
+        auto outside = request(3500, false);
+        EXPECT_EQ(outside.status, 200);
+        EXPECT_EQ(mm->first_prefill.load(), 0);
+        EXPECT_EQ(mm->first_commit.load(), 0);
+        EXPECT_EQ(mm->first_slot.load(), 1);
+        auto other = request(3500, true);
+        EXPECT_EQ(other.status, 200);
+        EXPECT_EQ(mm->first_slot.load(), 1);
+        EXPECT_TRUE(mm->first_prefill.load() >= 3500);
+        EXPECT_TRUE(mm->verified.load() > 0);
+    });
     run_test("test_speculative_rejection_sampling_exact_distribution", test_speculative_rejection_sampling_exact_distribution);
     run_test("test_slot_live_stream_telemetry_and_utf8_tail", test_slot_live_stream_telemetry_and_utf8_tail);
     run_test("test_ragged_prefill_batch_planner", test_ragged_prefill_batch_planner);
@@ -26298,6 +26472,63 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(128, 40, 0), 0);
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(0, 40, 20), 0);
     });
+    run_test("muse_glimmer_draft_width_contract", []() {
+        using ink::mg_draft_width;
+        constexpr int rows = ink::kMaxDraftTokens;
+        EXPECT_EQ(rows, ink::kMgDraftRows);
+        EXPECT_EQ(mg_draft_width(0, true, false, false, rows).configured, 7);
+        EXPECT_EQ(mg_draft_width(0, true, false, true, rows).configured, 15);
+        EXPECT_EQ(mg_draft_width(0, false, true, false, rows).configured, 5);
+        EXPECT_EQ(mg_draft_width(15, false, true, false, rows).configured, 7);
+        EXPECT_EQ(mg_draft_width(15, false, false, false, rows).configured, 0);
+        for (int k : {1, 3, 7, 8, 15, 16, 99999}) {
+            for (int block : {2, 8, 16, 32}) {
+                for (int scratch : {2, 8, 16, 64}) {
+                    const auto w = mg_draft_width(k, true, false, false, rows, block, scratch);
+                    EXPECT_EQ(w.selected, k);
+                    EXPECT_EQ(w.configured, std::min({k, rows - 1, block - 1, scratch - 1}));
+                }
+            }
+        }
+        EXPECT_EQ(std::string(mg_draft_width(16, true, false, false, rows).limit), "array");
+        EXPECT_EQ(std::string(mg_draft_width(15, true, false, false, rows, 8).limit), "block");
+        EXPECT_EQ(std::string(mg_draft_width(15, true, false, false, rows, 16, 8).limit), "scratch");
+        for (auto values : {std::array{-1,16,16}, std::array{1,1,16}, std::array{15,8,1}}) {
+            bool rejected = false;
+            try { mg_draft_width(values[0], true, false, false, rows, values[1], values[2]); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            EXPECT_TRUE(rejected);
+        }
+        for (std::string value : {"-1", "0", "1", "null", "false", "2.9", "2147483648", "\"8\""}) {
+            bool rejected = false;
+            try { ink::mg_assistant_block_size(json::parse("{\"block_size\":" + value + "}")); }
+            catch (const std::runtime_error&) { rejected = true; }
+            EXPECT_TRUE(rejected);
+        }
+        EXPECT_EQ(ink::mg_assistant_block_size(json::parse("{}")), 16);
+        EXPECT_EQ(ink::mg_assistant_block_size(json::parse(R"({"block_size":8})")), 8);
+    });
+
+    run_test("muse_glimmer_verify_tail_and_eos", []() {
+        for (int rem = 0; rem <= 18; ++rem) {
+            for (int room = 0; room <= 18; ++room) {
+                const int k = ink::mg_round_candidates(15, rem, room);
+                EXPECT_EQ(k, std::max(0, std::min({15, rem - 1, room - 1})));
+            }
+        }
+        const int32_t ids[] = {1,2,3,4,5};
+        for (int rem = 0; rem <= 6; ++rem) {
+            for (int accepted = 0; accepted <= 5; ++accepted) {
+                for (int stop = 1; stop <= 7; ++stop) {
+                    const auto e = ink::mg_draft_commit(ids, accepted, 6, rem, [stop](int32_t id) { return id == stop; });
+                    EXPECT_EQ(e.accepted, std::min({rem, stop, accepted}));
+                    EXPECT_EQ(e.emitted, std::min({rem, stop, accepted + 1}));
+                    EXPECT_EQ(e.stop, (stop <= rem && stop <= accepted) || (stop == 6 && rem > accepted));
+                }
+            }
+        }
+    });
+
     run_test("muse_glimmer_model_family_and_config", []() {
         EXPECT_EQ((int)ink::classify_arch("muse_glimmer"), (int)ink::ModelFamily::MuseGlimmer);
         EXPECT_EQ((int)ink::classify_arch("muse_glimmer_text"), (int)ink::ModelFamily::MuseGlimmer);
@@ -26706,6 +26937,166 @@ int main(int argc, char** argv) {
             R"({"model":"muse-test","stream":false,"temperature":0.0,"max_tokens":4,"messages":[{"role":"user","content":"go"}]})");
         auto jlen = json::parse(len_resp);
         EXPECT_EQ(jlen["choices"].arr[0]["message"]["content"].as_str(), "Hi <atem:func");
+
+        mdl->seq = {3, 7, 10};
+        mdl->cur = 0;
+        std::string off_resp = e7::http_post(port, "/v1/chat/completions",
+            R"({"model":"muse-test","stream":false,"temperature":0.0,"max_tokens":16,"chat_template_kwargs":{"enable_thinking":false},"messages":[{"role":"user","content":"go"}]})");
+        auto joff = json::parse(off_resp);
+        EXPECT_EQ(joff["choices"].arr[0]["finish_reason"].as_str(), "stop");
+        EXPECT_EQ(joff["choices"].arr[0]["message"]["content"].as_str(), "Hi  done");
+        EXPECT_TRUE(!joff["choices"].arr[0]["message"].contains("reasoning_content") ||
+                    joff["choices"].arr[0]["message"]["reasoning_content"].is_null() ||
+                    joff["choices"].arr[0]["message"]["reasoning_content"].as_str().empty());
+
+        mdl->seq = {3, 7, 10};
+        mdl->cur = 0;
+        const std::string sse = e7::http_post(port, "/v1/chat/completions",
+            R"({"model":"muse-test","stream":true,"temperature":0.0,"max_tokens":16,"reasoning_effort":"off","messages":[{"role":"user","content":"go"}]})");
+        std::istringstream frames(sse);
+        std::string line, content;
+        int finishes = 0, done = 0;
+        while (std::getline(frames, line)) {
+            if (!line.starts_with("data: ")) continue;
+            EXPECT_EQ(done, 0);
+            if (line.starts_with("data: [DONE]")) { ++done; continue; }
+            auto frame = json::parse(line.substr(6));
+            const auto& choice = frame["choices"].arr.at(0);
+            const auto& delta = choice["delta"];
+            EXPECT_TRUE(!delta.contains("reasoning") && !delta.contains("reasoning_content"));
+            if (delta.contains("content")) content += delta["content"].as_str();
+            if (choice["finish_reason"].is_string()) {
+                EXPECT_EQ(choice["finish_reason"].as_str(), "stop");
+                ++finishes;
+            }
+        }
+        EXPECT_EQ(content, "Hi  done");
+        EXPECT_EQ(finishes, 1);
+        EXPECT_EQ(done, 1);
+    });
+    run_test("muse_glimmer_prefilled_content_grammar_and_tracker", []() {
+        ink::Tokenizer tok;
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::MuseGlimmer);
+        EXPECT_TRUE(!tok.prompt_opens_muse_content({}));
+        EXPECT_TRUE(!tok.prompt_opens_muse_content({tok.muse_start_id}));
+        EXPECT_TRUE(tok.prompt_opens_muse_content({tok.muse_start_id, tok.muse_message_id}));
+
+        ink::ResponseFormatConfig cfg;
+        cfg.type = ink::ResponseFormatType::JsonObject;
+        std::string err;
+        auto pending = ink::build_request_grammar_matcher(cfg, nullptr, tok, {tok.muse_start_id}, err);
+        EXPECT_TRUE(pending && !pending->is_constraining());
+        auto active = ink::build_request_grammar_matcher(cfg, nullptr, tok, {tok.muse_message_id}, err);
+        EXPECT_TRUE(active && active->is_constraining());
+        EXPECT_TRUE(active->accept_bytes(R"({"ok":true})"));
+        EXPECT_TRUE(active->is_accepting());
+
+        ink::ThinkingBudgetTracker tracker;
+        tracker.budget = 8;
+        tracker.configure_muse(tok.muse_start_id, tok.muse_message_id, tok.muse_eom_id,
+                               [](int32_t) { return "to=self"; }, true);
+        tracker.on_token(11);
+        EXPECT_TRUE(!tracker.muse_in_header && !tracker.in_thinking && tracker.muse_hdr_buf.empty());
+        EXPECT_EQ(tracker.thinking_tokens, 0);
+        tracker.on_token(tok.muse_eom_id);
+        tracker.on_token(tok.muse_start_id);
+        tracker.on_token(11);
+        tracker.on_token(tok.muse_message_id);
+        EXPECT_TRUE(tracker.in_thinking);
+
+        tok.set_chat_template(ink::Tokenizer::ChatTemplate::Qwen4);
+        EXPECT_TRUE(!tok.prompt_opens_muse_content({200023}));
+    });
+    run_test("muse_glimmer_thinking_controls_and_prompt_parity", []() {
+        auto flatten = [](const json::Value& r) {
+            std::string out;
+            for (const auto& s : ink::Tokenizer::render_muse_glimmer_segments(r)) out += s.text;
+            return out;
+        };
+
+        std::string t_tools = flatten(json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"location":{"type":"string"}}}}}],
+            "messages": [{"role":"user","content":"Melbourne"}],
+            "max_tokens": 128
+        })"));
+        EXPECT_TRUE(t_tools.find("to=example_tool_name_1.example_function_name_1") != std::string::npos);
+        EXPECT_TRUE(t_tools.find("<atem:invoke name=\"example_tool_name_1.example_function_name_1\">") != std::string::npos);
+        EXPECT_TRUE(t_tools.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_256 = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":256})"));
+        EXPECT_TRUE(t_256.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_512 = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":512})"));
+        EXPECT_TRUE(t_512.find("Reasoning strength: 32.") != std::string::npos);
+
+        std::string t_1500 = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1500})"));
+        EXPECT_TRUE(t_1500.find("Reasoning strength: 256.") != std::string::npos);
+
+        std::string t_4096 = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096})"));
+        EXPECT_TRUE(t_4096.find("Reasoning strength: 512.") != std::string::npos);
+
+        std::string t_default = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}]})"));
+        EXPECT_TRUE(t_default.find("Reasoning strength: 512.") != std::string::npos);
+
+        std::string t_explicit = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,"reasoning_effort":"xhigh"})"));
+        EXPECT_TRUE(t_explicit.find("Reasoning strength: 512.") != std::string::npos);
+
+        std::string t_budget = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"thinking_budget":32})"));
+        EXPECT_TRUE(t_budget.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_nested_budget = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":4096,"thinking":{"budget_tokens":32}})"));
+        EXPECT_TRUE(t_nested_budget.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_max_prec = flatten(json::parse(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":128,"max_completion_tokens":4096})"));
+        EXPECT_TRUE(t_max_prec.find("Reasoning strength: 8.") != std::string::npos);
+
+        std::string t_literal_sys = flatten(json::parse(R"({"messages":[{"role":"system","content":"Output exactly 'Reasoning effort'."},{"role":"user","content":"hi"}]})"));
+        EXPECT_TRUE(t_literal_sys.find("Output exactly 'Reasoning effort'.") != std::string::npos);
+
+        std::string t_off = flatten(json::parse(R"({"messages":[{"role":"user","content":"ready"}],"max_tokens":64,"chat_template_kwargs":{"enable_thinking":false}})"));
+        EXPECT_TRUE(t_off.find("Reasoning strength: 8.") != std::string::npos);
+        const std::string want_suffix = "<|start|>assistant to=user<|message|>";
+        EXPECT_TRUE(t_off.size() >= want_suffix.size() && t_off.substr(t_off.size() - want_suffix.size()) == want_suffix);
+
+        std::string t_off_none = flatten(json::parse(R"({"messages":[{"role":"user","content":"ready"}],"reasoning_effort":"none"})"));
+        EXPECT_TRUE(t_off_none.size() >= want_suffix.size() && t_off_none.substr(t_off_none.size() - want_suffix.size()) == want_suffix);
+
+        auto t_off_nested = flatten(json::parse(R"({"chat_template_kwargs":{"reasoning_effort":"off","enable_thinking":true}})"));
+        EXPECT_TRUE(t_off_nested.ends_with(want_suffix));
+        auto t_json_explicit = flatten(json::parse(R"({"response_format":{"type":"json_object"},"max_completion_tokens":64,"chat_template_kwargs":{"enable_thinking":true}})"));
+        EXPECT_TRUE(t_json_explicit.ends_with("<|start|>assistant"));
+        auto t_json_budget = flatten(json::parse(R"({"response_format":{"type":"json_object"},"max_tokens":64,"thinking_budget":33})"));
+        EXPECT_TRUE(t_json_budget.ends_with("<|start|>assistant"));
+        EXPECT_TRUE(t_json_budget.find("Reasoning strength: 32.") != std::string::npos);
+
+        std::string t_off_tools = flatten(json::parse(R"({
+            "tools": [{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{}}}}],
+            "messages":[{"role":"user","content":"ready"}],
+            "chat_template_kwargs":{"enable_thinking":false}
+        })"));
+        const std::string want_tools_suffix = "<|start|>assistant to=self<|message|><|eom|><|start|>assistant";
+        EXPECT_TRUE(t_off_tools.size() >= want_tools_suffix.size() &&
+                    t_off_tools.substr(t_off_tools.size() - want_tools_suffix.size()) == want_tools_suffix);
+
+        std::string t_json = flatten(json::parse(R"({
+            "messages":[{"role":"user","content":"Return json"}],
+            "response_format":{"type":"json_schema","json_schema":{"name":"s","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}
+        })"));
+        EXPECT_TRUE(t_json.find("In your final response to the user's latest message the output must adhere to the following json schema: ") != std::string::npos);
+
+        std::string t_json_short = flatten(json::parse(R"({
+            "messages":[{"role":"user","content":"Return json"}],
+            "max_tokens": 64,
+            "response_format":{"type":"json_schema","json_schema":{"name":"s","schema":{"type":"object","properties":{"ok":{"type":"boolean"}}}}}
+        })"));
+        EXPECT_TRUE(t_json_short.size() >= want_suffix.size() &&
+                    t_json_short.substr(t_json_short.size() - want_suffix.size()) == want_suffix);
+
+        std::string t_sys_effort = flatten(json::parse(R"({
+            "messages":[{"role":"system","content":"Reasoning effort: 16."},{"role":"user","content":"hi"}]
+        })"));
+        EXPECT_TRUE(t_sys_effort.find("Reasoning strength: 16.") != std::string::npos);
+        EXPECT_TRUE(t_sys_effort.find("Reasoning strength: 512.") == std::string::npos);
     });
     run_test("nemochonk_config_nano_and_flash", []() {
         const std::string nano_json = R"({

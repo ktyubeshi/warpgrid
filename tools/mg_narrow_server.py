@@ -198,7 +198,10 @@ def telemetry(row, before, after):
                server_ms=recent["total_ms"], decode_tps=recent["decode_tps"])
     for key in ("steps", "drafted", "accepted"):
         row[key] = count(after["speculative"], key) - count(before["speculative"], key)
-    require(0 <= row["accepted"] <= row["drafted"] == 2 * row["steps"], "bad speculative counters")
+    # At K=2, exactly one final round can be shortened to one proposal.
+    # A scalar last token contributes neither a proposal nor a step.
+    require(0 <= row["accepted"] <= row["drafted"] and
+            0 <= 2 * row["steps"] - row["drafted"] <= 1, "bad speculative counters")
     require((row["steps"] > 0) == (row["variant"] != "plain"), "wrong speculative path")
 
 
@@ -254,9 +257,13 @@ def dispatch_counters(log):
 def id_digests(log):
     result = {}
     for line in log.splitlines():
-        if not line.startswith("[mg-parity] "):
+        if line.startswith("[mg-ids] "):
+            match = re.fullmatch(r"\[mg-ids\] req=(\d+) prompt_count=[1-9]\d* prompt_sha256=[0-9a-f]{64} "
+                                 r"count=(\d+) sha256=([0-9a-f]{64})", line)
+        elif line.startswith("[mg-parity] "):
+            match = re.fullmatch(r"\[mg-parity\] req=(\d+) consumed=(\d+) ids_sha256=([0-9a-f]{64})", line)
+        else:
             continue
-        match = re.fullmatch(r"\[mg-parity\] req=(\d+) consumed=(\d+) ids_sha256=([0-9a-f]{64})", line)
         require(match, "malformed token digest")
         req, n, digest = match.groups()
         req_id = "req-" + req
@@ -312,7 +319,9 @@ def check_dispatch(row, dispatch, mode):
             and count(calls, "light_df2_chained_calls") == greedy - suffix,
             "observed verification disagrees with history or speculative steps")
     # Muse Glimmer 1.5 INT4 has one down and one O projection per layer.
-    total = 52 * row["steps"]
+    full_steps = row["drafted"] - row["steps"]
+    require(0 <= row["steps"] - full_steps <= 1 and 0 <= suffix <= full_steps, "bad full-width round count")
+    total = 52 * full_steps
     require(count(calls, "light_int4_three_row_down_calls") == (total if mode != "off" else 0)
             and count(calls, "light_int4_three_row_o_calls") == (total if mode == "linear" else 0),
             "unexpected three-row projection calls")

@@ -224,6 +224,37 @@ class TestParityScreen(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 screen.audit_narrow([row], dict(diag, **{key: 2}), trial)
 
+    def test_fixed_15_and_quantization_guard(self):
+        status, _, _, rows = self.run_screen(
+            "--assistant", "$TMP", "--cases", "copy", "--variants", "full:15")
+        self.assertEqual(status, 0)
+        self.assertEqual({r["verified"] for r in rows}, {0, 15})
+        status, _, _, rows = self.run_screen(
+            "--quant-format", "nvfp4", "--cases", "copy", "--variants", "control:0")
+        self.assertEqual(status, 2)
+        self.assertTrue(all("format" in r["error"] for r in rows))
+
+    def test_shortening_requires_planned_width_and_exhausted_budget(self):
+        full = dict(planned_k=2, draft_k=2, verify_k=2, verify_m=3, round_idx=0,
+                    source="w8_suffix", accepted=2, emitted=3, committed_inputs=3)
+        short = dict(full, draft_k=1, verify_k=1, verify_m=2, source="df2_chained",
+                     round_idx=1, accepted=0, emitted=1, committed_inputs=1)
+        diag = dict(w8_suffix_rounds=1, w8_suffix_accepted=2, w8_df2_rounds=1,
+                    light_target_verify_calls=1, light_df2_chained_calls=1)
+        trial = dict(spec_rounds=2, emitted=5, scalar_fallbacks=1)
+        screen.audit_narrow([full, short], diag, trial, tokens=6)
+        for bad in (dict(short, planned_k=1), dict(short, source="w8_suffix"),
+                    dict(short, accepted=2), dict(short, verify_m=3),
+                    {k: v for k, v in short.items() if k != "planned_k"}):
+            with self.assertRaises(ValueError):
+                screen.audit_narrow([full, bad], diag, trial, tokens=6)
+        for budget in (5, 7):
+            with self.assertRaises(ValueError):
+                screen.audit_narrow([full, short], diag, trial, tokens=budget)
+        for scalar in (0, 2, True):
+            with self.assertRaises(ValueError):
+                screen.audit_narrow([full, short], diag, dict(trial, scalar_fallbacks=scalar), tokens=6)
+
     def test_invalid_process_hash_prompt_counter_and_later_success(self):
         status, _, summary, rows = self.run_screen(
             "--assistant", "$TMP", "--cases", "story", "--variants", "crash:0", "corrupt:2",

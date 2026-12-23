@@ -5939,6 +5939,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->lm_head = impl_->load_nvfp4(st, "lm_head", (uint32_t)cfg.vocab_size, D);
     impl_->final_norm = impl_->load_bf16(st, lm_prefix + ".norm.weight");
 
+    const int sliding_kv_cap = cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens);
+    inplace_max_trunc_ = cfg.inplace_max_truncate_for(max_seq_len, max_batch_tokens);
     impl_->layers.resize((size_t)cfg.num_hidden_layers);
     impl_->full_layer_ids.clear();
     impl_->swa_layer_ids.clear();
@@ -5949,9 +5951,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         if (lw.is_sliding) impl_->swa_layer_ids.push_back(l);
         else impl_->full_layer_ids.push_back(l);
         lw.rope_theta = cfg.rope_theta_for_layer(l);
-        lw.kv_cap = lw.is_sliding
-                        ? (uint32_t)std::min(max_seq_len, cfg.sliding_window + std::max(max_batch_tokens, 16))
-                        : (uint32_t)max_seq_len;
+        lw.kv_cap = lw.is_sliding ? (uint32_t)sliding_kv_cap : (uint32_t)max_seq_len;
         lw.slot_stride = (uint64_t)lw.kv_cap * (uint64_t)KVdim;
 
         const std::string lp = lm_prefix + ".layers." + std::to_string(l);
@@ -6058,7 +6058,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->df2_inter = jc["intermediate_size"].as_int(cfg.intermediate_size);
         impl_->df2_eps = (float)jc["rms_norm_eps"].as_double(1e-5);
         impl_->df2_window = jc["sliding_window"].as_int(2048);
-        impl_->df2_kv_cap = std::max(impl_->df2_window, 2048);
+        impl_->df2_kv_cap = MuseGlimmerConfig::dflash2_kv_cap_for(impl_->df2_window);
         if (impl_->df2_num_layers <= 0 || impl_->df2_hidden <= 0 || impl_->df2_inter <= 0 ||
             impl_->df2_heads <= 0 || impl_->df2_kv_heads <= 0 ||
             impl_->df2_heads < impl_->df2_kv_heads ||
@@ -6073,7 +6073,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
         if (jc.contains("dflash_config") && jc["dflash_config"].is_object()) {
             const auto& dc = jc["dflash_config"];
-            impl_->df2_block = dc["block_size"].as_int(16);
+            // Preserve the checkpoint value for diagnostics. No caller can
+            // submit more rows than the fixed draft arrays can hold.
+            df2.block_size = mg_assistant_block_size(dc);
+            impl_->df2_block = std::min(df2.block_size, kMgDraftRows);
             impl_->df2_mask_id = dc["mask_token_id"].as_int(201818);
             impl_->df2_group_size = dc["conv_group_size"].as_int(16);
             impl_->df2_sel_rank = dc["selector_rank"].as_int(256);
@@ -6198,12 +6201,12 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
         impl_->df2_loaded = true;
         df2.loaded = true;
-        df2.block_size = impl_->df2_block;
         df2.window = impl_->df2_window;
-        if (draft_k <= 0) draft_k = std::max(1, impl_->df2_block - 1);
+        draft_k = mg_draft_width(draft_k, true, false, true, kMgDraftRows, df2.block_size,
+                                 std::min(target_verify_capacity, impl_->df2_aux_stride)).configured;
         fprintf(stderr,
                 "[warpgrid] MuseGlimmer DFlash2 loaded: %d layers, block=%d, mask=%d, taps=%u, window=%d, draft_k=%d\n",
-                impl_->df2_num_layers, impl_->df2_block, impl_->df2_mask_id, n_taps, impl_->df2_window, draft_k);
+                impl_->df2_num_layers, df2.block_size, impl_->df2_mask_id, n_taps, impl_->df2_window, draft_k);
     }
 
     if (impl_->prefill_gemm_mode != 0 && impl_->metal4_lib &&
@@ -6664,6 +6667,10 @@ MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::end_bench_trial() {
     return d;
 }
 
+const float* MuseGlimmerModel::last_prefill_logits() const {
+    return static_cast<const float*>(impl_->d_logits_f32.contents);
+}
+
 MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::startup_diagnostics() const {
     BenchDiagnostics d;
     impl_->fill_diagnostics(d);
@@ -6727,10 +6734,10 @@ void MuseGlimmerModel::set_slot_block_table(int slot_id, const int32_t* blocks, 
     }
 }
 
-void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
-    if (num_snapshots <= 0 || (!impl_->full_layer_ids.empty() && impl_->kv_pool_k.empty())) return;
-    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return;
-    if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return;
+bool MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id, bool include_df2) {
+    if (num_snapshots <= 0 || (!impl_->full_layer_ids.empty() && impl_->kv_pool_k.empty())) return false;
+    if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return false;
+    if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return false;
     impl_->flush_pending_df2_commit();
 
     auto& sn = impl_->snapshots[(size_t)snap_id];
@@ -6740,20 +6747,21 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
 
     const auto& blk_tbl = impl_->slot_block_table[(size_t)slot_id];
     const int prefilled = impl_->slot_prefilled_pos[(size_t)slot_id];
-    if (prefilled <= 0 || (prefilled % kKvBlockSize) != 0) return;
+    if (prefilled <= 0 || (prefilled % kKvBlockSize) != 0) return false;
     const int n_blocks = prefilled / kKvBlockSize;
-    if (!impl_->full_layer_ids.empty() && (int)blk_tbl.size() < n_blocks) return;
+    if (!impl_->full_layer_ids.empty() && (int)blk_tbl.size() < n_blocks) return false;
 
     const size_t KVdim = (size_t)(cfg.num_key_value_heads * cfg.head_dim);
     const size_t blk_kv_bytes = (size_t)kKvBlockSize * KVdim * 2u;
     const size_t n_full = impl_->full_layer_ids.size();
     const size_t n_swa = impl_->swa_layer_ids.size();
+    if (sn.swa_k.size() != n_swa || sn.swa_v.size() != n_swa) return false;
     const int start_blk = std::max(0, impl_->slot_saved_blocks[(size_t)slot_id]);
 
     if (n_full > 0) {
         for (int b = start_blk; b < n_blocks; ++b) {
             const int32_t phys = blk_tbl[(size_t)b];
-            if (phys < 0 || phys >= num_kv_blocks) return;
+            if (phys < 0 || phys >= num_kv_blocks) return false;
             for (size_t fi = 0; fi < n_full; ++fi) {
                 const auto& lw = impl_->layers[(size_t)impl_->full_layer_ids[fi]];
                 const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
@@ -6765,7 +6773,7 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
                     slot_off + blk_off + blk_kv_bytes > lw.v_cache.length ||
                     pool_off + blk_kv_bytes > impl_->kv_pool_k[fi].length ||
                     pool_off + blk_kv_bytes > impl_->kv_pool_v[fi].length) {
-                    return;
+                    return false;
                 }
             }
         }
@@ -6776,12 +6784,14 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
         const size_t slot_off = (size_t)slot_id * swa_bytes;
         if (slot_off + swa_bytes > lw.k_cache.length ||
             slot_off + swa_bytes > lw.v_cache.length ||
-            swa_bytes > sn.swa_k[si].length ||
-            swa_bytes > sn.swa_v[si].length) {
-            return;
+            swa_bytes != sn.swa_k[si].length ||
+            swa_bytes != sn.swa_v[si].length) {
+            return false;
         }
     }
-    const bool has_df2 = impl_->df2_loaded && !sn.df2_k.empty() && !sn.df2_v.empty();
+    const bool has_df2 = impl_->df2_loaded && include_df2;
+    if (has_df2 && (sn.df2_k.size() != (size_t)impl_->df2_num_layers ||
+                    sn.df2_v.size() != (size_t)impl_->df2_num_layers)) return false;
     const size_t df2_kv_bytes = has_df2
         ? (size_t)impl_->df2_kv_cap * (size_t)(impl_->df2_kv_heads * impl_->df2_head_dim) * 2u
         : 0u;
@@ -6790,9 +6800,9 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
         for (int l = 0; l < impl_->df2_num_layers; ++l) {
             if (df2_slot_off + df2_kv_bytes > impl_->df2_k_cache[(size_t)l].length ||
                 df2_slot_off + df2_kv_bytes > impl_->df2_v_cache[(size_t)l].length ||
-                df2_kv_bytes > sn.df2_k[(size_t)l].length ||
-                df2_kv_bytes > sn.df2_v[(size_t)l].length) {
-                return;
+                df2_kv_bytes != sn.df2_k[(size_t)l].length ||
+                df2_kv_bytes != sn.df2_v[(size_t)l].length) {
+                return false;
             }
         }
     }
@@ -6801,7 +6811,7 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
     if (impl_->prefix_blit_coalesce_enabled && n_full > 0 && start_blk < n_blocks) {
         save_runs = mg_coalesce_kv_block_runs(blk_tbl.data(), start_blk, n_blocks);
         for (const auto& run : save_runs) {
-            if (run.count <= 0 || run.logical_start < 0 || run.phys_start < 0) return;
+            if (run.count <= 0 || run.logical_start < 0 || run.phys_start < 0) return false;
             const size_t run_bytes = (size_t)run.count * blk_kv_bytes;
             const size_t blk_off = (size_t)run.logical_start * blk_kv_bytes;
             const size_t pool_off = (size_t)run.phys_start * blk_kv_bytes;
@@ -6814,7 +6824,7 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
                     slot_off + blk_off + run_bytes > lw.v_cache.length ||
                     pool_off + run_bytes > impl_->kv_pool_k[fi].length ||
                     pool_off + run_bytes > impl_->kv_pool_v[fi].length) {
-                    return;
+                    return false;
                 }
             }
         }
@@ -6910,16 +6920,18 @@ void MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id) {
     sn.df2_valid = has_df2;
     sn.valid = true;
     if (impl_->trace_dispatch) impl_->snapshot_save_calls++;
+    return true;
 }
 
-bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
+bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id, int expected_pos, bool require_df2) {
     if (num_snapshots <= 0 || (!impl_->full_layer_ids.empty() && impl_->kv_pool_k.empty())) return false;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return false;
     if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return false;
     impl_->flush_pending_df2_commit();
 
     const auto& sn = impl_->snapshots[(size_t)snap_id];
-    if (!sn.valid || sn.pos <= 0 || (sn.pos % kKvBlockSize) != 0) return false;
+    if (!sn.valid || sn.pos <= 0 || sn.pos > max_seq_len || (sn.pos % kKvBlockSize) != 0 ||
+        (expected_pos > 0 && sn.pos != expected_pos) || (require_df2 && !sn.df2_valid)) return false;
     const auto& blk_tbl = impl_->slot_block_table[(size_t)slot_id];
     const int n_blocks = sn.pos / kKvBlockSize;
     if (n_blocks <= 0 || (!impl_->full_layer_ids.empty() && n_blocks > (int)blk_tbl.size())) return false;
@@ -6928,6 +6940,7 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
     const size_t blk_kv_bytes = (size_t)kKvBlockSize * KVdim * 2u;
     const size_t n_full = impl_->full_layer_ids.size();
     const size_t n_swa = impl_->swa_layer_ids.size();
+    if (sn.swa_k.size() != n_swa || sn.swa_v.size() != n_swa) return false;
 
     if (n_full > 0) {
         for (int b = 0; b < n_blocks; ++b) {
@@ -6955,12 +6968,14 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         const size_t slot_off = (size_t)slot_id * swa_bytes;
         if (slot_off + swa_bytes > lw.k_cache.length ||
             slot_off + swa_bytes > lw.v_cache.length ||
-            swa_bytes > sn.swa_k[si].length ||
-            swa_bytes > sn.swa_v[si].length) {
+            swa_bytes != sn.swa_k[si].length ||
+            swa_bytes != sn.swa_v[si].length) {
             return false;
         }
     }
-    const bool restore_df2 = impl_->df2_loaded && sn.df2_valid && !sn.df2_k.empty() && !sn.df2_v.empty();
+    const bool restore_df2 = impl_->df2_loaded && sn.df2_valid;
+    if (restore_df2 && (sn.df2_k.size() != (size_t)impl_->df2_num_layers ||
+                        sn.df2_v.size() != (size_t)impl_->df2_num_layers)) return false;
     const size_t df2_kv_bytes = restore_df2
         ? (size_t)impl_->df2_kv_cap * (size_t)(impl_->df2_kv_heads * impl_->df2_head_dim) * 2u
         : 0u;
@@ -6969,8 +6984,8 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id) {
         for (int l = 0; l < impl_->df2_num_layers; ++l) {
             if (df2_slot_off + df2_kv_bytes > impl_->df2_k_cache[(size_t)l].length ||
                 df2_slot_off + df2_kv_bytes > impl_->df2_v_cache[(size_t)l].length ||
-                df2_kv_bytes > sn.df2_k[(size_t)l].length ||
-                df2_kv_bytes > sn.df2_v[(size_t)l].length) {
+                df2_kv_bytes != sn.df2_k[(size_t)l].length ||
+                df2_kv_bytes != sn.df2_v[(size_t)l].length) {
                 return false;
             }
         }
@@ -7383,7 +7398,9 @@ int MuseGlimmerModel::try_draft_tokens(
     int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
     if (impl_->df2_loaded) {
         if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
-        const int nd = std::min(num_draft, std::max(1, impl_->df2_block - 1));
+        if (anchor_pos < 0 || anchor_pos >= max_seq_len) return 0;
+        const int nd = std::min({num_draft, impl_->df2_block - 1, max_seq_len - anchor_pos - 1});
+        if (nd < 1) return 0;
         draft_tokens(anchor_tok, anchor_pos, nd, h_out_drafts, slot_id);
         return nd;
     }
@@ -7736,7 +7753,8 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
     int32_t* h_out_drafts, int32_t* h_out_verify, int slot_id) {
     if (impl_->gpu_df2_verify_mode != MgGpuDf2VerifyMode::Chained ||
         !impl_->df2_loaded || spec_ngram || profile_stages ||
-        slot_id != 0 || k < 1 || k >= impl_->df2_block ||
+        slot_id != 0 || k < 1 || k >= impl_->df2_block || start_pos < 0 ||
+        k >= max_seq_len - start_pos || k >= target_verify_capacity || k >= impl_->df2_aux_stride ||
         (k + 1) > std::max(max_slots, 16) ||
         (k + 1) > std::max(max_batch_tokens, std::max(max_slots, 16)) ||
         impl_->df2_sel_rank <= 0 || impl_->df2_sel_rank > 512 ||

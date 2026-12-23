@@ -25,6 +25,7 @@ public:
     int max_slots = 4;
     int num_kv_blocks = 0;
     int num_snapshots = 0;
+    int inplace_max_trunc_ = 0;
     int tp_size = 1;
     int draft_k = 0;
     bool spec_ngram = false;
@@ -174,6 +175,10 @@ public:
     void set_inflight_hook(std::function<void()> fn);
     BenchDiagnostics end_bench_trial();
     BenchDiagnostics startup_diagnostics() const;
+    // Borrowed until the next dispatch, only after a completed single-row
+    // readout (LastGreedy or LastLogits).
+    const float* last_prefill_logits() const;
+    int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
     size_t kv_bytes_allocated() const;
     void fill_runtime_profile(RuntimeProfile& p) const;
@@ -202,17 +207,20 @@ public:
     int max_dspark_slots() const { return ((df2.loaded || spec_ngram) && draft_k > 0) ? max_slots : 0; }
     int dspark_swa_window() const { return df2.loaded ? df2.window : 0; }
     int dspark_kv_cap() const;
+    // Populate the slack during prefill when this same slot can be rewound.
+    int inplace_dflash2_retention() const { return dspark_kv_cap(); }
     bool snapshots_include_dspark() const { return df2.loaded; }
     int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
         if (df2.loaded && requested_k > 0 && batch_size >= 1) {
-            return std::min(requested_k, std::max(1, df2.block_size - 1));
+            return mg_draft_width(requested_k, true, false, true, kMgDraftRows,
+                                  df2.block_size, target_verify_capacity).configured;
         }
         return (spec_ngram && batch_size == 1 && requested_k > 0) ? std::min(requested_k, 7) : 0;
     }
     void set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks);
     void set_common_prefix_pages(int) {}
-    void save_boundary_snapshot(int slot_id, int snap_id);
-    bool restore_boundary_snapshot(int slot_id, int snap_id);
+    bool save_boundary_snapshot(int slot_id, int snap_id, bool include_df2 = true);
+    bool restore_boundary_snapshot(int slot_id, int snap_id, int expected_pos = 0, bool require_df2 = false);
     bool export_prefix_to_ssd(int, const std::vector<int64_t>&, int, const std::vector<int32_t>&, int) { return false; }
     bool import_prefix_from_ssd(const std::vector<int64_t>&, RadixPrefixCache&, PrefixMatch&) { return false; }
     template <typename... Args> void clear_slot_vision(Args&&...) {}

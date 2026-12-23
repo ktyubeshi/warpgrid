@@ -46,6 +46,11 @@ class TestNarrowServer(unittest.TestCase):
     def test_id_digest(self):
         line = "[mg-parity] req=1 consumed=4 ids_sha256=" + "ab"*32 + "\n"
         self.assertEqual(server.id_digests(line), {"req-1": (4, "ab"*32)})
+        ids = "[mg-ids] req=1 prompt_count=18 prompt_sha256=" + "cd"*32 + " count=4 sha256=" + "ab"*32
+        self.assertEqual(server.id_digests(ids), server.id_digests(line))
+        for bad in (line + ids, ids[:-1], ids.replace("prompt_count=18", "prompt_count=0")):
+            with self.assertRaises(ValueError):
+                server.id_digests(bad)
         for bad in (line + line, line[:-4], line.replace("consumed=4", "consumed=0")):
             with self.assertRaises(ValueError):
                 server.id_digests(bad)
@@ -83,13 +88,18 @@ class TestNarrowServer(unittest.TestCase):
             server.startup(header + header, "k2_edit", config)
 
     def test_dispatch_requires_observed_chain_target_and_both_projections(self):
-        row = dict(req_id="req-1", steps=3, case="edit_cpp", route=dict(w8_suffix_rounds=2))
+        row = dict(req_id="req-1", steps=3, drafted=6, case="edit_cpp", route=dict(w8_suffix_rounds=2))
         line = ("[mg-dispatch] req=1 light_df2_chained_calls=1 light_target_verify_calls=2 "
                 "light_int4_three_row_down_calls=156 light_int4_three_row_o_calls=156 light_lm_calls=3\n")
         calls = server.dispatch_counters(line)
         server.check_dispatch(row, calls, "linear")
         self.assertEqual(row["skipped_draft_rounds"], 2)
         self.assertEqual(row["dispatch"]["light_lm_calls"], 3)
+        shortened = server.dispatch_counters(line.replace("156", "104"))
+        server.check_dispatch(dict(row, drafted=5), shortened, "linear")
+        for count in (4, 6, 7):
+            with self.assertRaises(ValueError):
+                server.check_dispatch(dict(row, drafted=count), shortened, "linear")
         for key in server.DISPATCH:
             changed = dict(calls["req-1"], **{key: 0})
             with self.subTest(key=key), self.assertRaises(ValueError):

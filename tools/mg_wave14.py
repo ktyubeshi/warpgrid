@@ -21,8 +21,9 @@ def count(row, key):
     return n
 
 
-def audit(rounds, diag, trial, route, expected, widths=None):
+def audit(rounds, diag, trial, route, expected, widths=None, *, max_chain_rows=8):
     require(len(rounds) == count(trial, "spec_rounds") > 0, "missing speculative rounds")
+    require(2 <= max_chain_rows <= 16, "bad chain limit")
     seen = []
     total = 0
     for i, row in enumerate(rounds):
@@ -36,7 +37,7 @@ def audit(rounds, diag, trial, route, expected, widths=None):
         if row["source"] == "w8_suffix":
             seen.append(m)
         else:
-            require(row["source"] == "df2_chained" and m <= 8, "unexpected chain")
+            require(row["source"] == "df2_chained" and 2 <= m <= max_chain_rows, "unexpected chain")
     require(total == count(trial, "emitted"), "total emitted")
     if route == "off":
         require(not seen and count(diag, "light_target_verify_calls") == 0

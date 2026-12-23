@@ -7,6 +7,7 @@
 #include "models/ergo/hicache.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
+#include "models/muse_glimmer/width_trace.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
@@ -44,6 +45,39 @@ inline bool can_resume_dspark_in_place(
     if (df2_swa <= 0) return true;
     int eff_cap = std::max(df2_swa, df2_cap);
     return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
+}
+
+// The verifier writes every proposed row even when only its first input
+// survives. Subsequent shorter turns cannot lower the physical high water.
+inline bool can_resume_sliding_kv_in_place(int hit, int high_water, int max_truncate,
+                                           int min_swa, int window) {
+    if (hit <= 0 || (max_truncate > 0 && hit < high_water - max_truncate)) return false;
+    const int needed = window > 0 ? std::max(0, hit - window) : 0;
+    return needed >= min_swa;
+}
+
+// Checked Metal saves copy the full-attention blocks as well as the local
+// rings. Neither a failed save nor an exhausted pool may publish stale pages.
+template <typename M>
+inline bool save_prefix_snapshot(M& model, RadixPrefixCache& cache, int slot, int32_t sid, bool include_df2) {
+    if constexpr (requires { { model.save_boundary_snapshot(slot, sid, include_df2) } -> std::same_as<bool>; }) {
+        if (sid < 0) return false;
+        if (!model.save_boundary_snapshot(slot, sid, include_df2)) {
+            cache.recycle_unused_snapshot(sid);
+            return false;
+        }
+    } else if (sid >= 0) {
+        model.save_boundary_snapshot(slot, sid);
+    }
+    return true;
+}
+
+// A rewind shortens the logical end, but cannot recover overwritten rows.
+// A gap (e.g. skipped prefill taps) starts a new contiguous interval.
+inline void record_dspark_commit(int& slot_start, int& slot_written, int begin, int end, int cap) {
+    if (slot_start < 0 || slot_written != begin) slot_start = begin;
+    if (cap > 0) slot_start = std::max(slot_start, end - cap);
+    slot_written = end;
 }
 
 template <typename M>
@@ -188,6 +222,50 @@ class OpenAIServer : public HttpServerBase {
         std::vector<int> slot_inplace_min_swa(max_slots, 0);
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
+
+        const int df2_swa = model_.dspark_swa_window();
+        int df2_cap = df2_swa;
+        if constexpr (requires(const ModelT& m) { m.dspark_kv_cap(); }) {
+            df2_cap = std::max(df2_cap, model_.dspark_kv_cap());
+        }
+        int inplace_df2 = 0;
+        if constexpr (requires(const ModelT& m) { m.inplace_dflash2_retention(); }) {
+            if (use_inplace_cache && model_.draft_k > 0 && df2_swa > 0)
+                inplace_df2 = std::min(df2_cap, model_.inplace_dflash2_retention());
+        }
+        const int prefill_df2_rows = std::max(df2_swa, inplace_df2);
+        auto note_dspark = [&](int sid, int begin, int end) {
+            record_dspark_commit(slot_dspark_start[sid], slot_dspark_written[sid], begin, end, df2_cap);
+            slot_dspark_valid[sid] = df2_swa <= 0 || slot_dspark_start[sid] <= std::max(0, end - df2_swa);
+        };
+        // Use the same watermarks for scheduling and admission. The target can
+        // write all verification rows, while DF2 commits just the accepted input.
+        auto inplace_hit_for = [&](int sid, const std::vector<int64_t>& keys) {
+            const int hit = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
+            if (!can_resume_sliding_kv_in_place(hit, slot_inplace_hwm[sid], inplace_max_trunc,
+                                                slot_inplace_min_swa[sid], model_.cfg.sliding_window_size))
+                return 0;
+            if (inplace_df2 > 0 && sid < model_.max_dspark_slots() &&
+                !can_resume_dspark_in_place(slot_dspark_valid[sid] ? slot_dspark_start[sid] : -1,
+                                            slot_dspark_written[sid], hit, (int)keys.size(), df2_swa, df2_cap))
+                return 0;
+            return hit;
+        };
+        auto save_snapshot = [&](const std::shared_ptr<RequestState>& r, int32_t sid, int pos) {
+            bool includes_df2 = true;
+            if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
+                includes_df2 = model_.snapshots_include_dspark();
+            }
+            const bool df2_ok = includes_df2 && !model_.dflash2_dir.empty() && r->can_commit_ds &&
+                                slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == pos;
+            if (!save_prefix_snapshot(model_, prefix_cache, r->slot_id, sid, df2_ok)) return false;
+            if (sid >= 0) {
+                snap_dspark_valid[sid] = df2_ok;
+                snap_dspark_pos[sid] = df2_ok ? pos : 0;
+            }
+            return true;
+        };
+
         metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                  prefix_cache.total_blocks());
         std::vector<float> logits;
@@ -213,7 +291,13 @@ class OpenAIServer : public HttpServerBase {
             return {};
         };
         uint64_t dispatch_req_id = 0;
+        const bool mg_metal = tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer;
+        const char* trace_width_env = mg_metal ? std::getenv("WARPGRID_MG_WIDTH_TRACE") : nullptr;
+        const bool trace_width = trace_width_env && std::strcmp(trace_width_env, "1") == 0;
+#else
+        constexpr bool mg_metal = false, trace_width = false;
 #endif
+        std::vector<MgWidthTrace> width_traces(trace_width ? max_slots : 0);
 
         auto ensure_blocks = [&](int sid, int end_pos) -> bool {
             int needed = (end_pos + kKvBlockSize - 1) / kKvBlockSize;
@@ -291,6 +375,7 @@ class OpenAIServer : public HttpServerBase {
                 narrow_req_id = 0;
             }
 #endif
+            if (trace_width) width_traces[sid].flush(sid);
             if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
                 slot_inplace_toks[sid].clear();
@@ -323,7 +408,7 @@ class OpenAIServer : public HttpServerBase {
             int sid = r->slot_id;
             r->mark_done(err, status, type, code);
             if (sid >= 0 && sid < max_slots) {
-                release_slot(sid, keep_inplace);
+                release_slot(sid, keep_inplace && !(mg_metal && r->cancelled.load(std::memory_order_relaxed)));
             }
             active.erase(active.begin() + (ptrdiff_t)idx);
         };
@@ -478,14 +563,7 @@ class OpenAIServer : public HttpServerBase {
                             size_t best_s_len = std::numeric_limits<size_t>::max();
                             for (int s = 0; s < max_slots; ++s) {
                                 if (slot_used[s]) continue;
-                                int hwm = std::max(slot_inplace_hwm[s], (int)slot_inplace_toks[s].size());
-                                int sh = match_inplace_slot_prefix_lcp(slot_inplace_toks[s], cview, inplace_max_trunc);
-                                if (inplace_max_trunc > 0 && sh > 0 && sh < hwm - inplace_max_trunc) sh = 0;
-                                if (sh > 0 && slot_inplace_min_swa[s] > 0) {
-                                    int swa = model_.cfg.sliding_window_size;
-                                    int need_earliest = (swa > 0) ? std::max(0, sh - swa) : 0;
-                                    if (need_earliest < slot_inplace_min_swa[s]) sh = 0;
-                                }
+                                const int sh = inplace_hit_for(s, cview);
                                 size_t slen = slot_inplace_toks[s].size();
                                 if (sh > best_s_hit || (sh == best_s_hit && slen < best_s_len)) {
                                     best_s_hit = sh;
@@ -523,13 +601,24 @@ class OpenAIServer : public HttpServerBase {
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (use_inplace_cache) {
                         int hwm = std::max(slot_inplace_hwm[best_slot], (int)slot_inplace_toks[best_slot].size());
-                        int inplace_hit = match_inplace_slot_prefix_lcp(slot_inplace_toks[best_slot], req_cview, inplace_max_trunc);
-                        if (inplace_max_trunc > 0 && inplace_hit > 0 && inplace_hit < hwm - inplace_max_trunc) inplace_hit = 0;
-                        if (inplace_hit > 0 && slot_inplace_min_swa[best_slot] > 0) {
-                            int swa = model_.cfg.sliding_window_size;
-                            int need_earliest = (swa > 0) ? std::max(0, inplace_hit - swa) : 0;
-                            if (need_earliest < slot_inplace_min_swa[best_slot]) inplace_hit = 0;
+                        const int inplace_hit = inplace_hit_for(best_slot, req_cview);
+#ifdef WARPGRID_MG_SERVER_PARITY
+                        if (mg_metal) {
+                            const auto& old = slot_inplace_toks[best_slot];
+                            const auto end = std::mismatch(old.begin(), old.end(), req_cview.begin(), req_cview.end());
+                            const int lcp = (int)(end.first - old.begin());
+                            const int candidate = match_inplace_slot_prefix_lcp(old, req_cview, inplace_max_trunc);
+                            const bool swa = can_resume_sliding_kv_in_place(candidate, hwm, inplace_max_trunc,
+                                slot_inplace_min_swa[best_slot], model_.cfg.sliding_window_size);
+                            const char* reason = inplace_hit ? "ok" : old.empty() ? "cold" : !lcp ? "no_match" :
+                                                 swa ? "df2" : "swa";
+                            fprintf(stderr, "[mg-cache] req=%llu slot=%d committed=%zu hwm=%d lcp=%d hit=%d "
+                                    "ds_start=%d ds_end=%d source=%s reason=%s\n",
+                                    (unsigned long long)req->req_id, best_slot, old.size(), hwm, lcp, inplace_hit,
+                                    slot_dspark_start[best_slot], slot_dspark_written[best_slot],
+                                    inplace_hit ? "inplace" : "none", reason);
                         }
+#endif
                         slot_used[best_slot] = true;
                         req->slot_id = best_slot;
                         req->hit_snap_id = -1;
@@ -633,7 +722,16 @@ class OpenAIServer : public HttpServerBase {
                 } else if (r->cached_tokens > 0) {
                     int32_t hsid = r->hit_snap_id;
                     bool restore_ok = true;
-                    if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
+                    if constexpr (requires {
+                        { model_.restore_boundary_snapshot(r->slot_id, hsid, r->cached_tokens, false) } -> std::same_as<bool>;
+                    }) {
+                        const bool require_df2 = !model_.dflash2_dir.empty() && model_.draft_k > 0 &&
+                            r->slot_id < model_.max_dspark_slots() && plen - r->cached_tokens < df2_swa;
+                        restore_ok = (!require_df2 || can_resume_dflash2_from_snapshot(
+                            true, r->slot_id, model_.max_dspark_slots(), model_.draft_k, hsid,
+                            r->cached_tokens, snap_dspark_valid, snap_dspark_pos)) &&
+                            model_.restore_boundary_snapshot(r->slot_id, hsid, r->cached_tokens, require_df2);
+                    } else if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
                         restore_ok = model_.restore_boundary_snapshot(r->slot_id, hsid);
                     } else {
                         model_.restore_boundary_snapshot(r->slot_id, hsid);
@@ -690,6 +788,15 @@ class OpenAIServer : public HttpServerBase {
                     model_.reset_cache(r->slot_id);
                     r->pos = 0;
                 }
+#ifdef WARPGRID_MG_SERVER_PARITY
+                if (mg_metal && !use_inplace_cache) {
+                    fprintf(stderr, "[mg-cache] req=%llu slot=%d committed=0 hwm=0 lcp=%d hit=%d "
+                            "ds_start=%d ds_end=%d source=%s reason=%s\n",
+                            (unsigned long long)r->req_id, r->slot_id, r->matched_prefix, r->cached_tokens,
+                            slot_dspark_start[r->slot_id], slot_dspark_written[r->slot_id],
+                            r->cached_tokens ? "snapshot" : "none", r->cached_tokens ? "ok" : "cold");
+                }
+#endif
                 if constexpr (requires { model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens); }) {
                     if (r->cached_tokens > 0 &&
                         model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens)) {
@@ -719,26 +826,18 @@ class OpenAIServer : public HttpServerBase {
                 }
                 r->can_commit_ds = false;
                 if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
-                    int df2_swa = model_.dspark_swa_window();
-                    int df2_cap = df2_swa;
-                    if constexpr (requires(const ModelT& m) { m.dspark_kv_cap(); }) {
-                        df2_cap = std::max(df2_cap, model_.dspark_kv_cap());
-                    }
-                    if (r->cached_tokens == 0) {
-                        slot_dspark_valid[r->slot_id] = true;
-                        slot_dspark_start[r->slot_id] = -1;
-                        slot_dspark_written[r->slot_id] = 0;
-                        r->can_commit_ds = true;
-                    } else if ((r->in_place_hit || restored_df2) && slot_dspark_valid[r->slot_id] &&
-                               can_resume_dspark_in_place(slot_dspark_start[r->slot_id], slot_dspark_written[r->slot_id], r->cached_tokens, plen, df2_swa, df2_cap)) {
-                        slot_dspark_written[r->slot_id] = r->cached_tokens;
-                        r->can_commit_ds = true;
-                    } else if (df2_swa > 0 && (plen - r->cached_tokens) >= df2_swa) {
-                        slot_dspark_valid[r->slot_id] = false;
-                        slot_dspark_start[r->slot_id] = -1;
-                        slot_dspark_written[r->slot_id] = r->cached_tokens;
-                        r->can_commit_ds = true;
-                    }
+                    const int sid = r->slot_id, cached = r->cached_tokens;
+                    // Check the retained interval itself before shortening it.
+                    // A long new suffix may rebuild DF2 from scratch, never bridge a gap.
+                    const bool reuse = cached > 0 && (r->in_place_hit || restored_df2) && slot_dspark_valid[sid] &&
+                        can_resume_dspark_in_place(slot_dspark_start[sid], slot_dspark_written[sid],
+                                                   cached, cached, df2_swa, df2_cap);
+                    if (reuse && df2_cap > 0)
+                        slot_dspark_start[sid] = std::max(slot_dspark_start[sid], slot_dspark_written[sid] - df2_cap);
+                    if (!reuse) slot_dspark_start[sid] = -1;
+                    slot_dspark_valid[sid] = reuse;
+                    slot_dspark_written[sid] = cached;
+                    r->can_commit_ds = !cached || reuse || (df2_swa > 0 && plen - cached >= df2_swa);
                 }
                 bool unhashed_images = !r->images.empty() && r->cache_keys.empty();
                 int cache_lim = unhashed_images
@@ -860,21 +959,15 @@ class OpenAIServer : public HttpServerBase {
                                 r->prompt_ids.begin() + p + n);
                         }
                         if (r->can_commit_ds) {
-                            // Pure sliding-window drafters (DFlash2) only attend to the last df2_swa
-                            // tokens; skip earlier rows unless needed for an upcoming prefix checkpoint.
-                            int df2_swa = model_.dspark_swa_window();
+                            // Keep the requested DF2 rewind slack for in-place slots. Otherwise
+                            // a single attention window suffices at each planned boundary.
                             int next_cp_target = (r->cp_idx < r->cp_positions.size() && r->cp_positions[r->cp_idx] > 0)
                                                  ? std::min(plen, r->cp_positions[r->cp_idx]) : plen;
-                            int tail_start = (df2_swa > 0) ? std::max(0, next_cp_target - df2_swa) : 0;
+                            int tail_start = prefill_df2_rows > 0 ? std::max(0, next_cp_target - prefill_df2_rows) : 0;
                             if (p + n > tail_start) {
                                 int skip = std::max(0, tail_start - p);
                                 model_.commit_dspark_context(n - skip, p + skip, r->slot_id, h_offsets[b] + skip);
-                                if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p + skip;
-                                slot_dspark_written[r->slot_id] = p + n;
-                                if (!slot_dspark_valid[r->slot_id] && df2_swa > 0 &&
-                                    (p + n - slot_dspark_start[r->slot_id]) >= std::min(p + n, df2_swa)) {
-                                    slot_dspark_valid[r->slot_id] = true;
-                                }
+                                note_dspark(r->slot_id, p + skip, p + n);
                                 r->dspark_ready = slot_dspark_valid[r->slot_id];
                             }
                         }
@@ -885,21 +978,9 @@ class OpenAIServer : public HttpServerBase {
                         if (next_cp > 0 && p == next_cp) {
                             r->cp_idx++;
                             int32_t sid = prefix_cache.alloc_snapshot(mg_observed && r->images.empty());
-                            if (sid >= 0) {
-                                model_.save_boundary_snapshot(r->slot_id, sid);
-                                bool model_snaps_dspark = true;
-                                if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                                    model_snaps_dspark = model_.snapshots_include_dspark();
-                                }
-                                bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
-                                              slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
-                                if (sid < (int)snap_dspark_valid.size()) {
-                                    snap_dspark_valid[sid] = df2_ok;
-                                    snap_dspark_pos[sid] = df2_ok ? p : 0;
-                                }
-                            }
-                            int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                               slot_blocks[r->slot_id], sid);
+                            const int32_t attached_sid = save_snapshot(r, sid, p)
+                                ? prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize, slot_blocks[r->slot_id], sid)
+                                : -1;
                             metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                                      prefix_cache.total_blocks());
                             if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
@@ -1005,6 +1086,19 @@ class OpenAIServer : public HttpServerBase {
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
+#ifdef WARPGRID_MG_SERVER_PARITY
+                if constexpr (requires { model_.last_prefill_logits(); }) {
+                    if (last && !encoder_only && mg_metal) {
+                        const float* raw = model_.last_prefill_logits();
+                        const int v = model_.cfg.vocab_size;
+                        const bool finite = std::all_of(raw, raw + v, [](float x) { return std::isfinite(x); });
+                        const auto digest = ::wg_sha256_bytes_hex(raw, size_t(v) * sizeof(float));
+                        const int best = (int)(std::max_element(raw, raw + v) - raw);
+                        fprintf(stderr, "[mg-logits] req=%llu count=%d sha256=%s finite=%d argmax=%d\n",
+                                (unsigned long long)r->req_id, v, digest.c_str(), int(finite), best);
+                    }
+                }
+#endif
                 if (encoder_only) {
                     r->decoder_suffix_origin = splan.suffix_origin;
                     if (use_inplace_cache) {
@@ -1021,21 +1115,15 @@ class OpenAIServer : public HttpServerBase {
                         cvec.begin() + p + n);
                 }
                 if (r->can_commit_ds && !encoder_only) {
-                    // Pure sliding-window drafters (DFlash2) only attend to the last df2_swa
-                    // tokens; skip earlier rows unless needed for an upcoming prefix checkpoint.
-                    int df2_swa = model_.dspark_swa_window();
+                    // Keep the requested DF2 rewind slack for in-place slots. Otherwise
+                    // a single attention window suffices at each planned boundary.
                     int next_cp_target = (r->cp_idx < r->cp_positions.size() && r->cp_positions[r->cp_idx] > 0)
                                          ? std::min(plen, r->cp_positions[r->cp_idx]) : plen;
-                    int tail_start = (df2_swa > 0) ? std::max(0, next_cp_target - df2_swa) : 0;
+                    int tail_start = prefill_df2_rows > 0 ? std::max(0, next_cp_target - prefill_df2_rows) : 0;
                     if (p + n > tail_start) {
                         int skip = std::max(0, tail_start - p);
                         model_.commit_dspark_context(n - skip, p + skip, r->slot_id, skip);
-                        if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p + skip;
-                        slot_dspark_written[r->slot_id] = p + n;
-                        if (!slot_dspark_valid[r->slot_id] && df2_swa > 0 &&
-                            (p + n - slot_dspark_start[r->slot_id]) >= std::min(p + n, df2_swa)) {
-                            slot_dspark_valid[r->slot_id] = true;
-                        }
+                        note_dspark(r->slot_id, p + skip, p + n);
                         r->dspark_ready = slot_dspark_valid[r->slot_id];
                     }
                 }
@@ -1046,21 +1134,9 @@ class OpenAIServer : public HttpServerBase {
                 if (next_cp > 0 && p == next_cp) {
                     r->cp_idx++;
                     int32_t sid = prefix_cache.alloc_snapshot(mg_observed && r->images.empty());
-                    if (sid >= 0) {
-                        model_.save_boundary_snapshot(r->slot_id, sid);
-                        bool model_snaps_dspark = true;
-                        if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                            model_snaps_dspark = model_.snapshots_include_dspark();
-                        }
-                        bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
-                                      slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
-                        if (sid < (int)snap_dspark_valid.size()) {
-                            snap_dspark_valid[sid] = df2_ok;
-                            snap_dspark_pos[sid] = df2_ok ? p : 0;
-                        }
-                    }
-                    int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                       slot_blocks[r->slot_id], sid);
+                    const int32_t attached_sid = save_snapshot(r, sid, p)
+                        ? prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize, slot_blocks[r->slot_id], sid)
+                        : -1;
                     metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                              prefix_cache.total_blocks());
                     if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
@@ -1138,7 +1214,7 @@ class OpenAIServer : public HttpServerBase {
                 auto& r = active[0];
                 if (r->cancelled) {
                     r->mark_done();
-                    release_slot(r->slot_id);
+                    release_slot(r->slot_id, !mg_metal);
                     active.clear();
                     continue;
                 }
@@ -1166,6 +1242,9 @@ class OpenAIServer : public HttpServerBase {
                         model_.draft_k, rem, ctx_rem, kMaxDraftTokens, kMaxDraftTokens - 1);
                 }
 #endif
+                const int planned_k = is_df2 && cur_k == std::min(model_.draft_k, ctx_rem)
+                    ? model_.draft_k : cur_k;
+                if (mg_metal) cur_k = mg_round_candidates(cur_k, rem, ctx_rem + 1);
                 if (cur_k >= 1) {
                 constexpr int target_rows = std::max(kMaxDraftTokens, kMgW8MaxVerifyWidth);
                 int32_t drafts[target_rows], verify_in[target_rows], verify_out[target_rows];
@@ -1324,6 +1403,19 @@ class OpenAIServer : public HttpServerBase {
                     acc = sr.accepted;
                     next_tok = sr.next_token;
                 }
+                if (mg_metal && r->cancelled.load(std::memory_order_relaxed)) {
+                    // The verifier has already written tentative target KV.
+                    // Invalidate this slot before any subsequent admission.
+                    if (trace_width)
+                        width_traces[r->slot_id].append(r->req_id, r->slot_id,
+                            {r->pos, rem, planned_k, cur_k, verify_k, verify_k + 1, 0, 0, "cancel", "cancel", false});
+                    finish_active_at(0, "", 500, "server_error", "cancelled", false);
+                    continue;
+                }
+                const auto extent = mg_metal
+                    ? mg_draft_commit(drafts, acc, next_tok, rem, [&](int32_t t) { return tok_.is_stop_token(t); })
+                    : MgDraftCommit{acc, std::min(acc + 1, rem), false};
+                acc = extent.accepted;
                 r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                 r->spec_drafted.fetch_add(verify_k, std::memory_order_relaxed);
                 r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
@@ -1332,11 +1424,15 @@ class OpenAIServer : public HttpServerBase {
                     if (acc == verify_k && r->dyn_k < model_.draft_k) r->dyn_k++;
                     else if (acc <= verify_k - 2 && r->dyn_k > 3) r->dyn_k--;
                 }
-                int emitted = std::min(acc + 1, std::max(1, rem));
-                if (did_w8_cpu_verify) {
-                    for (int j = 0; j < acc; ++j) {
-                        if (tok_.is_stop_token(drafts[j])) { emitted = j + 1; break; }
-                    }
+                const int emitted = extent.emitted;
+                if (trace_width) {
+                    const int actual = (did_w8_cpu_verify || !is_df2) ? verify_k : cur_k;
+                    const char* source = did_w8_cpu_verify ? "history" : !is_df2 ? "ngram"
+                        : did_chained_verify ? "chained" : need_logits_verify ? "sampled" : "df2";
+                    width_traces[r->slot_id].append(r->req_id, r->slot_id,
+                        {r->pos, rem, planned_k, actual, verify_k, verify_k + 1, acc, emitted, source,
+                         mg_width_limit(model_.draft_k, planned_k, actual, verify_k, rem, ctx_rem + 1,
+                                        did_w8_cpu_verify, false), extent.stop});
                 }
                 if (emitted < verify_k + 1) model_.rollback_conv_states(emitted);
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
@@ -1347,7 +1443,7 @@ class OpenAIServer : public HttpServerBase {
                         verify_in + emitted);
                 }
                 model_.commit_dspark_context(emitted, r->pos);
-                slot_dspark_written[r->slot_id] = r->pos + emitted;
+                note_dspark(r->slot_id, r->pos, r->pos + emitted);
                 if (is_df2) {
                     double round_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_vcap0).count();
@@ -1417,6 +1513,7 @@ class OpenAIServer : public HttpServerBase {
                     min_ctx_rem = std::min(min_ctx_rem, std::max(0, model_.max_seq_len - r->pos - 1));
                 }
                 int eff_rem = std::min((B > 1 && min_rem >= 1) ? model_.draft_k : min_rem, min_ctx_rem);
+                if (mg_metal) eff_rem = mg_round_candidates(model_.draft_k, min_rem, min_ctx_rem + 1);
                 int batch_k = select_batch_verify_k(!model_.dflash2_dir.empty(), B, model_.draft_k, eff_rem, model_.max_batch_tokens);
                 if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k, any_stochastic); }) {
                     batch_k = model_.effective_batch_draft_k(B, batch_k, any_stochastic);
@@ -1615,7 +1712,25 @@ class OpenAIServer : public HttpServerBase {
                             next_tok = batch_sr[b].next_token;
                         }
                         int rem_b = r->max_tokens - r->generated;
-                        int emitted = std::min(acc + 1, std::max(1, rem_b));
+                        if (mg_metal && r->cancelled.load(std::memory_order_relaxed)) {
+                            if (trace_width)
+                                width_traces[r->slot_id].append(r->req_id, r->slot_id,
+                                    {r->pos, rem_b, model_.draft_k, draft_k_batch, batch_k, L, 0, 0, "cancel", "cancel", false});
+                            finish_active_at(dec_indices[b], "", 500, "server_error", "cancelled", false);
+                            continue;
+                        }
+                        const auto extent = mg_metal
+                            ? mg_draft_commit(drafts[b], acc, next_tok, rem_b, [&](int32_t t) { return tok_.is_stop_token(t); })
+                            : MgDraftCommit{acc, std::min(acc + 1, rem_b), false};
+                        acc = extent.accepted;
+                        const int emitted = extent.emitted;
+                        if (trace_width) {
+                            const int configured = model_.draft_k;
+                            width_traces[r->slot_id].append(r->req_id, r->slot_id,
+                                {r->pos, rem_b, configured, draft_k_batch, batch_k, L, acc, emitted, "batch",
+                                 mg_width_limit(configured, configured, draft_k_batch, batch_k, min_rem,
+                                                min_ctx_rem + 1, false, true), extent.stop});
+                        }
                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                         r->spec_drafted.fetch_add(batch_k, std::memory_order_relaxed);
                         r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
@@ -1637,7 +1752,6 @@ class OpenAIServer : public HttpServerBase {
                         c_slots[c_n] = r->slot_id;
                         c_aux_offs[c_n] = b * L;
                         ++c_n;
-                        slot_dspark_written[r->slot_id] = r->pos + emitted;
                         bool done = false;
                         for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                             r->think_tracker.on_token(drafts[b][j]);
@@ -1669,6 +1783,11 @@ class OpenAIServer : public HttpServerBase {
                     }
                     if (c_n > 0) {
                         model_.commit_dspark_context_batch(c_counts, c_starts, c_slots, c_aux_offs, c_n);
+                        for (int i = 0; i < c_n; ++i) {
+                            const int sid = c_slots[i];
+                            if (slot_used[sid] || (use_inplace_cache && !slot_inplace_toks[sid].empty()))
+                                note_dspark(sid, c_starts[i], c_starts[i] + c_counts[i]);
+                        }
                     }
                     if (is_df2) {
                         double round_ms = std::chrono::duration<double, std::milli>(
@@ -1721,6 +1840,7 @@ class OpenAIServer : public HttpServerBase {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
                         slot_dspark_start[r->slot_id] = -1;
+                        slot_dspark_written[r->slot_id] = 0;
                     }
                     if (r->grammar_constraining()) any_grammar = true;
                     if (r->temperature > 0.0f || r->think_tracker.end_message_bias() > 0.0f || r->dry_tracker.is_armed()) any_stochastic = true;
@@ -1796,7 +1916,7 @@ class OpenAIServer : public HttpServerBase {
                 for (int b = 0; b < B; ++b) {
                     if (keep_ds[b]) {
                         model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);
-                        slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
+                        note_dspark(h_slots[b], h_pos[b], h_pos[b] + 1);
                     }
                 }
 
@@ -1808,7 +1928,7 @@ class OpenAIServer : public HttpServerBase {
                     }
                     if (r->cancelled) {
                         r->mark_done();
-                        release_slot(r->slot_id);
+                        release_slot(r->slot_id, !mg_metal);
                         active.erase(active.begin() + (ptrdiff_t)ai);
                         continue;
                     }
@@ -1931,7 +2051,8 @@ class OpenAIServer : public HttpServerBase {
         if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
             st->think_tracker.configure_muse(
                 tok_.muse_start_id, tok_.muse_message_id, tok_.muse_eom_id,
-                [this](int32_t id) { return tok_.decode_token(id, false); });
+                [this](int32_t id) { return tok_.decode_token(id, false); },
+                tok_.prompt_opens_muse_content(st->prompt_ids));
         }
         if (rf_cfg.type != ResponseFormatType::Text) {
             const ToolGrammarMode tg_mode = resolve_tool_grammar_mode(req);
@@ -2092,10 +2213,11 @@ class OpenAIServer : public HttpServerBase {
             return;
         }
 
-        ParseMode mode = ParseMode::None;
+        const bool muse_prefilled_content = tok_.prompt_opens_muse_content(st->prompt_ids);
+        ParseMode mode = muse_prefilled_content ? ParseMode::Content : ParseMode::None;
         bool gemma4_channel_hdr = false;
         std::string gemma4_hdr_buf;
-        bool muse_in_header = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer);
+        bool muse_in_header = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) && !muse_prefilled_content;
         std::string muse_hdr_buf;
         bool muse_in_atem = false;
         std::string muse_atem_buf;
@@ -2503,10 +2625,12 @@ class OpenAIServer : public HttpServerBase {
         RequestErrorInfo worker_err = st->read_error();
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
 #ifdef WARPGRID_MG_SERVER_PARITY
-            if (!consumed_ids.empty()) {
+            if (!consumed_ids.empty() && tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
+                const auto prompt_digest = ::wg_sha256_bytes_hex(st->prompt_ids.data(), st->prompt_ids.size()*sizeof(int32_t));
                 const auto digest = ::wg_sha256_bytes_hex(consumed_ids.data(), consumed_ids.size()*sizeof(int32_t));
-                fprintf(stderr, "[mg-parity] req=%llu consumed=%zu ids_sha256=%s\n",
-                        (unsigned long long)st->req_id, consumed_ids.size(), digest.c_str());
+                fprintf(stderr, "[mg-ids] req=%llu prompt_count=%zu prompt_sha256=%s count=%zu sha256=%s\n",
+                        (unsigned long long)st->req_id, st->prompt_ids.size(), prompt_digest.c_str(),
+                        consumed_ids.size(), digest.c_str());
             }
 #endif
             RequestTelemetryInput tin;
