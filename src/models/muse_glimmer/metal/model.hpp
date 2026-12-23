@@ -193,6 +193,23 @@ public:
     int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
     bool supports_tiled_prefill_reuse() const;
+    // The server owns policy. This scope may cover exactly one resumed final
+    // or KV-only call and, if present, its pending assistant context commit.
+    class ShortTiledPrefillScope {
+        friend class MuseGlimmerModel;
+        explicit ShortTiledPrefillScope(MuseGlimmerModel* model) noexcept : model_(model) {}
+        MuseGlimmerModel* model_ = nullptr;
+        void release() noexcept;
+    public:
+        ShortTiledPrefillScope() noexcept = default;
+        ShortTiledPrefillScope(const ShortTiledPrefillScope&) = delete;
+        ShortTiledPrefillScope& operator=(const ShortTiledPrefillScope&) = delete;
+        ShortTiledPrefillScope(ShortTiledPrefillScope&&) noexcept;
+        ShortTiledPrefillScope& operator=(ShortTiledPrefillScope&&) noexcept;
+        ~ShortTiledPrefillScope() noexcept;
+    };
+    bool supports_short_tiled_prefill_reuse() const;
+    [[nodiscard]] ShortTiledPrefillScope short_tiled_prefill_scope(int base, int pos, int rows, int slot);
     bool supports_aligned_snapshots() const {
         return mg_snapshot_reuse_supported(max_slots, num_snapshots, max_batch_tokens,
                                            prefill_mega_chunk_size(), has_vision(), ssd_cache_enabled(),

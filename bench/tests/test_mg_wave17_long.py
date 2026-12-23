@@ -88,6 +88,27 @@ class LongContext(unittest.TestCase):
         for ans in ("13245,32891", "13245,32891,013459", "13459,32891,13245", "13245,32891,13459,13245"):
             self.assertFalse(long.score(ans, expect)["ordered"])
 
+    def test_short_suffix_stays_inside_a_complete_original_call(self):
+        base = ["--model", "m", "--out", "o", "--short-tiles"]
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+            long.options(base)
+        self.assertTrue(long.options(base+["--inplace-reuse", "exact+tiled"]).short_tiles)
+        geo = long.cache.Geometry(2048, 10240, 2048, 10240, 2048, True, True, short_tiles=True)
+        for n in (4096, 8192, 16384):
+            for suffix in (128, 256, 384, 512):
+                hit = n-suffix
+                self.assertEqual(long.expected_edit_hit(n, hit+70, geo), hit)
+                for end in (n, n+1):
+                    long.cache.verify_tile(geo, 1, end, end, hit+70, hit)
+                with self.assertRaises(ValueError):
+                    long.cache.verify_tile(geo, 1, n, n+1, hit+70, hit)
+                with self.assertRaises(ValueError):
+                    long.cache.verify_tile(geo, 1, n+1, n, hit+70, hit)
+            self.assertEqual(long.expected_edit_hit(n-1, n-15, geo), n-512)
+            for wrong in (n-384, n-256, n-128):
+                with self.assertRaises(ValueError):
+                    long.cache.verify_tile(geo, 1, n-1, n-1, n-15, wrong)
+
     def test_sse_scores_visible_text_only(self):
         parts = [dict(choices=[dict(delta=dict(reasoning_content="11111,22222,33333"))]),
                  dict(choices=[dict(delta=dict(content="11111, 22222,"))]),
@@ -172,6 +193,47 @@ class LongContext(unittest.TestCase):
             result = long.score(content, expected)
             self.assertTrue(result["ordered"])
             self.assertFalse(result["exact_format"])
+
+
+class ShortTiles(unittest.TestCase):
+    @staticmethod
+    def monitor(events=(), enabled=True, draft=True):
+        m = long.ShortTiles(enabled, draft)
+        if enabled:
+            m.observe(b"[mg-startup] short_tiled_prefill=1 requested=1\n")
+        for event in events:
+            m.observe(event)
+        return m
+
+    def test_full_and_partial(self):
+        for rows in (128, 256, 384):
+            for need, tail in (("last_greedy", []), ("kv_only", [32])):
+                pos = 4096-rows
+                event = f"[mg-short-tile] pos={pos} rows={rows} need={need}".encode()
+                commit = f"[mg-short-tile-df2] pos={pos} rows={rows}".encode()
+                row = dict(cached=pos, prefill_rows=[rows]+tail, prompt_count=4096+sum(tail))
+                for draft in (True, False):
+                    m = self.monitor([event, commit] if draft else [event], draft=draft)
+                    m.check(row)
+                    self.assertEqual(row["short_tile_rows"], rows)
+                    m.check(dict(cached=4096, prefill_rows=[], prompt_count=4096))
+                for bad in ([], [event], [commit, event], [event, commit, commit],
+                            [event.replace(b"pos=", b"pos=2"), commit]):
+                    with self.assertRaises(ValueError):
+                        self.monitor(bad).check(row)
+                with self.assertRaises(ValueError):
+                    self.monitor(enabled=False).check(row)
+        for on in (False, True):
+            for pos, sizes in ((0, [2048, 128]), (2048, [128]), (3584, [512]), (4096, [])):
+                row = dict(cached=pos, prefill_rows=sizes, prompt_count=pos+sum(sizes))
+                self.monitor(enabled=on).check(row)
+                self.assertEqual(row["short_tile_rows"], 0)
+                with self.assertRaises(ValueError):
+                    self.monitor([b"[mg-short-tile] malformed"], enabled=on).check(row)
+                m = self.monitor(enabled=on)
+                m.observe(b"[mg-startup] short_tiled_prefill=0 requested=1")
+                with self.assertRaisesRegex(ValueError, "startup"):
+                    m.check(row)
 
 
 class LayerCommands(unittest.TestCase):

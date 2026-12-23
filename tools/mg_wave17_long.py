@@ -171,6 +171,39 @@ class Commands:
                                      gpu_ms=sum(times), max_gpu_ms=max(times, default=None))
 
 
+class ShortTiles:
+    """Require independent target and deferred assistant evidence for each short replay."""
+    def __init__(self, enabled, draft):
+        self.enabled, self.draft = enabled, draft
+        self.startup, self.events = [], []
+
+    def observe(self, line):
+        if line.startswith(b"[mg-startup] short_tiled_prefill="):
+            self.startup.append(line.strip())
+        if line.startswith(b"[mg-short-tile"):
+            self.events.append(line.strip())
+
+    def check(self, row):
+        startup = [b"[mg-startup] short_tiled_prefill=1 requested=1"] if self.enabled else []
+        if self.startup != startup:
+            raise ValueError("unexpected short tile startup or fallback")
+        pos = row["cached"]
+        rows = row["prefill_rows"][0] if row["prefill_rows"] else 0
+        expected = []
+        short = rows in (128, 256, 384) and pos % 2048 and (pos+rows) % 2048 == 0
+        if short:
+            if not self.enabled:
+                raise ValueError("unrequested short replay")
+            need = "last_greedy" if pos+rows == row["prompt_count"] else "kv_only"
+            expected.append(f"[mg-short-tile] pos={pos} rows={rows} need={need}".encode())
+            if self.draft:
+                expected.append(f"[mg-short-tile-df2] pos={pos} rows={rows}".encode())
+        if self.events != expected:
+            raise ValueError("unexpected or missing short replay dispatch")
+        self.events.clear()
+        row["short_tile_rows"] = rows if short else 0
+
+
 class Progress:
     def __init__(self, args):
         self.cfg = dict(policy="fixed" if args.dflash2 else "plain", legacy=False,
@@ -180,9 +213,13 @@ class Progress:
         self.startup = []
         self.counts = dict.fromkeys(server.SPEC, 0)
         self.commands = Commands(args.layers_per_command)
+        self.tiles = ShortTiles(getattr(args, "short_tiles", False), bool(args.dflash2))
 
     def configure(self, env):
         env["WARPGRID_MG_WIDTH_TRACE"] = "1"
+        if self.tiles.enabled:
+            env["WARPGRID_MG_SHORT_TILED_PREFILL"] = "1"
+            env["WARPGRID_MG_TRACE_DISPATCH"] = "1"
         if self.commands.limit:
             env["WARPGRID_MG_PREFILL_LAYERS_PER_COMMAND"] = str(self.commands.limit)
             env["WARPGRID_MG_PREFILL_COMMAND_TRACE"] = "1"
@@ -228,6 +265,7 @@ class Progress:
         start = time.perf_counter()
         for line in lines:
             self.commands.observe(line)
+            self.tiles.observe(line)
             if line.startswith(b"[mg-id-range]"):
                 self.ranges.append(line.decode("ascii").strip())
             if line.startswith(b"[mg-startup] inplace_reuse="):
@@ -266,7 +304,8 @@ def layout(args):
         raise ValueError("incompatible vocabulary")
     ring = 2048 + cache.SLACK
     return vocab, cache.Geometry(2048, ring, 2048 if args.dflash2 else 0, ring if args.dflash2 else 0,
-                                 args.max_chunk, tiled=args.inplace_reuse == "exact+tiled", exact=True)
+                                 args.max_chunk, tiled=args.inplace_reuse == "exact+tiled", exact=True,
+                                 short_tiles=args.short_tiles)
 
 
 def options(argv=None, *, session=False):
@@ -291,6 +330,8 @@ def options(argv=None, *, session=False):
                        help="cold-start with the edited value to cross-check the other process")
     p.add_argument("--inplace-reuse", choices=("exact", "exact+tiled"),
                    default="exact+tiled" if session else "exact")
+    p.add_argument("--short-tiles", action="store_true",
+                   help="verify 128, 256 and 384-row resumes of an original full 2048-row projection")
     p.add_argument("--out", type=Path, required=True)
     p.set_defaults(smoke=False, split_cold=False, numeric_logits=True)
     args = p.parse_args(argv)
@@ -301,6 +342,8 @@ def options(argv=None, *, session=False):
         p.error("invalid timeout or K")
     if args.inplace_reuse == "exact+tiled" and args.max_chunk != 2048:
         p.error("tiled long-prompt edits require 2048-row chunks")
+    if args.short_tiles and args.inplace_reuse != "exact+tiled":
+        p.error("--short-tiles requires --inplace-reuse exact+tiled")
     if session and (args.length % 16384 or args.length > 131072):
         p.error("choose a multiple of 16384 up to 131072 for an editing session")
     args.binary = args.binary.resolve()
@@ -311,13 +354,13 @@ def options(argv=None, *, session=False):
 
 
 def expected_edit_hit(length, changed, geo):
-    # Both requests have the same length. Preserve at least 385 rows of
-    # the original call and never cross a chunk boundary on the first step.
+    # Both requests have the same length. Never cross a chunk boundary on
+    # the first step. A short replay is valid only inside a full call.
     start = changed // geo.aligned_chunk * geo.aligned_chunk
     if not geo.tiled:
         return start
     stop = min(length, start + 2048)
-    return max(start, min(changed, stop - 385) // 128 * 128)
+    return max(start, min(changed, stop - geo.tile_floor(stop-start)) // 128 * 128)
 
 
 def request_sequence(cold, edit, changed, geo):
@@ -357,6 +400,7 @@ def measured(args, emit, vocab, geo, *, growing=False, label="server"):
             values = cache.read_logits(session, row)
             cache.verify(row, turn, previous, geo, allow_reply_prefix=growing)
             observer.commands.check(row)
+            observer.tiles.check(row)
             widths = observer.verify_request(row, totals, args, vocab)
             row.update(transport.stats, verification=widths, id_range_valid=True)
             steps += row["spec_steps"]
@@ -375,7 +419,8 @@ def run(args, emit):
     emit(phase="plan", length=args.length, context=args.max_seq_len, positions=positions,
          changed_at=changed, digest=cold.digest, edited_digest=edit.digest, layers_per_command=args.layers_per_command,
          seed=args.seed, chunk=args.max_chunk, max_tokens=args.tokens, edited_first=args.edited_first,
-         inplace_reuse=args.inplace_reuse, expected_edit_hit=expected_edit_hit(args.length, changed, geo),
+         inplace_reuse=args.inplace_reuse, short_tiles=args.short_tiles,
+         expected_edit_hit=expected_edit_hit(args.length, changed, geo),
          k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
          target_config_sha256=server.sha(args.model / "config.json"),
          draft_config_sha256=server.sha(args.dflash2 / "config.json") if args.dflash2 else None)

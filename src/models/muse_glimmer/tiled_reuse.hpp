@@ -42,7 +42,8 @@ inline bool mg_tiled_reuse_supported(const MuseGlimmerConfig& cfg, const MgTiled
 // The caller has already computed the ordinary aligned hit. Extend it only
 // inside the same prefill call in both prompts. In particular, crossing a
 // previous final chunk would mix KV-only and final-layer projections.
-inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt, int prompt) {
+inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt, int prompt,
+                                bool short_tiles = false) {
     if (aligned < 0 || aligned % kMgReuseChunk || candidate <= aligned ||
         previous_prompt <= aligned || prompt <= aligned) return aligned;
     const int before = previous_prompt - aligned;
@@ -51,7 +52,10 @@ inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt,
     const int rows = std::min(kMgReuseChunk, after);
     // Short first prompts may use legacy attention even above the MPP threshold.
     if (aligned + rows < kMgReuseChunk || rows < kMgReuseMinRows + kMgReuseTile) return aligned;
-    const int skip = std::min(candidate - aligned, rows - kMgReuseMinRows);
+    // Only a complete 2048-row source and destination have the checked
+    // large-call override. Other final shapes keep the ordinary 385-row floor.
+    const int floor = short_tiles && rows == kMgReuseChunk ? kMgReuseTile : kMgReuseMinRows;
+    const int skip = std::min(candidate - aligned, rows - floor);
     return aligned + (skip / kMgReuseTile) * kMgReuseTile;
 }
 
@@ -73,10 +77,18 @@ inline int mg_tiled_prefill_limit(int pos) {
     return kMgReuseChunk - pos % kMgReuseChunk;
 }
 
-inline bool mg_tiled_complete_step(int base, int hit, int pos, int rows, int prompt) {
+inline bool mg_short_tile_resume(int base, int hit, int pos, int rows, int prompt) {
+    return base >= 0 && base % kMgReuseChunk == 0 && hit == pos && pos > base &&
+           rows > 0 && rows < kMgReuseMinRows && rows % kMgReuseTile == 0 &&
+           pos - base == kMgReuseChunk - rows && prompt >= pos && prompt - pos >= rows;
+}
+
+inline bool mg_tiled_complete_step(int base, int hit, int pos, int rows, int prompt,
+                                   bool short_tiles = false) {
     if (base < 0 || base % kMgReuseChunk || pos < base || pos >= prompt ||
         pos - base >= kMgReuseChunk || pos % kMgReuseTile) return false;
-    if (pos != base && (pos != hit || rows < kMgReuseMinRows)) return false;
+    if (pos != base && (pos != hit || rows < kMgReuseMinRows))
+        return short_tiles && mg_short_tile_resume(base, hit, pos, rows, prompt);
     return rows == std::min(prompt - pos, mg_tiled_prefill_limit(pos));
 }
 

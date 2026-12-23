@@ -25,7 +25,7 @@
 // host-visible buffers. Dispatches never execute. A failed command must throw
 // before the caller can copy anything from these fake output buffers.
 @interface MgFakeSubmission : NSObject {
-    int32_t words[16];
+    int32_t words[2048];
 }
 @property BOOL noBuffer;
 @property BOOL noEncoder;
@@ -39,6 +39,9 @@
 @end
 
 @implementation MgFakeSubmission
+- (NSUInteger)length { return 1ull << 30; }
+- (NSUInteger)threadExecutionWidth { return 32; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
 - (id<MTLCommandBuffer>)commandBuffer { return self.noBuffer ? nil : (id<MTLCommandBuffer>)self; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     return self.noEncoder ? nil : (id<MTLComputeCommandEncoder>)self;
@@ -168,6 +171,136 @@ void set_fault(MgFakeSubmission* cmd, Fault fault) {
                : fault == Fault::Incomplete ? MTLCommandBufferStatusScheduled
                : MTLCommandBufferStatusCompleted;
     cmd.reportError = fault == Fault::Error;  // Completed status with a non-nil error.
+}
+
+// The original 2048-row projection and split choices must survive even if
+// only 128, 256 or 384 rows are sent to this fake Metal command encoder.
+void check_short_tiled_prefill() {
+    MgFakeSubmission* cmd = [MgFakeSubmission new];
+    set_fault(cmd, Fault::None);
+    MuseGlimmerModel model;
+    configure(model,cmd,true);
+    model.cfg = ink::MuseGlimmerConfig{};
+    model.cfg.vocab_size = 128;
+    model.num_snapshots = 0;
+    model.max_batch_tokens = 2048;
+    model.max_seq_len = 16384;
+    auto* p = MgTestAccess::impl(model);
+    p->gpu_name = "Apple M3 Ultra";
+    p->opt_profile_effective = ink::MgOptProfile::M3Ultra;
+    p->int4_psos_ready = p->metal4_lib = true;
+    p->prefill_gemm_mode = p->attn_split_kv_mode = p->gqa_attn_mode = -1;
+    p->kv_only_prefill_mode = 3;
+    auto b = (id<MTLBuffer>)cmd;
+    auto s = (id<MTLComputePipelineState>)cmd;
+    p->p_k_kv_write = p->p_qk_gqa = p->p_attn_gqa_devq64 = p->p_attn_gqa_reduce = s;
+    p->p_bf16_gemm128_sg8 = p->p_bf16_gemm64_sg8 = p->p_bf16_gemm32_sg4 = s;
+    p->p_bf16_qkvg128_sg8 = p->p_bf16_qkvg64_sg8 = p->p_bf16_qkvg32_sg4 = s;
+    p->p_bf16_swiglu_ep128_sg8 = p->p_bf16_swiglu_ep64_sg8 = p->p_bf16_swiglu_ep32_sg4 = s;
+    auto& bank = p->int4_psos;
+    bank.p_qkvg32 = bank.p_qkvg64 = bank.p_gate_up32 = bank.p_gate_up64 = s;
+    bank.p_gemm32 = bank.p_gemm64 = bank.p_dequant_bf16 = bank.p_dequant_qkvg = s;
+    p->d_attn_part_ml = p->d_attn_part_o = p->d_q_gqa = p->d_logits_f32 = p->d_w_deq = b;
+    p->d_w_deq_cap = b.length;
+    auto weight = [&](auto& w, uint32_t n, uint32_t k) {
+        w.is_int4 = true; w.fp4 = w.sc = b; w.N = n; w.K = k;
+    };
+    p->layers.resize(52);
+    for (size_t i=0;i<52;++i) {
+        auto& l=p->layers[i];
+        l.is_sliding = i%4!=3;
+        l.kv_cap = l.is_sliding ? model.cfg.sliding_kv_cap_for(model.max_seq_len,2048) : model.max_seq_len;
+        l.slot_stride = l.kv_cap*256u;
+        l.k_cache = l.v_cache = b;
+        weight(l.q_proj,4096,6656); weight(l.k_proj,256,6656); weight(l.v_proj,256,6656);
+        weight(l.gate_proj,4096,6656); weight(l.o_proj,6656,4096);
+        weight(l.mlp_gate_proj,19968,6656); weight(l.mlp_up_proj,19968,6656);
+        weight(l.mlp_down_proj,6656,19968);
+    }
+    p->df2_hidden = 6656; p->df2_head_dim = 128; p->df2_kv_heads = 8;
+    p->df2_window = p->df2_aux_stride = 2048; p->df2_kv_cap = 8192;
+    p->df2_num_layers = 1; p->df2_layers.resize(1);
+    p->df2_k_cache = p->df2_v_cache = {b};
+    p->p_df2_concat_taps = p->p_df2_rmsnorm = s;
+    weight(p->df2_fc,6656,6656);
+    weight(p->df2_layers[0].k_proj,1024,6656); weight(p->df2_layers[0].v_proj,1024,6656);
+    const auto supported = [&] { return model.supports_short_tiled_prefill_reuse(); };
+    CHECK(supported());
+    auto deny = [&](auto& field, auto bad) {
+        auto good=field;
+        field=bad;
+        CHECK(!supported());
+        field=good;
+    };
+    deny(model.max_slots,2); deny(model.max_batch_tokens,1024); deny(model.num_snapshots,1);
+    deny(model.profile_stages,true); deny(model.spec_ngram,true);
+    deny(p->layers[3].q_proj.N,2048u); deny(p->df2_layers[0].v_proj.is_int4,false);
+    deny(p->df2_fc.K,128u); deny(p->attn_split_kv_mode,4);
+    deny(p->p_bf16_gemm128_sg8,nil); deny(p->p_attn_gqa_devq64,nil);
+    deny(p->int4_psos.p_dequant_qkvg,nil); deny(p->int4_psos.p_dequant_bf16,nil);
+    auto reject = [&](auto fn) {
+        bool caught = false;
+        try { fn(); } catch (const std::logic_error&) { caught=true; }
+        CHECK(caught);
+    };
+    for (auto [base,pos,rows,slot] : std::vector<std::array<int,4>>{
+            {-2048,-128,128,0},{1,1921,128,0},{0,1920,128,1},{0,1920,127,0},
+            {0,2048,0,0},{0,1536,512,0},{0,1919,128,0},{16384,18304,128,0}}) {
+        reject([&]{ (void)model.short_tiled_prefill_scope(base,pos,rows,slot); });
+    }
+    std::array<int32_t,2048> ids{};
+    auto reset = [&] { p->reset_trace(); p->trace_dispatch=true; p->trace_printed=true; };
+    for (int rows:{128,256,384}) {
+        const int pos=8192-rows;
+        for (int mode:{0,1,2}) {
+            reset();
+            p->df2_fusion_enabled = (mode!=2);
+            {
+                MuseGlimmerModel::ShortTiledPrefillScope guard;
+                guard=model.short_tiled_prefill_scope(6144,pos,rows,0);
+                auto hold=std::move(guard);
+                reject([&]{ (void)model.short_tiled_prefill_scope(6144,pos,rows,0); });
+                reject([&]{ model.forward_kv_only(ids.data(),rows-1,pos); });
+                reject([&]{ model.commit_dspark_context(rows,pos); });
+                if (!mode) model.forward_kv_only(ids.data(),rows,pos);
+                else if (mode==1) (void)model.forward_and_greedy(ids.data(),rows,pos);
+                else {
+                    std::vector<float> logits;
+                    model.forward_logits(ids.data(),rows,pos,logits);
+                    CHECK(logits.size()==128);
+                }
+                const uint64_t layers=mode ? 52:51;
+                CHECK(p->qkvg_deq_sg8_calls==layers && p->gate_up_deq_sg8_calls==layers);
+                CHECK(!p->attn_gqa_splitkv_calls && p->attn_gqa_devq64_calls==layers);
+                CHECK(p->dequant_ffn_calls==3*layers && p->dequant_other_calls==layers+(mode?0:2));
+                CHECK(p->last_layer_kv_proj_chunks==uint64_t(!mode));
+                reject([&]{ model.forward_kv_only(ids.data(),rows,pos); });
+                reject([&]{ model.commit_dspark_context(rows-1,pos); });
+                model.commit_dspark_context(rows,pos);
+                CHECK(model.has_pending_dspark_commit()==(mode!=2));
+                reject([&]{ model.commit_dspark_context(rows,pos); });
+            }
+            CHECK(!p->short_tile.rows);
+            model.flush_pending_dspark_commit();
+            CHECK(!model.has_pending_dspark_commit() && p->dequant_other_calls==uint64_t(mode ? 55:56));
+        }
+        reset();
+        // An ordinary short prefill is deliberately left on its native plan.
+        model.forward_kv_only(ids.data(),rows,pos);
+        CHECK(p->qkvg_mpp32_calls+p->qkvg_mpp64_calls==51);
+        CHECK(!p->qkvg_deq_sg8_calls && !p->gate_up_deq_sg8_calls);
+        if (rows<=256) CHECK(p->attn_gqa_splitkv_calls==51);
+    }
+    set_fault(cmd,Fault::Failed);
+    bool threw=false;
+    try {
+        auto guard=model.short_tiled_prefill_scope(0,1920,128,0);
+        model.forward_kv_only(ids.data(),128,1920);
+    } catch (const std::runtime_error&) { threw=true; }
+    CHECK(threw && !p->short_tile.rows && !model.has_pending_dspark_commit());
+    set_fault(cmd,Fault::None);
+    p->df2_loaded=false;
+    CHECK(supported());
 }
 
 void exercise(Route route, Fault fault) {
@@ -412,6 +545,7 @@ int main() {
             }
         }
         check_dispatch_lengths();
+        check_short_tiled_prefill();
         check_three_row_dispatch();
         for (Route route : {Route::Eager, Route::Flush, Route::Forward, Route::Verify, Route::Draft,
                             Route::Chained, Route::Save, Route::Restore, Route::Reset}) {

@@ -17465,6 +17465,24 @@ int main(int argc, char** argv) {
         EXPECT_EQ(mg_tiled_prefill_hit(2559, 2048, 2560, 2560), 2048);
         EXPECT_EQ(mg_tiled_prefill_hit(2560, 2048, 2561, 2561), 2176);
         EXPECT_EQ(mg_tiled_prefill_hit(2175, 2048, 2561, 2561), 2048);
+        // End edits can leave one, two or three 128-row panels. The
+        // shorter route is only valid inside an original full 2048 call.
+        for (int n : {128, 256, 384}) {
+            const int hit = 4096 - n;
+            for (int end : {4096, 4097}) {
+                EXPECT_EQ(mg_tiled_prefill_hit(hit + 127, 2048, end, end, true), hit);
+                EXPECT_TRUE(mg_short_tile_resume(2048, hit, hit, n, end));
+                EXPECT_TRUE(mg_tiled_complete_step(2048, hit, hit, n, end, true));
+                EXPECT_TRUE(!mg_tiled_complete_step(2048, hit, hit, n, end));
+                EXPECT_TRUE(!mg_short_tile_resume(2048, hit, hit, n - 1, end));
+                EXPECT_TRUE(!mg_short_tile_resume(2048, hit - 128, hit, n, end));
+                EXPECT_TRUE(!mg_short_tile_resume(2048, hit, hit, n, 4095));
+            }
+        }
+        EXPECT_EQ(mg_tiled_prefill_hit(4094, 2048, 4095, 4095, true), 3584);
+        EXPECT_EQ(mg_tiled_prefill_hit(4095, 2048, 4096, 4097, true), 2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(4095, 2048, 4097, 4096, true), 2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(4096, 2048, 4096, 4096, true), 3968);
 
         // Every final shape, both sides of each 128-row boundary. The
         // trailing MPP panel and the next query tile keep their positions.
@@ -17502,11 +17520,26 @@ int main(int argc, char** argv) {
         EXPECT_EQ(mg_checked_prefill_hit(9728, true, [](int) { return true; }), 9728);
     });
 #if defined(WARPGRID_METAL) && !defined(_WIN32)
-    static const auto check_replay_worker = [](const char* mode, bool tiles) {
+    static const auto check_replay_worker = [](const char* mode, bool tiles,
+                                               bool request_short = false, bool short_supported = false) {
         struct ReplayModel : cov::ScriptedModel {
             bool spec_ngram = false;
             bool tile_support = false;
             bool supports_tiled_prefill_reuse() const { return tile_support; }
+            bool short_support = false, in_scope = false;
+            std::atomic<int> entered{0}, projected{0}, committed{0};
+            bool supports_short_tiled_prefill_reuse() const { return short_support; }
+            struct Guard {
+                ReplayModel* owner = nullptr;
+                ~Guard() { if (owner) owner->in_scope = false; }
+            };
+            Guard short_tiled_prefill_scope(int base, int pos, int rows, int slot) {
+                if (in_scope || !short_support || base != 2048 || rows != 128 || pos != 3968 || slot)
+                    throw std::runtime_error("unexpected replay scope");
+                in_scope = true;
+                ++entered;
+                return Guard{this};
+            }
             int32_t token = 0, sampled = 0;
             std::atomic<int> forwards{0}, commits{0}, flushes{0}, samples{0};
             std::atomic<int> decode_input{-1}, decode_pos{-1};
@@ -17520,18 +17553,23 @@ int main(int argc, char** argv) {
             void set_slot_block_table(int, const int32_t*, int) {}
             void reset_cache(int = 0) {}
             const float* last_prefill_logits() const { return prefill_logits.data(); }
-            void commit_dspark_context(int, int, int = 0, int = 0) { ++commits; }
+            void commit_dspark_context(int, int, int = 0, int = 0) {
+                ++commits;
+                if (in_scope) ++committed;
+            }
             void flush_pending_dspark_commit() {
                 ++flushes;
                 if (fail_flush) throw std::runtime_error("scripted DF2 replay flush failure");
             }
             int32_t forward_and_greedy(const int32_t*, int, int, int = 0) {
                 ++forwards;
+                if (in_scope) ++projected;
                 one_hot(token, prefill_logits.data());
                 return token;
             }
             void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int = 0) {
                 ++samples;
+                if (in_scope) ++projected;
                 one_hot(sampled, prefill_logits.data());
                 logits = prefill_logits;
             }
@@ -17548,6 +17586,7 @@ int main(int argc, char** argv) {
         tok->chat_template = ink::Tokenizer::ChatTemplate::MuseGlimmer;
         auto* m = new ReplayModel;
         m->tile_support = tiles;
+        m->short_support = short_supported;
         m->cfg = fx.model->cfg;
         m->cfg.sliding_window_size = 2048;
         m->prefill_logits.resize((size_t)m->cfg.vocab_size);
@@ -17565,6 +17604,11 @@ int main(int argc, char** argv) {
         const bool had_value = previous != nullptr;
         const std::string saved = previous ? previous : "";
         ::setenv(key, mode, 1);
+        const char* short_key = "WARPGRID_MG_SHORT_TILED_PREFILL";
+        const char* old_short = std::getenv(short_key);
+        const bool had_short = old_short != nullptr;
+        const std::string saved_short = old_short ? old_short : "";
+        ::setenv(short_key, request_short ? "1" : "0", 1);
         const int port = cov::start_server<ReplayModel>([&](int p) {
             return new ink::OpenAIServer<ReplayModel>(*m, *tok, "cov", p);
         });
@@ -17574,6 +17618,8 @@ int main(int argc, char** argv) {
         const std::string greedy = R"("max_tokens":1,"temperature":0)";
         // The worker reads the policy once, before processing its first request.
         auto calibrate = request(cov::chat_body("a", greedy));
+        if (had_short) ::setenv(short_key, saved_short.c_str(), 1);
+        else ::unsetenv(short_key);
         if (had_value) ::setenv(key, saved.c_str(), 1);
         else ::unsetenv(key);
         EXPECT_TRUE(port > 0);
@@ -17620,7 +17666,8 @@ int main(int argc, char** argv) {
         run(json::dump(extended), 2048);
         run(body, 2048);
         run(body, 4096);
-        const int edit_hit = tiles ? 3584 : 2048;
+        const bool short_active = tiles && request_short && short_supported;
+        const int edit_hit = short_active ? 3968 : tiles ? 3584 : 2048;
         auto edited = text;
         edited.back() = 'c';
         const auto edit_body = cov::chat_body(edited, greedy);
@@ -17638,6 +17685,9 @@ int main(int argc, char** argv) {
         EXPECT_EQ(m->samples.load(), 1);
         run(body, edit_hit);
         EXPECT_EQ(finish, "length");
+        EXPECT_EQ(m->entered.load(), short_active ? 4 : 0);
+        EXPECT_EQ(m->projected.load(), m->entered.load());
+        EXPECT_EQ(m->committed.load(), m->entered.load());
 
         // A replay has no forward call to drain a deferred assistant write.
         m->fail_flush = true;
@@ -17650,6 +17700,11 @@ int main(int argc, char** argv) {
     run_test("muse_glimmer_metal_greedy_replay_worker", []() { check_replay_worker("exact", false); });
     run_test("muse_glimmer_metal_greedy_replay_worker_tiles", []() { check_replay_worker("exact+tiled", true); });
     run_test("muse_glimmer_metal_greedy_replay_worker_fallback", []() { check_replay_worker("exact+tiled", false); });
+    run_test("muse_glimmer_metal_greedy_replay_worker_short", []() {
+        check_replay_worker("exact+tiled", true, true, true);
+        check_replay_worker("exact+tiled", true, true, false);
+        check_replay_worker("exact+tiled", true, false, true);
+    });
 #endif
     run_test("muse_glimmer_metal_inplace_prefix_cache_contract", []() {
 #if defined(WARPGRID_METAL)

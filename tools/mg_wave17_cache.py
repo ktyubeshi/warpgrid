@@ -387,6 +387,10 @@ class Geometry:
     aligned_chunk: int = 0
     tiled: bool = False
     exact: bool = False
+    short_tiles: bool = False
+
+    def tile_floor(self, rows):
+        return 128 if self.short_tiles and rows == 2048 else 385
 
 
 def verify_tile(geo, slots, previous, current, candidate, hit):
@@ -397,8 +401,9 @@ def verify_tile(geo, slots, previous, current, candidate, hit):
     start = min(previous - 1, candidate) // 2048 * 2048
     stop = min(current, start + 2048)
     old_stop = min(previous, start + 2048)
+    floor = geo.tile_floor(stop - start)
     if (stop != old_stop or (current == stop) != (previous == old_stop) or stop < 2048 or
-            hit <= start or hit % 128 or stop - hit < 385 or hit + 128 <= min(candidate, stop - 385)):
+            hit <= start or hit % 128 or stop - hit < floor or hit + 128 <= min(candidate, stop - floor)):
         raise ValueError("reuse crosses an incompatible prefill tile")
 
 
@@ -751,6 +756,8 @@ def main(argv=None):
         del flags["tiled"]
     if not geo.exact:
         del flags["exact"]
+    if not geo.short_tiles:
+        del flags["short_tiles"]
     if args.split_cold or args.numeric_logits:
         flags.update(split_cold=args.split_cold, numeric_logits=args.numeric_logits,
                      requested_prefill_cut=args.prefill_cut)

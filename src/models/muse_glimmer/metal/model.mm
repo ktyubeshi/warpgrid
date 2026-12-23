@@ -869,12 +869,21 @@ struct MuseGlimmerModel::Impl {
         uint32_t num_splits = 1u;
         uint32_t split_stride = 0u;
     };
+    struct ShortTile {
+        int pos = 0, rows = 0;
+        bool forwarded = false, committed = false;
+        void validate(int start, int count, int slot) const {
+            if (rows && (slot || pos != start || count != rows || forwarded))
+                throw std::logic_error("mismatched MuseGlimmer short tile");
+        }
+    } short_tile;
     struct PendingDf2Commit {
         bool valid = false;
         int count = 0;
         int start_pos = 0;
         int slot_id = 0;
         int aux_tok_offset = 0;
+        bool short_tile = false;  // Descriptor can outlive the public RAII scope.
     } pending_df2_commit;
     MgOptProfile opt_profile_req = MgOptProfile::Auto;
     MgOptProfile opt_profile_effective = MgOptProfile::Legacy;
@@ -2647,7 +2656,8 @@ struct MuseGlimmerModel::Impl {
                        LinearCaller caller = LinearCaller::Other,
                        id<MTLBuffer> resident_bf16 = nil,
                        DeferredSplitK* defer_out = nullptr,
-                       TimedStage* timer = nullptr, bool verify_rows = false) {
+                       TimedStage* timer = nullptr, bool verify_rows = false, bool resumed = false) {
+        const uint32_t plan_rows = resumed ? kMgReuseChunk : M;
         if (defer_out) *defer_out = {};
         const bool i4 = W.is_int4;
         const bool k_ok_q = !i4 || ((W.K & 255u) == 0u);
@@ -2828,7 +2838,7 @@ struct MuseGlimmerModel::Impl {
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 }
             }
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && plan_rows >= kPrefillMpp32Min && plan_rows <= kPrefillMpp32Max &&
                    W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && k_ok_q && l_gemm32 != nil) {
             if (M <= kPrefillMpp32SplitkMax && W.K >= 16384u && W.N <= 8192u &&
                 (((size_t)M * (size_t)W.N) & 3u) == 0u &&
@@ -2864,8 +2874,8 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 31u) / 32u, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max &&
-                   (M <= kPrefillMpp64Max || (w9_direct && i4 && M <= 2048u && !resident_bf16_active)) &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && plan_rows > kPrefillMpp32Max &&
+                   (plan_rows <= kPrefillMpp64Max || (w9_direct && i4 && M <= 2048u && !resident_bf16_active)) &&
                    W.N > 0u && W.K > 0u && (W.K & 63u) == 0u && k_ok_q && l_gemm64 != nil) {
             if (M > kPrefillMpp64Max) ++w9_direct_calls;
             record_pso_dispatch(l_gemm64, caller);
@@ -2878,7 +2888,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake((W.N + 63u) / 64u, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && plan_rows >= kPrefillDeqMin &&
                    W.N > 0u && W.K > 0u && (W.K & 15u) == 0u && k_ok_q && has_e5_bf16_gemm(i4)) {
             const size_t need_bytes = (size_t)W.N * (size_t)W.K * 2u;
             if (resident_bf16_active &&
@@ -3005,7 +3015,8 @@ struct MuseGlimmerModel::Impl {
 
     void encode_qkvg(id<MTLComputeCommandEncoder> enc, uint32_t M,
                      const MetalLayerWeights& lw, uint32_t Qdim, uint32_t KVdim, uint32_t D,
-                     TimedStage* timer = nullptr, bool verify_rows = false) {
+                     TimedStage* timer = nullptr, bool verify_rows = false, bool resumed = false) {
+        const uint32_t plan_rows = resumed ? kMgReuseChunk : M;
         const bool i4 = lw.q_proj.is_int4;
         const bool same_fmt = (lw.k_proj.is_int4 == i4 && lw.v_proj.is_int4 == i4 && lw.gate_proj.is_int4 == i4);
         const bool k_ok_q = same_fmt && (!i4 || ((D & 255u) == 0u));
@@ -3151,7 +3162,7 @@ struct MuseGlimmerModel::Impl {
                     encode_red(d_gate, M * Qdim, stq, off_g);
                 }
             }
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && plan_rows >= kPrefillMpp32Min && plan_rows <= kPrefillMpp32Max &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && l_qkvg32 != nil) {
             record_pso_dispatch(l_qkvg32, LinearCaller::Other);
             if (trace_dispatch) qkvg_mpp32_calls++;
@@ -3178,8 +3189,8 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&qp length:sizeof(qp) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(tgx, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max &&
-                   (M <= kPrefillMpp64Max || (w9_direct && i4 && M <= 2048u && !resident_bf16_active)) &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && plan_rows > kPrefillMpp32Max &&
+                   (plan_rows <= kPrefillMpp64Max || (w9_direct && i4 && M <= 2048u && !resident_bf16_active)) &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 63u) == 0u && l_qkvg64 != nil) {
             if (M > kPrefillMpp64Max) ++w9_direct_calls;
             record_pso_dispatch(l_qkvg64, LinearCaller::Other);
@@ -3207,7 +3218,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&qp length:sizeof(qp) atIndex:13];
             [enc dispatchThreadgroups:MTLSizeMake(tgx, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && plan_rows >= kPrefillDeqMin &&
                    D > 0u && Qdim > 0u && KVdim > 0u && (D & 15u) == 0u && has_e5_bf16_qkvg(i4)) {
             const uint64_t total_n = (uint64_t)Qdim + (uint64_t)KVdim + (uint64_t)KVdim + (uint64_t)Qdim;
             const size_t qkvg_bytes = (size_t)(total_n * (uint64_t)D * 2ull);
@@ -3313,7 +3324,8 @@ struct MuseGlimmerModel::Impl {
 
     void encode_gate_up(id<MTLComputeCommandEncoder> enc, uint32_t M,
                         const MetalLayerWeights& lw, uint32_t I, uint32_t D,
-                       TimedStage* timer = nullptr) {
+                        TimedStage* timer = nullptr, bool resumed = false) {
+        const uint32_t plan_rows = resumed ? kMgReuseChunk : M;
         const bool i4 = lw.mlp_gate_proj.is_int4;
         const bool k_ok_q = (lw.mlp_up_proj.is_int4 == i4) && (!i4 || ((D & 255u) == 0u));
         if (!k_ok_q) {
@@ -3388,7 +3400,7 @@ struct MuseGlimmerModel::Impl {
                                          d_mlp_act, I, D, false,
                                          lw.gate_up_pair_packed, lw.gate_up_pair_layout)) {
             return;
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillMpp32Min && M <= kPrefillMpp32Max &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && plan_rows >= kPrefillMpp32Min && plan_rows <= kPrefillMpp32Max &&
                    I > 0u && D > 0u && (D & 63u) == 0u && l_gate_up32 != nil) {
             record_pso_dispatch(l_gate_up32, LinearCaller::Other);
             if (trace_dispatch) gate_up_mpp32_calls++;
@@ -3403,8 +3415,8 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 63u) / 64u, (M + 31u) / 32u, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M > kPrefillMpp32Max &&
-                   (M <= kPrefillMpp64Max || (w9_direct && i4 && M <= 2048u && !resident_bf16_active)) &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && plan_rows > kPrefillMpp32Max &&
+                   (plan_rows <= kPrefillMpp64Max || (w9_direct && i4 && M <= 2048u && !resident_bf16_active)) &&
                    I > 0u && D > 0u && (D & 63u) == 0u && l_gate_up64 != nil) {
             if (M > kPrefillMpp64Max) ++w9_direct_calls;
             record_pso_dispatch(l_gate_up64, LinearCaller::Other);
@@ -3420,7 +3432,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBytes:&gup length:sizeof(gup) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((I + 63u) / 64u, (M + 63u) / 64u, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        } else if (prefill_gemm_mode != 0 && metal4_lib && M >= kPrefillDeqMin &&
+        } else if (prefill_gemm_mode != 0 && metal4_lib && plan_rows >= kPrefillDeqMin &&
                    I > 0u && D > 0u && (D & 15u) == 0u && has_e5_bf16_swiglu_ep(i4)) {
             const size_t need_bytes = (size_t)I * (size_t)D * 2u;
             if (resident_bf16_active && lw.ffn_bf16_ready() &&
@@ -3897,9 +3909,15 @@ struct MuseGlimmerModel::Impl {
 
     void encode_single_slot_attn(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights& lw,
                                  const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
-                                 uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD) {
+                                 uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD, bool resumed = false) {
         const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
-        const MgAttnPlan plan = make_attn_plan(lw, cfg, T, start_pos, Hq, Hkv, HD, gqa_attn_mode);
+        // Resolve the cold split and kernel choice. QK, the grouped Q stride,
+        // the absolute position and all data writes still cover only T rows.
+        const uint32_t original = resumed ? kMgReuseChunk : T;
+        const auto plan = make_attn_plan(lw, cfg, original, start_pos - (original - T),
+                                         Hq, Hkv, HD, gqa_attn_mode);
+        if (resumed && !mg_tiled_attention(plan))
+            throw std::logic_error("short tile requires unsplit DevQ64");
         const uint32_t sp = plan.splits_actual;
         const uint32_t G = (Hkv > 0u && Hq >= Hkv && (Hq % Hkv) == 0u) ? (Hq / Hkv) : 1u;
 
@@ -4319,7 +4337,7 @@ struct MuseGlimmerModel::Impl {
     void encode_last_layer_kv_stop(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights& lw,
                                    const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                    uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD,
-                                   uint32_t Qdim, uint32_t KVdim, uint32_t D) {
+                                   uint32_t Qdim, uint32_t KVdim, uint32_t D, bool resumed = false) {
         MgQkRopeParams qkp{
             T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
             lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
@@ -4327,8 +4345,8 @@ struct MuseGlimmerModel::Impl {
         const bool use_kv_proj = (kv_only_prefill_mode >= 3 && p_k_kv_write != nil &&
                                   (Qdim & 63u) == 0u && (KVdim & 63u) == 0u);
         if (use_kv_proj) {
-            encode_linear(enc, T, d_norm, lw.k_proj, d_k, LinearCaller::Other);
-            encode_linear(enc, T, d_norm, lw.v_proj, d_v, LinearCaller::Other);
+            encode_linear(enc, T, d_norm, lw.k_proj, d_k, LinearCaller::Other, nil, nullptr, nullptr, false, resumed);
+            encode_linear(enc, T, d_norm, lw.v_proj, d_v, LinearCaller::Other, nil, nullptr, nullptr, false, resumed);
             [enc setComputePipelineState:p_k_kv_write];
             [enc setBuffer:d_k offset:0 atIndex:0];
             [enc setBuffer:d_v offset:0 atIndex:1];
@@ -4341,7 +4359,7 @@ struct MuseGlimmerModel::Impl {
                 last_layer_kv_proj_chunks++;
             }
         } else {
-            encode_qkvg(enc, T, lw, Qdim, KVdim, D);
+            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, false, resumed);
             [enc setComputePipelineState:p_qk];
             [enc setBuffer:d_q offset:0 atIndex:0];
             [enc setBuffer:d_k offset:0 atIndex:1];
@@ -4542,6 +4560,8 @@ struct MuseGlimmerModel::Impl {
         if (!df2_loaded || !b_aux_taps || pc.count <= 0)
             throw std::runtime_error("Metal DF2 commit missing taps or rows");
         const uint32_t T = (uint32_t)pc.count;
+        if (pc.short_tile && trace_dispatch)
+            fprintf(stderr, "[mg-short-tile-df2] pos=%d rows=%u\n", pc.start_pos, T);
         const uint32_t D = (uint32_t)df2_hidden;
         const uint32_t n_taps = (uint32_t)df2_target_layer_ids.size();
         const uint32_t kv_dim = (uint32_t)(df2_kv_heads * df2_head_dim);
@@ -4556,7 +4576,7 @@ struct MuseGlimmerModel::Impl {
         [enc setBytes:&cp length:sizeof(cp) atIndex:2];
         [enc dispatchThreads:MTLSizeMake(n_taps * D, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        encode_linear(enc, T, df2_ctx_cat, df2_fc, df2_ctx_fc, LinearCaller::Df2Ctx);
+        encode_linear(enc, T, df2_ctx_cat, df2_fc, df2_ctx_fc, LinearCaller::Df2Ctx, nil, nullptr, nullptr, false, pc.short_tile);
 
         Df2RmsParams rp{T, D, df2_eps};
         [enc setComputePipelineState:p_df2_rmsnorm];
@@ -4574,8 +4594,8 @@ struct MuseGlimmerModel::Impl {
             if (!try_encode_df2_qkv_or_kv(enc, T, df2_ctx_norm,
                                           w_none, dlw.k_proj, dlw.v_proj,
                                           nil, df2_ctx_k, df2_ctx_v, D)) {
-                encode_linear(enc, T, df2_ctx_norm, dlw.k_proj, df2_ctx_k, LinearCaller::Df2Ctx);
-                encode_linear(enc, T, df2_ctx_norm, dlw.v_proj, df2_ctx_v, LinearCaller::Df2Ctx);
+                encode_linear(enc, T, df2_ctx_norm, dlw.k_proj, df2_ctx_k, LinearCaller::Df2Ctx, nil, nullptr, nullptr, false, pc.short_tile);
+                encode_linear(enc, T, df2_ctx_norm, dlw.v_proj, df2_ctx_v, LinearCaller::Df2Ctx, nil, nullptr, nullptr, false, pc.short_tile);
             }
 
             if (use_fused_k_ring) {
@@ -4939,7 +4959,7 @@ struct MuseGlimmerModel::Impl {
                                         const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                         uint32_t slot_id, MgOutputNeed need,
                                         uint32_t aux_row_offset = 0u,
-                                        int first_layer = 0, int layer_end = -1) {
+                                        int first_layer = 0, int layer_end = -1, bool resumed = false) {
         if (layer_end < 0) layer_end = cfg.num_hidden_layers;
         const bool all_logits = (need == MgOutputNeed::AllLogits || need == MgOutputNeed::AllGreedy);
         const bool want_output = (need != MgOutputNeed::KvOnly);
@@ -4979,20 +4999,20 @@ struct MuseGlimmerModel::Impl {
             const auto& lw = layers[(size_t)l];
             if (l + 1 == cfg.num_hidden_layers && !want_output &&
                 kv_only_prefill_mode >= 2 && !final_layer_tapped_by_df2(cfg)) {
-                encode_last_layer_kv_stop(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, Qdim, KVdim, D);
+                encode_last_layer_kv_stop(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, Qdim, KVdim, D, resumed);
                 break;
             }
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "norm", d_norm, D);
 #endif
-            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, all_logits);
+            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, all_logits, resumed);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "q", d_q, Qdim);
             parity_capture(enc, l, "k", d_k, KVdim);
             parity_capture(enc, l, "v", d_v, KVdim);
             parity_capture(enc, l, "gate", d_gate, Qdim);
 #endif
-            encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
+            encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, resumed);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "attention", d_attn_out, Qdim);
 #ifdef WARPGRID_MG_O_REPLAY
@@ -5000,7 +5020,7 @@ struct MuseGlimmerModel::Impl {
 #endif
 #endif
             DeferredSplitK def_o;
-            encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o, nullptr, all_logits);
+            encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o, nullptr, all_logits, resumed);
 #ifdef WARPGRID_MG_O_REPLAY
             if (def_o.deferred) throw std::runtime_error("O observation requires materialized BF16");
             parity_capture(enc, l, "o", d_sub_out, D);
@@ -5013,13 +5033,13 @@ struct MuseGlimmerModel::Impl {
             parity_capture(enc, l, "post_attention", d_hidden, D);
             parity_capture(enc, l, "mlp_input", d_norm, D);
 #endif
-            encode_gate_up(enc, T, lw, I, D);
+            encode_gate_up(enc, T, lw, I, D, nullptr, resumed);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "swiglu", d_mlp_act, I);
 #endif
             DeferredSplitK def_d;
             encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out,
-                          LinearCaller::TargetMlpDn, lw.mlp_down_bf16, &def_d, nullptr, all_logits);
+                          LinearCaller::TargetMlpDn, lw.mlp_down_bf16, &def_d, nullptr, all_logits, resumed);
 
             int tap_matches = 0;
             size_t single_tap_off = 0u;
@@ -5149,13 +5169,25 @@ struct MuseGlimmerModel::Impl {
         const uint32_t KVdim = Hkv * HD;
         const uint32_t V = (uint32_t)cfg.vocab_size;
 
+        const bool resumed = short_tile.rows != 0;
+        if (resumed) {
+            short_tile.validate(int(start_pos), int(T), int(slot_id));
+            if (all_logits || do_prof || aux_row_offset)
+                throw std::logic_error("invalid MuseGlimmer short tile route");
+        }
         if (!do_prof) {
             const int limit = !all_logits && T >= 16 ? prefill_layers_per_command : 0;
             submit_forward_layers(cfg.num_hidden_layers, limit, T, start_pos,
                 [&](id<MTLComputeCommandEncoder> enc, int first, int end) {
                     encode_forward_single_slot_enc(enc, cfg, T, start_pos, slot_id, need, aux_row_offset,
-                                                   first, end);
+                                                   first, end, resumed);
                 });
+            if (resumed) {
+                short_tile.forwarded = true;
+                if (trace_dispatch)
+                    fprintf(stderr, "[mg-short-tile] pos=%u rows=%u need=%s\n",
+                            start_pos, T, mg_output_need_name(need));
+            }
             return;
         }
         flush_pending_df2_commit();
@@ -7085,6 +7117,77 @@ bool MuseGlimmerModel::supports_tiled_prefill_reuse() const {
     return mg_tiled_reuse_supported(cfg, route, max_batch_tokens, max_slots, num_snapshots);
 }
 
+bool MuseGlimmerModel::supports_short_tiled_prefill_reuse() const {
+    if (!supports_tiled_prefill_reuse() || max_seq_len < kMgReuseChunk) return false;
+    const auto& p = *impl_;
+    // All physical rows are whole 128-row tiles. The projected weight formats,
+    // dimensions, and original attention route must agree with a cold call.
+    const auto ready = [](id<MTLComputePipelineState> ps, NSUInteger threads) {
+        return ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= threads;
+    };
+    if (!ready(p.p_qk_gqa, 32) || !ready(p.p_k_kv_write, 32) || !ready(p.p_attn_gqa_devq64, 256) ||
+        !ready(p.p_bf16_gemm128_sg8, 256) || !ready(p.p_bf16_swiglu_ep128_sg8, 256) ||
+        !ready(p.p_bf16_qkvg128_sg8, 256) || !ready(p.int4_psos.p_dequant_bf16, 256) ||
+        !ready(p.int4_psos.p_dequant_qkvg, 256) ||
+        (p.int4_psos.p_dequant_flat && !ready(p.int4_psos.p_dequant_flat, 256))) return false;
+    const auto packed = [](const MetalNvfp4Weight& w, uint32_t n, uint32_t k) {
+        return w.is_int4 && w.N == n && w.K == k && n && k && !(k & 255u) &&
+               w.fp4.length >= size_t(n)*k/2 && w.sc.length >= size_t(n)*k/64;
+    };
+    constexpr uint32_t d = 6656, i = 19968, q = 4096, kv = 256;
+    const auto sw_cap = uint32_t(cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens));
+    for (const auto& l : p.layers) {
+        const auto stride = uint64_t(l.kv_cap)*kv;
+        if (l.kv_cap != (l.is_sliding ? sw_cap : uint32_t(max_seq_len)) || l.slot_stride != stride ||
+            l.k_cache.length < stride*2 || l.v_cache.length < stride*2 ||
+            !packed(l.q_proj,q,d) || !packed(l.k_proj,kv,d) || !packed(l.v_proj,kv,d) ||
+            !packed(l.gate_proj,q,d) || !packed(l.o_proj,d,q) ||
+            !packed(l.mlp_gate_proj,i,d) || !packed(l.mlp_up_proj,i,d) ||
+            !packed(l.mlp_down_proj,d,i)) return false;
+    }
+    if (!p.df2_loaded) return true;
+    const auto taps = p.df2_target_layer_ids.size();
+    if (!taps || taps > p.layers.size() || p.df2_hidden != d || p.df2_head_dim != 128 ||
+        p.df2_kv_heads <= 0 || p.df2_kv_heads > 32 || !packed(p.df2_fc,d,uint32_t(taps)*d) ||
+        !p.p_df2_concat_taps || !p.p_df2_rmsnorm ||
+        p.b_aux_taps.length < taps * size_t(p.df2_aux_stride) * d * 2) return false;
+    const uint32_t dk = uint32_t(p.df2_kv_heads)*128u;
+    for (int id : p.df2_target_layer_ids) if (id < 1 || id > int(p.layers.size())) return false;
+    for (const auto& l : p.df2_layers)
+        if (!packed(l.k_proj,dk,d) || !packed(l.v_proj,dk,d)) return false;
+    return true;
+}
+
+void MuseGlimmerModel::ShortTiledPrefillScope::release() noexcept {
+    if (model_) model_->impl_->short_tile = {};
+    model_ = nullptr;
+}
+MuseGlimmerModel::ShortTiledPrefillScope::~ShortTiledPrefillScope() noexcept { release(); }
+MuseGlimmerModel::ShortTiledPrefillScope::ShortTiledPrefillScope(ShortTiledPrefillScope&& from) noexcept
+    : model_(from.model_) { from.model_ = nullptr; }
+MuseGlimmerModel::ShortTiledPrefillScope&
+MuseGlimmerModel::ShortTiledPrefillScope::operator=(ShortTiledPrefillScope&& from) noexcept {
+    if (this != &from) {
+        release();
+        model_ = from.model_;
+        from.model_ = nullptr;
+    }
+    return *this;
+}
+
+MuseGlimmerModel::ShortTiledPrefillScope
+MuseGlimmerModel::short_tiled_prefill_scope(int base, int pos, int rows, int slot) {
+    if (impl_->short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
+    if (slot || base < 0 || base % kMgReuseChunk || max_seq_len < kMgReuseChunk ||
+        base > max_seq_len - kMgReuseChunk || rows <= 0 || rows >= kMgReuseMinRows ||
+        rows % kMgReuseTile || pos != base + kMgReuseChunk - rows)
+        throw std::invalid_argument("invalid MuseGlimmer short tile");
+    if (!supports_short_tiled_prefill_reuse())
+        throw std::logic_error("unsupported MuseGlimmer short tile");
+    impl_->short_tile = {pos,rows};
+    return ShortTiledPrefillScope(this);
+}
+
 int MuseGlimmerModel::dspark_kv_cap() const {
     return impl_->df2_loaded ? impl_->df2_kv_cap : 0;
 }
@@ -7476,6 +7579,7 @@ static void mg_check_target_batch(const MuseGlimmerModel& m, int B, int L,
 }
 
 void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    impl_->short_tile.validate(start_pos, T, slot_id);
     if (T == 0) return;
     mg_check_target_span(*this, slot_id, start_pos, T);
     if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
@@ -7525,6 +7629,7 @@ void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start
 }
 
 int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    impl_->short_tile.validate(start_pos, T, slot_id);
     if (T == 0) return 0;
     mg_check_target_span(*this, slot_id, start_pos, T);
     if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
@@ -7574,6 +7679,7 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
 
 void MuseGlimmerModel::forward_logits(
     const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
+    impl_->short_tile.validate(start_pos, T, slot_id);
     if (T == 0) return;
     mg_check_target_span(*this, slot_id, start_pos, T);
     if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
@@ -7713,6 +7819,10 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
 }
 
 void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
+    auto& tile = impl_->short_tile;
+    if (tile.rows && (!tile.forwarded || tile.committed || aux_tok_offset || slot_id ||
+                      count != tile.rows || start_pos != tile.pos))
+        throw std::logic_error("mismatched MuseGlimmer short DF2 commit");
     if (!impl_->df2_loaded || count <= 0) return;
     if (!impl_->b_aux_taps) throw std::runtime_error("Metal DF2 commit taps unavailable");
     if (slot_id < 0 || slot_id >= max_slots) return;
@@ -7734,7 +7844,10 @@ void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_
     if (impl_->pending_df2_commit.valid) {
         impl_->flush_pending_df2_commit();
     }
-    Impl::PendingDf2Commit pc{true, count, start_pos, slot_id, aux_tok_offset};
+    if (tile.rows && (count != tile.rows || start_pos != tile.pos || aux_tok_offset))
+        throw std::logic_error("truncated MuseGlimmer short DF2 commit");
+    Impl::PendingDf2Commit pc{true, count, start_pos, slot_id, aux_tok_offset, tile.rows != 0};
+    if (tile.rows) tile.committed = true;
     if (impl_->df2_fusion_enabled && impl_->p_df2_k_rope_store_ring_kv != nil) {
         impl_->pending_df2_commit = pc;
         return;

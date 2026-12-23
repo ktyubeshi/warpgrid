@@ -122,7 +122,7 @@ def run(args, emit):
     vocab, geo = long.layout(args)
     emit(phase="plan", length=args.length, context=args.max_seq_len, deltas=DELTAS, seed=args.seed,
          chunk=args.max_chunk, max_tokens=args.tokens, inplace_reuse=args.inplace_reuse,
-         layers_per_command=args.layers_per_command, planned_only=args.plan,
+         layers_per_command=args.layers_per_command, planned_only=args.plan, short_tiles=args.short_tiles,
          k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
          target_config_sha256=server.sha(args.model / "config.json"),
          draft_config_sha256=server.sha(args.dflash2 / "config.json") if args.dflash2 else None)
