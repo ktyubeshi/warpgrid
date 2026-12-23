@@ -20,6 +20,7 @@ tests/test_host_cov
 *.dSYM/
 tests/test_metal_kernels
 tests/test_mg_metal_commands
+tests/test_mg_cache_probe
 .agenfk/
 .DS_Store
 tests/test_vulkan_kernels

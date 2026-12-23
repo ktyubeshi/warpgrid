@@ -3,12 +3,16 @@
 Build tools/mg_server_probe for cache, ID and logits diagnostics. Use --smoke
 with an uninstrumented baseline, --plan to validate geometry without a GPU.
 Each case starts with an empty server. Cold comparison uses a fresh process
-for each selected follow-up. No prompts, generated text or raw logs are saved.
+for each selected follow-up. --split-cold adds a fresh full-prompt trial
+cut at the observed warm hit. --numeric-logits compares temporary FP32
+vectors and keeps only summary metrics. No prompts, text or raw logs are saved.
 """
 import argparse
+from array import array
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import heapq
 from http.client import HTTPConnection
 import json
 import math
@@ -17,6 +21,7 @@ from pathlib import Path
 import queue
 import re
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -164,12 +169,13 @@ def plan(name, encode, ring, tokens):
 # Parse an allowlist only. Drop server startup text, model paths and all other
 # diagnostics without ever persisting a subprocess transcript.
 PROBES = {"cache": "req slot committed hwm lcp hit ds_start ds_end source reason",
+          "prefill": "req slot pos rows prompt hit cut checkpoint encoder",
           "ids": "req prompt_count prompt_sha256 count sha256",
           "logits": "req count sha256 finite argmax"}
 
 
 def read_event(line):
-    match = re.match(r"\[mg-(cache|ids|logits)\] (.+)", line)
+    match = re.match(r"\[mg-(cache|ids|logits|prefill)\] (.+)", line)
     if not match:
         m = re.match(r"\[warpgrid\] req slot=(\d+) prompt=(\d+) cached=(\d+) gen=(\d+) ", line)
         return ("request", tuple(map(int, m.groups()))) if m else None
@@ -206,7 +212,7 @@ def collect(pipe, events):
 
 
 def diagnostics(events, number, smoke):
-    seen = {}
+    seen, parts = {}, []
     while len(seen) < (1 if smoke else 4):
         try:
             name, data = events.get(timeout=10)
@@ -215,7 +221,11 @@ def diagnostics(events, number, smoke):
         if name == "invalid" or name in seen or (name != "request" and
                                                  (smoke or data["req"] != number)):
             raise ValueError("unexpected or duplicate server diagnostics")
-        seen[name] = data
+        if name == "prefill":
+            parts.append(data)
+        else:
+            seen[name] = data
+    seen["prefill"] = parts
     return seen
 
 
@@ -236,7 +246,27 @@ def http(port, timeout, body=None):
 
 
 @contextmanager
+def private_logits(enabled):
+    if not enabled:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix="mg-logits-") as tmp:
+        fd = os.open(tmp, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+
+@contextmanager
 def server(args, slots):
+    with private_logits(getattr(args, "numeric_logits", False)) as fd:
+        with launch(args, slots, fd) as session:
+            yield session[0], session[1], fd
+
+
+@contextmanager
+def launch(args, slots, fd):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
@@ -247,7 +277,14 @@ def server(args, slots):
         cmd.extend(["--dflash2", str(args.dflash2), "--draft-k", str(args.draft_k)])
     env = {k: v for k, v in os.environ.items() if not k.startswith(("WARPGRID_", "OTEL_"))}
     env.update(WARPGRID_MG_PREFIX_SNAPS="off", WARPGRID_MG_OPT_PROFILE="m3_ultra")
+    if args.split_cold or args.numeric_logits:
+        env["WARPGRID_MG_PROBE_PREFILL_TRACE"] = "1"
+    if getattr(args, "probe_cut", 0):
+        env["WARPGRID_MG_PROBE_PREFILL_CUT"] = str(args.probe_cut)
+    if fd is not None:
+        env["WARPGRID_MG_PROBE_LOGITS_FD"] = str(fd)
     proc = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                            pass_fds=() if fd is None else (fd,),
                             stdin=subprocess.DEVNULL, cwd=args.source_root)
     events = queue.Queue()
     reader = threading.Thread(target=collect, args=(proc.stderr, events), daemon=True)
@@ -285,7 +322,7 @@ def server(args, slots):
 
 
 def request(session, args, turn, number, steps):
-    port, events = session
+    port, events = session[:2]
     reply = http(port, args.timeout, turn.body)
     diags = diagnostics(events, number, args.smoke)
     state = http(port, args.timeout)
@@ -320,6 +357,10 @@ def request(session, args, turn, number, steps):
         if logits["finite"] != 1 or not 0 <= logits["argmax"] < logits["count"]:
             raise ValueError("nonfinite logits or invalid argmax")
         row.update(cache=cache, logits=logits, ids_sha256=ids["sha256"])
+        if getattr(args, "split_cold", False) or getattr(args, "numeric_logits", False):
+            verify_prefill(row, diags["prefill"], args.max_chunk, getattr(args, "probe_cut", 0))
+        elif diags["prefill"]:
+            raise ValueError("unexpected prefill trace")
     return row
 
 
@@ -386,7 +427,57 @@ def verify(row, turn, previous, geo):
             raise ValueError("reuse exceeds DF2 retention")
 
 
-def compare(warm, cold):
+def verify_prefill(row, parts, chunk, cut):
+    """Certify the actual forward-call partition, including both sides of any cut."""
+    n, pos = row["prompt_count"], row["cached"]
+    if chunk < 1 or (cut and (pos or not 0 < cut < n)):
+        raise ValueError("invalid cold cut or prefill size")
+    sizes = []
+    for part in parts:
+        limit = cut if pos < cut else n
+        size = min(chunk, limit - pos)
+        if size <= 0 or part != dict(req=row["req"], slot=row["slot"], pos=pos, rows=size,
+                                    prompt=n, hit=row["cached"], cut=cut, checkpoint=0, encoder=0):
+            raise ValueError("unexpected prefill partition or checkpoint")
+        sizes.append(size)
+        pos += size
+    if pos != n or not sizes:
+        raise ValueError("missing or incomplete prefill trace")
+    row.update(prefill_cut=cut, prefill_rows=sizes)
+
+
+def read_logits(session, row):
+    """Take ownership by unlinking the temporary file before reading the vector."""
+    directory = session[2]
+    name = f"{row['req']}.f32"
+    entry = row["logits"]
+    with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory), "rb") as src:
+        os.unlink(name, dir_fd=directory)
+        info = os.fstat(src.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077 or
+                info.st_nlink or entry["count"] < 2 or info.st_size != 4 * entry["count"]):
+            raise ValueError("unsafe or incomplete private logits file")
+        raw = src.read()
+    if len(raw) != info.st_size or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+        raise ValueError("logits digest mismatch")
+    values = array("f", raw)
+    if not all(map(math.isfinite, values)) or values.index(max(values)) != entry["argmax"]:
+        raise ValueError("nonfinite or unexpected first logits")
+    best, second = heapq.nlargest(2, values)
+    entry["top1_top2_gap"] = best - second
+    return values
+
+
+def errors(candidate, reference):
+    if len(candidate) != len(reference) or not reference:
+        raise ValueError("different logits geometry")
+    denom = math.fsum(b*b for b in reference)
+    diff = math.fsum((a-b)**2 for a, b in zip(candidate, reference))
+    return dict(max_abs=max(abs(a-b) for a, b in zip(candidate, reference)),
+                relative_l2=math.sqrt(diff / denom) if denom else None)
+
+
+def compare(warm, cold, warm_values=None, cold_values=None):
     if cold["cached"] or any(warm[k] != cold[k] for k in ("prompt_sha256", "prompt_count")):
         raise ValueError("contaminated or different cold input")
     same = all(warm[k] == cold[k] for k in ("generated", "finish", "content_sha256", "reasoning_content_sha256"))
@@ -395,17 +486,51 @@ def compare(warm, cold):
         result.update(ids_match=warm["ids_sha256"] == cold["ids_sha256"],
                       logits_match=warm["logits"]["sha256"] == cold["logits"]["sha256"],
                       argmax_match=warm["logits"]["argmax"] == cold["logits"]["argmax"])
+    if warm_values is not None or cold_values is not None:
+        if warm_values is None or cold_values is None:
+            raise ValueError("missing logits vector")
+        result.update(errors(warm_values, cold_values))
     return result
+
+
+def split_comparison(warm, cold, split, warm_values=None, cold_values=None, split_values=None):
+    cut = warm["cached"]
+    if not cut or split["prefill_cut"] != cut or cold["prefill_cut"] or warm["prefill_cut"]:
+        raise ValueError("split must be at the observed warm cache hit")
+    suffix = warm["prefill_rows"]
+    if (not suffix or split["prefill_rows"][-len(suffix):] != suffix or
+            sum(split["prefill_rows"][:-len(suffix)]) != cut):
+        raise ValueError("split does not reproduce the warm suffix partition")
+    return dict(suffix_verified=True, same_partition_as_cold=cold["prefill_rows"] == split["prefill_rows"],
+                warm_vs_split=compare(warm, split, warm_values, split_values),
+                split_vs_cold=compare(split, cold, split_values, cold_values))
 
 
 def run_case(args, name, turns, geo, emit):
     slots = 2 if name == "switch" else 1
     history = {}
     rows = []
+    numeric = getattr(args, "numeric_logits", False)
+    vectors = {}
+
+    def failed(result):
+        return (not result["response_match"] or result["ids_match"] is False or
+                (args.strict_logits and result["logits_match"] is False))
+
+    def fresh(turn, cut=0):
+        opts = argparse.Namespace(**vars(args), probe_cut=cut)
+        with server(opts, slots) as session:
+            row = request(session, opts, turn, 1, 0)
+            verify(row, turn, None, geo)
+            values = read_logits(session, row) if numeric else None
+        return row, values
+
     steps = 0
     with server(args, slots) as session:
         for number, turn in enumerate(turns, 1):
             row = request(session, args, turn, number, steps)
+            if numeric:
+                vectors[number] = read_logits(session, row)
             steps += row["spec_steps"]
             row.update(case=name, stage="warm" if rows else "seed", slots=slots)
             try:
@@ -425,15 +550,25 @@ def run_case(args, name, turns, geo, emit):
     failures = 0
     if name in args.cold_cases:
         for number, (turn, warm) in enumerate(zip(turns[1:], rows[1:]), 2):
-            with server(args, slots) as session:
-                cold = request(session, args, turn, 1, 0)
-                verify(cold, turn, None, geo)
-            result = compare(warm, cold)
+            cold, cold_values = fresh(turn)
+            result = compare(warm, cold, vectors.get(number), cold_values)
+            split_enabled = getattr(args, "split_cold", False)
+            if split_enabled and not warm["cached"]:
+                result["split_skipped"] = "no_cache_hit"
             emit(dict(cold, case=name, stage="cold", slots=slots, warm_req=number,
                       warm_ttft_ms=warm["ttft_ms"], **result))
-            if (not result["response_match"] or result["ids_match"] is False or
-                    (args.strict_logits and result["logits_match"] is False)):
-                failures += 1
+            failures += int(failed(result))
+            if split_enabled:
+                cut = warm["cached"]
+                if args.prefill_cut is not None and args.prefill_cut != cut:
+                    raise ValueError("--prefill-cut disagrees with observed warm hit")
+                if not cut:
+                    continue
+                split, split_values = fresh(turn, cut)
+                paired = split_comparison(warm, cold, split, vectors.get(number), cold_values, split_values)
+                emit(dict(split, case=name, stage="split", slots=slots, warm_req=number,
+                          warm_ttft_ms=warm["ttft_ms"], cold_ttft_ms=cold["ttft_ms"], **paired))
+                failures += int(failed(paired["warm_vs_split"]) or failed(paired["split_vs_cold"]))
     return failures
 
 
@@ -463,6 +598,9 @@ def options(argv):
     p.add_argument("--plan", action="store_true", help="CPU tokenizer checks only")
     p.add_argument("--smoke", action="store_true", help="baseline B without probes, no rewind certification")
     p.add_argument("--strict-logits", action="store_true", help="also fail on first-logits hash changes")
+    p.add_argument("--split-cold", action="store_true", help="replay full cold prompt with a cut at the warm hit")
+    p.add_argument("--prefill-cut", type=int, help="require this observed cache hit and enable --split-cold")
+    p.add_argument("--numeric-logits", action="store_true", help="compare temporary first logits and retain only metrics")
     p.add_argument("--cases", default="all", help="all or comma-separated from " + ", ".join(CASES))
     p.add_argument("--cold-cases", help="all, none or comma-separated subset (default all, none with --smoke)")
     args = p.parse_args(argv)
@@ -474,6 +612,12 @@ def options(argv):
         p.error(str(exc))
     if not args.plan and (not args.binary or not args.out):
         p.error("supply --binary and --out for a loopback run")
+    if args.prefill_cut is not None:
+        if not 0 < args.prefill_cut < args.max_seq_len:
+            p.error("cut must be inside the context")
+        args.split_cold = True
+    if (args.split_cold or args.numeric_logits) and (args.smoke or args.plan or not args.cold_cases):
+        p.error("split and numeric comparisons need a probe run with cold comparisons")
     if args.smoke and args.strict_logits:
         p.error("--strict-logits needs the probe")
     if (not 1 <= args.draft_k <= 15 or not 1 <= args.max_chunk <= SLACK or
@@ -520,6 +664,9 @@ def main(argv=None):
                  max_seq_len=args.max_seq_len, max_chunk=args.max_chunk, prefix_snaps="off",
                  tokens=args.tokens, binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                  **vars(geo))
+    if args.split_cold or args.numeric_logits:
+        flags.update(split_cold=args.split_cold, numeric_logits=args.numeric_logits,
+                     requested_prefill_cut=args.prefill_cut)
     with args.out.open("x") as log:
         def emit(row):
             data = json.dumps(dict(row, flags=flags), allow_nan=False)

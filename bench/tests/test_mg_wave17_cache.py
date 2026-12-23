@@ -1,8 +1,11 @@
 """CPU-only checks for the Wave 17 partial-prefix driver, no model or server."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
+import hashlib
 import io
 import json
+import os
 import queue
+import struct
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -156,18 +159,25 @@ class Probe(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             cache.diagnostics(events, 1, False)
 
-    def exercise(self, *, wrong_input=False, nan=False, mismatch=False, cold=True, smoke=False):
-        args = SimpleNamespace(timeout=1, smoke=smoke, dflash2=None, strict_logits=False,
-                               cold_cases=("delete8192",) if cold else ())
-        turns = trial("delete8192")
+    def exercise(self, *, wrong_input=False, nan=False, mismatch=False, cold=True, smoke=False,
+                 split=False, numeric=False, cut=None, wrong_shape=False, miss=False, strict=False):
+        name = "delete8191" if split else "delete8192"
+        args = SimpleNamespace(timeout=1, smoke=smoke, dflash2=None, strict_logits=strict,
+                               split_cold=split, numeric_logits=numeric, prefill_cut=cut, max_chunk=2048,
+                               cold_cases=(name,) if cold else ())
+        turns = trial(name)
         sessions = []
         output = []
 
         @contextmanager
-        def server(_, slots):
+        def server(opts, slots):
             self.assertEqual(slots, 1)
-            sessions.append(SimpleNamespace(events=queue.Queue(), number=0))
-            yield len(sessions), sessions[-1].events
+            with cache.private_logits(opts.numeric_logits) as fd:
+                sessions.append(SimpleNamespace(events=queue.Queue(), number=0, fd=fd,
+                                                cut=getattr(opts, "probe_cut", 0)))
+                yield len(sessions), sessions[-1].events, fd
+                if fd is not None:
+                    self.assertEqual(os.listdir(fd), [])
 
         def http(port, timeout, body=None):
             session = sessions[port-1]
@@ -178,7 +188,7 @@ class Probe(unittest.TestCase):
             turn = turns[i-1] if port == 1 else turns[1]
             self.assertEqual(body, turn.body)
             n = len(turn.ids)
-            hit = 4096 if i == 2 and not smoke else 0
+            hit = (4097 if split else 4096) if i == 2 and not smoke and not miss else 0
             status = dict(req_id=f"req-{i}", ttft_ms=5.1, total_ms=6.7, cancelled=False,
                           error="", finish_reason="length", completion_tokens=1,
                           prompt_tokens=n, cached_tokens=hit)
@@ -189,7 +199,19 @@ class Probe(unittest.TestCase):
                 c = diagnostic(turns[0] if i == 2 else None, turn, hit)["cache"]
                 fields = " ".join(f"{k}={v}" for k, v in c.items())
                 prompt_hash = "a"*64 if wrong_input else turn.digest
+                if split or numeric:
+                    pos = hit
+                    while pos < n:
+                        size = min(args.max_chunk, (session.cut if pos < session.cut else n) - pos)
+                        observed = size + int(wrong_shape and port == 3)
+                        lines.append(f"[mg-prefill] req={i} slot=0 pos={pos} rows={observed} prompt={n} "
+                                     f"hit={hit} cut={session.cut} checkpoint=0 encoder=0")
+                        pos += size
                 logits_hash = ("c" if port == 2 else "d")*64
+                if numeric:
+                    raw = struct.pack("=17f", 4, 3 if port == 2 else 2, *([0] * 15))
+                    private_file(session.fd, i, raw)
+                    logits_hash = hashlib.sha256(raw).hexdigest()
                 ids_hash = ("e" if port == 2 and mismatch else "f")*64
                 lines += [f"[mg-cache] req={i} {fields}",
                           f"[mg-logits] req={i} count=17 sha256={logits_hash} finite={int(not nan)} argmax=0",
@@ -201,11 +223,44 @@ class Probe(unittest.TestCase):
                         choices=[dict(message=dict(content="sensitive text"), finish_reason="length")])
 
         with mock.patch.object(cache, "server", server), mock.patch.object(cache, "http", http):
-            failures = cache.run_case(args, "delete8192", turns, GEO, output.append)
-        self.assertEqual(len(sessions), 2 if cold else 1)
+            failures = cache.run_case(args, name, turns, GEO, output.append)
+        self.assertEqual(len(sessions), (3 if split and not miss else 2) if cold else 1)
         self.assertNotIn("sensitive", json.dumps(output))
         self.assertNotIn("const int answer", json.dumps(output))
         return failures, output
+
+    def test_split_and_numeric(self):
+        failures, rows = self.exercise(split=True, numeric=True, cut=4097)
+        self.assertEqual(failures, 0)
+        seed, warm, cold, split = rows
+        self.assertEqual([r["stage"] for r in rows], ["seed", "warm", "cold", "split"])
+        self.assertEqual(cold["prefill_rows"], [2048, 2048, 4])
+        self.assertEqual(split["prefill_rows"], [2048, 2048, 1, 3])
+        self.assertTrue(split["suffix_verified"])
+        self.assertFalse(split["same_partition_as_cold"])
+        self.assertEqual(split["cached"], 0)
+        self.assertEqual(warm["cached"], split["prefill_cut"])
+        self.assertEqual(split["prompt_sha256"], warm["prompt_sha256"])
+        self.assertEqual(cold["logits"]["top1_top2_gap"], 1)
+        self.assertEqual(split["logits"]["top1_top2_gap"], 2)
+        self.assertEqual(cold["max_abs"], 1)
+        self.assertEqual(cold["relative_l2"], 0.2)
+        self.assertEqual(split["warm_vs_split"]["max_abs"], 0)
+        self.assertTrue(split["warm_vs_split"]["logits_match"])
+        self.assertTrue(split["split_vs_cold"]["ids_match"])
+        self.assertFalse(split["split_vs_cold"]["logits_match"])
+        self.assertEqual(split["split_vs_cold"]["relative_l2"], 0.2)
+        self.assertGreater(self.exercise(split=True, strict=True)[0], 0)
+        self.assertGreater(self.exercise(split=True, mismatch=True)[0], 0)
+        self.assertNotIn("max_abs", self.exercise(split=True)[1][-1]["warm_vs_split"])
+        self.assertEqual(self.exercise(numeric=True)[1][-1]["max_abs"], 1)
+
+    def test_unverified_partition_fails(self):
+        with self.assertRaisesRegex(ValueError, "partition"):
+            self.exercise(split=True, wrong_shape=True)
+        with self.assertRaisesRegex(ValueError, "observed"):
+            self.exercise(split=True, cut=4096)
+        self.assertEqual(self.exercise(split=True, miss=True)[1][-1]["split_skipped"], "no_cache_hit")
 
     def test_cold_parity_and_logits_are_independent(self):
         failures, rows = self.exercise()
@@ -229,6 +284,65 @@ class Probe(unittest.TestCase):
             self.exercise(wrong_input=True)
         with self.assertRaisesRegex(ValueError, "nonfinite"):
             self.exercise(nan=True)
+
+
+def private_file(directory, req, raw):
+    fd = os.open(f"{req}.f32", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+    with os.fdopen(fd, "wb") as f:
+        f.write(raw)
+
+
+class CacheProof(unittest.TestCase):
+    def test_options(self):
+        base = ["--model", ".", "--binary", "probe", "--out", "fresh"]
+        self.assertTrue(cache.options(base + ["--prefill-cut", "3"]).split_cold)
+        self.assertFalse(cache.options(base).numeric_logits)
+        for extra in (["--smoke", "--numeric-logits"], ["--split-cold", "--plan"],
+                      ["--prefill-cut", "0"], ["--numeric-logits", "--cold-cases", "none"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cache.options(base + extra)
+
+    def test_partition_checks_and_aligned_cut(self):
+        row = dict(prompt_count=9, req=1, slot=0, cached=0)
+        parts = [dict(req=1, slot=0, pos=p, rows=min(4, 9-p), prompt=9, hit=0, cut=8,
+                      checkpoint=0, encoder=0) for p in (0, 4, 8)]
+        cache.verify_prefill(row, parts, 4, 8)
+        self.assertEqual(row["prefill_rows"], [4, 4, 1])
+        for bad in ([], parts[1:], list(reversed(parts)), parts + parts[-1:]):
+            with self.assertRaises(ValueError):
+                cache.verify_prefill(row, bad, 4, 8)
+        for field in parts[0]:
+            with self.assertRaises(ValueError):
+                cache.verify_prefill(row, [dict(parts[0], **{field: parts[0][field]+1}), *parts[1:]], 4, 8)
+        a = dict(row, generated=2, finish="length", content_sha256="a", reasoning_content_sha256="b",
+                 prompt_sha256="d")
+        warm = dict(a, cached=8, prefill_rows=[1], prefill_cut=0)
+        cold = dict(a, prefill_cut=0)
+        self.assertTrue(cache.split_comparison(warm, cold, a)["same_partition_as_cold"])
+        with self.assertRaisesRegex(ValueError, "suffix"):
+            cache.split_comparison(dict(warm, prefill_rows=[2]), cold, a)
+
+    def test_private_vector_checks(self):
+        self.assertIsNone(cache.errors([1], [0])["relative_l2"])
+        with self.assertRaises(ValueError):
+            cache.errors([1], [2, 1])
+        with cache.private_logits(False) as fd:
+            self.assertIsNone(fd)
+        with cache.private_logits(True) as fd:
+            raw = struct.pack("=2f", 1, 1)
+            for data, argmax, count, digest in ((raw, 1, 2, None), (raw, 0, 3, None),
+                    (raw, 0, 2, "0"*64), (struct.pack("=2f", 1, float("nan")), 0, 2, None)):
+                private_file(fd, 1, data)
+                row = dict(req=1, logits=dict(argmax=argmax, count=count,
+                                              sha256=digest or hashlib.sha256(data).hexdigest()))
+                with self.assertRaises(ValueError):
+                    cache.read_logits((None, None, fd), row)
+                self.assertFalse(os.listdir(fd))
+            private_file(fd, 1, raw)
+            row = dict(req=1, logits=dict(count=2, sha256=hashlib.sha256(raw).hexdigest(), argmax=0))
+            cache.read_logits((None, None, fd), row)
+            self.assertEqual(row["logits"]["top1_top2_gap"], 0)
+            self.assertFalse(os.listdir(fd))
 
 
 if __name__ == "__main__":
