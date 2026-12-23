@@ -54,6 +54,15 @@ was 30.30 GiB. System swap was zero at both endpoints. CPU builds
 overlapped part of this smoke test. One instrumented run cannot
 establish throughput or p95 for production.
 
+The reverse-order run at 042a4bf started with the edited prompt in a
+fresh server. All three requests again returned the three constants in
+order, stopped normally and generated 92 tokens. In **both** directions
+the prompt digest, first 202,048 FP32 logits, generated ID digest,
+visible content digest and stop reason of the edited request matched
+the other process's cold request. The measured K was seven in each of
+19, 19 and 20 rounds. This tests overwriting the changed suffix as well
+as replaying an identical prompt.
+
 ## Capacity checks
 
 - The radix tree now releases leaves iteratively on reset and shutdown.

@@ -42,3 +42,11 @@ rows, including the prior divergence. The negative control with the
 default split selection had different results on 29 of the 30 verification
 rows in the short sample. All 22 committed control rows matched. These are teacher-forced comparisons. End-to-end
 generation, timing and long-prefix server behavior are separate tests.
+
+## Short boundaries
+
+On the M3 Ultra, the ten positions from 1 through 4,094 in the first
+span command matched bitwise for all 150 verification rows and all
+110 committed rows. There were 52,532,480 comparisons of FP32 logits,
+no attention-route changes and no argmax changes. The smallest observed
+top-two gap was 0.000324249. These results use the 128-thread projection.
