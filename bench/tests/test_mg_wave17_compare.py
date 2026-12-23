@@ -9,17 +9,17 @@ from tools import mg_wave17_compare as compare
 from tools import mg_wave17_server as server
 
 
-def data(folder, probe, pairs, concurrency, *, ttft=104, gain=1.05):
+def data(folder, probe, pairs, concurrency, *, ttft=104, gain=1.05, cases=("copy",)):
     folder.mkdir()
     flags = {}
     for name, number in zip(("C", "D"), (1, 3)):
         flags[name] = dict(binary=str(number+int(probe))*64, context=4096, chunk=2048, assistant="f"*64,
                            temperature=0, reasoning_effort="low", host_os="Darwin",
                            env={"WARPGRID_MG_SPEC_POLICY": "fixed"})
-    schedule = list(server.plan(list(flags), ["copy"], pairs, 0 if probe else 2))
+    schedule = list(server.plan(list(flags), cases, pairs, 0 if probe else 2))
     manifest = dict(variants=flags, schedule=schedule, tokens=9, concurrency=concurrency, model_id="d"*64,
                     quant_format="int4", cache="cold", runner_sha256="e"*64, process_mode="fresh",
-                    input_sha256={"copy": "9"*64})
+                    input_sha256={case: wave.case_tag(case)*4 for case in cases})
     rows = []
     for i, run in enumerate(schedule):
         variant = run["variant"]
@@ -40,12 +40,12 @@ def data(folder, probe, pairs, concurrency, *, ttft=104, gain=1.05):
 
 
 class Linked(unittest.TestCase):
-    def setup_runs(self, pairs=10, concurrency=4, **options):
+    def setup_runs(self, pairs=10, concurrency=4, *, cases=("copy",), **options):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.timing, self.probe = (Path(tmp.name) / kind for kind in ("normal", "probe"))
-        self.nm, self.nr = data(self.timing, False, pairs, concurrency, **options)
-        self.pm, self.pr = data(self.probe, True, 1, concurrency)
+        self.nm, self.nr = data(self.timing, False, pairs, concurrency, cases=cases, **options)
+        self.pm, self.pr = data(self.probe, True, 1, concurrency, cases=cases)
         links = {k: dict(normal_sha256=v["binary"], probe_sha256=self.pm["variants"][k]["binary"],
                          revision="9"*40, objects_sha256="8"*64, source_sha256="7"*64, common_build="test",
                          probe_define="WARPGRID_MG_SERVER_PARITY") for k, v in self.nm["variants"].items()}
@@ -55,8 +55,8 @@ class Linked(unittest.TestCase):
         for folder, man, rows in ((self.timing, self.nm, self.nr), (self.probe, self.pm, self.pr)):
             (folder / "manifest.json").write_text(json.dumps(man))
             (folder / "trials.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
-        result = compare.analyze(self.timing, self.probe, self.links, "C", draws=1000)
-        return result["cases"][wave.case_tag("copy")]["comparisons"]["D"]
+        self.cases = compare.analyze(self.timing, self.probe, self.links, "C", draws=1000)["cases"]
+        return self.cases[wave.case_tag("copy")]["comparisons"]["D"]
 
     def test_process_units_and_no_borrowed_ids(self):
         self.setup_runs()
@@ -65,7 +65,10 @@ class Linked(unittest.TestCase):
         self.assertEqual(result["normal_missing"]["prompt_sha256"], 40)
         self.assertTrue(result["probe_id_parity"])
         self.assertEqual((result["timing_process_pairs"], result["probe_pairs"]), (10, 1))
-        self.assertTrue(result["passes_case_gate"])
+        self.assertTrue(result["p95_gate"])  # 40 pooled observations but only ten per lane
+        self.assertIsNone(result["lane_p95_gate"])
+        self.assertIn("fewer_than_thirty_ttft_pairs_per_lane", result["reasons"])
+        self.assertFalse(result["passes_case_gate"])
         self.assertAlmostEqual(result["decode_gain_pct"], 5)
         self.assertAlmostEqual(result["bootstrap95_pct"][0], 5)
         ordinary = wave.analyze(self.nr, "C", draws=1000)["cases"][wave.case_tag("copy")]
@@ -81,6 +84,77 @@ class Linked(unittest.TestCase):
         r = self.analyze()
         self.assertIsNone(r["decode_gate"])
         self.assertTrue(r["p95_gate"])
+
+    def test_lane_boundary_excludes_warmups_and_probes(self):
+        for pairs in (29, 30):
+            self.setup_runs(pairs=pairs, concurrency=2, ttft=105)
+            for r in self.nr + self.pr:
+                if r["variant"] == "D" and (r["phase"] == "warmup" or r["flags"]["id_probe"]):
+                    r["ttft_ms"] = 225
+            result = self.analyze()
+            self.assertTrue(result["p95_gate"])
+            self.assertEqual(result["passes_case_gate"], pairs == 30)
+            self.assertIs(result["lane_p95_gate"], True if pairs == 30 else None)
+            for lane in result["lane_p95"]:
+                self.assertEqual(lane["process_pairs"], pairs)
+                self.assertEqual(lane["candidate_ms"], 105 if pairs == 30 else None)
+        self.setup_runs(pairs=30, concurrency=1, ttft=105)
+        solo = self.analyze()
+        self.assertNotIn("lane_p95", solo)
+        self.assertTrue(solo["passes_case_gate"])
+
+    def test_lane_regression_hidden_by_pool_is_local_to_case(self):
+        for concurrency in (2, 4):
+            self.setup_runs(pairs=30, concurrency=concurrency, cases=("copy", "ja"))
+            # Two slow responses hit rank 29/30 in lane 1 but leave the pooled p95 unchanged.
+            for r in self.nr:
+                if (r["variant"] == "D" and r["case_id"] == "copy" and r["phase"] == "measure"
+                        and r["lane"] == 1 and r["pair_id"] < 2):
+                    r["ttft_ms"] = 107
+            result = self.analyze()
+            self.assertTrue(result["decode_gate"] and result["p95_gate"])
+            self.assertAlmostEqual(result["p95_ttft_change_pct"], 4)
+            self.assertFalse(result["lane_p95_gate"])
+            self.assertFalse(result["passes_case_gate"])
+            lanes = result["lane_p95"]
+            self.assertEqual([r["lane"] for r in lanes if not r["gate"]], [1])
+            self.assertEqual((lanes[1]["baseline_ms"], lanes[1]["candidate_ms"]), (100, 107))
+            self.assertAlmostEqual(lanes[1]["change_pct"], 7)
+            self.assertTrue(self.cases[wave.case_tag("ja")]["comparisons"]["D"]["passes_case_gate"])
+            links = self.timing.parent / "links.json"
+            links.write_text(json.dumps(self.links))
+            self.assertEqual(compare.main(["--links", str(links), "--baseline", "C", "--draws", "100",
+                                           "--normal", str(self.timing), "--probe", str(self.probe),
+                                           "--out", str(links.with_name("out.json")), "--require-gates"]), 1)
+
+    def test_lane_success_does_not_override_pooled_failure(self):
+        self.setup_runs(pairs=30, concurrency=2, ttft=100)
+        for r in self.nr:
+            if r["lane"] == 1 and r["pair_id"] < (3 if r["variant"] == "C" else 4):
+                r["ttft_ms"] = 180
+        result = self.analyze()
+        self.assertTrue(result["lane_p95_gate"])
+        self.assertFalse(result["p95_gate"])
+        self.assertFalse(result["passes_case_gate"])
+
+    def test_lane_evidence_must_be_complete_and_paired(self):
+        for change in ("missing", "duplicate", "order", "pair", "time", "probe"):
+            self.setup_runs(pairs=30, concurrency=2)
+            if change == "missing":
+                self.nr[-2].pop("lane")
+            elif change == "duplicate":
+                self.nr[-1]["lane"] = 0
+            elif change == "order":
+                self.nr[-2:] = self.nr[-2:][::-1]
+            elif change == "pair":
+                for r in self.nr[-2:]:
+                    r["pair_id"] += 1
+            elif change == "time":
+                self.nr[-1]["ttft_ms"] = None
+            else:
+                self.pr.pop()
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.analyze()
 
     def test_thresholds(self):
         self.setup_runs(ttft=105.01)
@@ -137,7 +211,7 @@ class Linked(unittest.TestCase):
                 self.analyze()
 
     def test_snapshot_block_and_unknown_counters(self):
-        self.setup_runs()
+        self.setup_runs(pairs=30)
         for m, rows in ((self.nm, self.nr), (self.pm, self.pr)):
             m["cache"] = "warm"
             for r in rows:

@@ -151,11 +151,22 @@ def check_idle():
 def thermal():
     if platform.system() != "Darwin":
         return None
+    # On an idle Mac, pmset can return only "No ... status has been recorded".
+    # Capture the current process thermal state outside the timed request.
     try:
         data = subprocess.check_output(["pmset", "-g", "therm"], text=True, timeout=4, stderr=subprocess.DEVNULL)
+        cpu = dict(re.findall(r"(CPU_\w+)\s*=\s*(\d+)", data))
+        if cpu:
+            return cpu
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        script = 'ObjC.import("Foundation"); $.NSProcessInfo.processInfo.thermalState'
+        state = subprocess.check_output(["/usr/bin/osascript", "-l", "JavaScript", "-e", script],
+                                        text=True, timeout=4, stderr=subprocess.DEVNULL).strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    return dict(re.findall(r"(CPU_\w+)\s*=\s*(\d+)", data)) or None
+    return {"thermal_state": state} if state in ("0", "1", "2", "3") else None
 
 
 def status(port):

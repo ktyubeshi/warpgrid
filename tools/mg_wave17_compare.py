@@ -14,6 +14,10 @@ A probe records IDs for its own requests only. No token digests are assigned
 to ordinary requests. The generic mg_wave17.py analyzer also accepts partial
 legacy evidence. This gate requires the server driver's ordered samples,
 clocks, verification counters and complete width histograms.
+
+p95_gate is the pooled visible TTFT check. For concurrent requests the
+confirmation gate also requires each HTTP issue-order lane to have 30 fresh
+process pairs and no more than 5% p95 regression within the same case.
 """
 import argparse
 from collections import Counter
@@ -149,7 +153,7 @@ def load(folder, probe):
                 history[event["run_id"], event["req"]] += 1
     for index, row in enumerate(rows):
         i = row["run_id"]
-        require(wave.integer(i) and (i, row["lane"]) == divmod(index, lanes), "unscheduled process/lane")
+        require(wave.integer(i) and (i, row.get("lane")) == divmod(index, lanes), "unscheduled process/lane")
         require(all(row[k] == schedule[i][k] for k in ("case_id", "phase", "pair_id", "variant", "order")),
                 "process order or schedule mismatch")
         checked = cells[row["case_id"]][row["variant"]][row["phase"]][row["pair_id"], row["lane"]]
@@ -205,6 +209,24 @@ def stable(cell, fields):
     return signatures
 
 
+def lane_p95(left, right, concurrency):
+    """Use only paired normal measurements for this case and HTTP lane."""
+    # wave.cells requires a complete set of unique lanes in every batch.
+    # wave.compare checks identical (pair_id, lane) keys on both sides.
+    result = []
+    for lane in range(concurrency):
+        keys = [key for key in left if key[1] == lane]
+        stats = dict(lane=lane, process_pairs=len(keys), baseline_ms=None,
+                     candidate_ms=None, change_pct=None, gate=None)
+        if len(keys) >= 30:
+            old, new = (wave.percentile([rows[k]["ttft_ms"] for k in keys], .95)
+                        for rows in (left, right))
+            stats.update(baseline_ms=old, candidate_ms=new, change_pct=100 * (new / old - 1),
+                         gate=new <= 1.05 * old)
+        result.append(stats)
+    return result
+
+
 def compare_case(normal, probe, baseline, flags, allow_width_change, draws, seed):
     summary = {name: wave.summarize(c) for name, c in normal.items()}
     ids = {name: wave.summarize(c) for name, c in probe.items()}
@@ -245,6 +267,9 @@ def compare_case(normal, probe, baseline, flags, allow_width_change, draws, seed
                       baseline_first_pairs=raw["baseline_first_pairs"], candidate_first_pairs=raw["candidate_first_pairs"],
                       reasons=sorted(set(reasons)), decode_gain_pct=None, bootstrap95_pct=None,
                       p95_ttft_change_pct=None, p95_gate=None, decode_gate=None, passes_case_gate=False)
+        concurrency = summary[baseline]["concurrency"]
+        if concurrency > 1:
+            result.update(lane_p95=None, lane_p95_gate=None)
         comparisons[name] = result
         if reasons:
             continue
@@ -271,7 +296,15 @@ def compare_case(normal, probe, baseline, flags, allow_width_change, draws, seed
             result.update(p95_ttft_change_pct=100 * (new / old - 1), p95_gate=new <= 1.05 * old)
         else:
             result["reasons"].append("fewer_than_thirty_ttft_observations")
-        result["passes_case_gate"] = bool(not result["reasons"] and result["decode_gate"] and result["p95_gate"])
+        if concurrency > 1:
+            lanes = lane_p95(a["measure"], b["measure"], concurrency)
+            result["lane_p95"] = lanes
+            if any(r["gate"] is None for r in lanes):
+                result["reasons"].append("fewer_than_thirty_ttft_pairs_per_lane")
+            else:
+                result["lane_p95_gate"] = all(r["gate"] for r in lanes)
+        result["passes_case_gate"] = bool(not result["reasons"] and result["decode_gate"]
+                                          and result["p95_gate"] and (concurrency == 1 or result["lane_p95_gate"]))
     return dict(normal=summary, probe=ids, comparisons=comparisons)
 
 

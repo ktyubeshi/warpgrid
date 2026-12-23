@@ -15,6 +15,24 @@ from tools import mg_wave17_server as server
 
 
 class TestWave17Server(unittest.TestCase):
+    def test_thermal_status_on_quiet_and_throttled_hosts(self):
+        with patch.object(server.platform, "system", return_value="Darwin"), \
+             patch.object(server.subprocess, "check_output") as read:
+            read.return_value = "CPU_Speed_Limit = 75"
+            self.assertEqual(server.thermal(), {"CPU_Speed_Limit": "75"})
+            read.assert_called_once()
+            for quiet in ("Note: No thermal warning level has been recorded", FileNotFoundError()):
+                read.side_effect = [quiet, "0\n"]
+                self.assertEqual(server.thermal(), {"thermal_state": "0"})
+                self.assertEqual(read.call_args.args[0][:3], ["/usr/bin/osascript", "-l", "JavaScript"])
+            for missing in (OSError(), "undefined", "4", "-1", "0\nExtra"):
+                read.side_effect = ["", missing]
+                self.assertIsNone(server.thermal())
+        with patch.object(server.platform, "system", return_value="Linux"), \
+             patch.object(server.subprocess, "check_output") as read:
+            self.assertIsNone(server.thermal())
+            read.assert_not_called()
+
     def test_cases_and_alternating_order(self):
         lengths = [len(server.synthetic(c)) for c in ("copy", "2k", "4k", "8k", "16k", "23k", "32k")]
         self.assertEqual(sorted(set(lengths)), lengths)
