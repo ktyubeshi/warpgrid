@@ -16,7 +16,7 @@ from tools import mg_wave17_server as server
 
 class TestWave17Server(unittest.TestCase):
     def test_cases_and_alternating_order(self):
-        lengths = [len(server.synthetic(c)) for c in ("copy", "2k", "4k", "16k", "23k", "32k")]
+        lengths = [len(server.synthetic(c)) for c in ("copy", "2k", "4k", "8k", "16k", "23k", "32k")]
         self.assertEqual(sorted(set(lengths)), lengths)
         self.assertEqual(len({server.synthetic(k) for k in ("short", "copy", "ja", "story")}), 4)
         runs = list(server.plan(["a", "b", "c"], ["short"], 6, 2))

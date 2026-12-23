@@ -43,7 +43,7 @@ else:
 
 
 HOST = "127.0.0.1"
-LINES = {"copy": 0, "2k": 140, "4k": 285, "16k": 1230, "23k": 1800, "32k": 2460}
+LINES = {"copy": 0, "2k": 140, "4k": 285, "8k": 610, "16k": 1230, "23k": 1800, "32k": 2460}
 POLICIES = ("fixed", "draft_only", "vcap_only", "both", "elastic", "unverified")
 SPEC = ("steps", "drafted", "accepted")
 PREFIX = "WARPGRID_MG_"
