@@ -324,8 +324,12 @@ public:
     bool supports_dflash2_tree() const { return tree_config_.active(); }
     // False means no tree dispatch. A submitted failure throws and must not
     // be retried as a chain. A client disconnect is reported in the result.
+    // A positive reusable_prompt is a server guarantee that future hits
+    // cannot extend past the prompt. A terminal result can then omit this
+    // round's assistant projection. See MgTreeRound::prompt_only_terminal.
     bool run_df2_tree_round(int32_t anchor, int pos, int k, int remaining, int slot,
-                            MgTreeRound& result, const std::atomic<bool>* cancelled = nullptr);
+                            MgTreeRound& result, const std::atomic<bool>* cancelled = nullptr,
+                            int reusable_prompt = 0);
     std::string df2_tree_trace_json() const;
 
     bool draft_and_verify_greedy_round(int32_t anchor_tok, int start_pos, int k,

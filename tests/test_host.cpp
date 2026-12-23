@@ -2151,6 +2151,36 @@ static void test_dflash2_speculative_temperature_gate() {
     EXPECT_TRUE(!ink::can_use_speculative_slot(true, 5, 0, 4, true, 0.6f));
 }
 
+static void test_tree_prompt_retention() {
+    using ink::mg_tree_prompt_covered;
+    EXPECT_TRUE(!mg_tree_prompt_covered(0, 11, 0, 0, 11, 4, 12));
+    EXPECT_TRUE(!mg_tree_prompt_covered(12, 11, 4, 0, 11, 4, 12));
+    EXPECT_TRUE(!mg_tree_prompt_covered(9, 11, 10, 0, 11, 4, 12));
+    EXPECT_TRUE(!mg_tree_prompt_covered(9, 11, 4, 0, 10, 4, 12));
+    EXPECT_TRUE(!mg_tree_prompt_covered(9, 11, 4, 0, 11, 4, 11));
+    EXPECT_TRUE(!mg_tree_prompt_covered(9, 11, 4, 8, 11, 4, 12));
+    EXPECT_TRUE(!mg_tree_prompt_covered(9, 15, 4, 2, 15, 4, 12));
+    for (int pos : {1, 2048, 10239, 10240, 10241, 131072}) {
+        for (int n = 1; n <= 8; ++n) {
+            int start = std::max(0, pos - 10240), written = pos;
+            EXPECT_TRUE(mg_tree_prompt_covered(pos, pos, 0, start, written, 2048, 10240));
+            ink::record_dspark_commit(start, written, pos, pos + n, 10240);
+            EXPECT_EQ(start, std::max(0, pos + n - 10240));
+            // Replacing written with pos must neither lose a legal replay
+            // nor admit a previously evicted window.
+            for (int hit : {0, pos, std::max(0, pos - 1), start + 2047, start + 2048}) {
+                if (hit > pos) continue;
+                for (int suffix : {0, 1, 2047, 2048})
+                    EXPECT_EQ(ink::can_resume_dspark_in_place(start, written, hit, hit + suffix, 2048, 10240),
+                              ink::can_resume_dspark_in_place(start, pos, hit, hit + suffix, 2048, 10240));
+            }
+        }
+    }
+    // A generated-token hit is precisely the case that raw LCP cannot omit.
+    EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 3186, 3186, 3187, 2048, 10240));
+    EXPECT_TRUE(!ink::can_resume_dspark_in_place(0, 3180, 3186, 3187, 2048, 10240));
+}
+
 static void test_dflash2_inplace_prefix_resume() {
     EXPECT_TRUE(ink::can_resume_dspark_in_place(-1, 0, 0, 128, 2048, 10240));
     EXPECT_TRUE(ink::can_resume_dspark_in_place(7510, 9558, 9558, 9700, 2048, 10240));
@@ -17235,6 +17265,7 @@ int main(int argc, char** argv) {
     run_test("test_high_concurrency_slot_and_snapshot_policy", test_high_concurrency_slot_and_snapshot_policy);
     run_test("test_sampling_defaults_and_explicit_greedy", test_sampling_defaults_and_explicit_greedy);
     run_test("test_dflash2_speculative_temperature_gate", test_dflash2_speculative_temperature_gate);
+    run_test("test_tree_prompt_retention", test_tree_prompt_retention);
     run_test("test_dflash2_inplace_prefix_resume", test_dflash2_inplace_prefix_resume);
     run_test("muse_glimmer_greedy_replay_identity", []() {
         struct Input {

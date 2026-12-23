@@ -795,6 +795,48 @@ void tree_device_commit_cases() {
         t.model.flush_pending_dspark_commit();
         CHECK(t.cmd.waits == 2);
     }
+    // Prompt-bounded HTTP calls only. EOS and a full path at the exact
+    // output cap need no additional command. A live path stays deferred.
+    for (auto payload : {TreeMock::Payload::FirstStop, TreeMock::Payload::FullPath}) {
+        TreeMock t;
+        t.gpu_storage();
+        t.configure_mode("gpu");
+        t.payload = payload;
+        MgTreeRound r;
+        CHECK(t.model.run_df2_tree_round(42,4096,7,8,0,r,&t.cancelled,4096));
+        CHECK(r.count == (payload == TreeMock::Payload::FullPath ? 8 : 1));
+        CHECK(r.prompt_only_terminal && !r.cancelled && t.cmd.waits == 1);
+        CHECK(!t.model.has_pending_dspark_commit());
+    }
+    {
+        TreeMock t;
+        t.gpu_storage();
+        t.configure_mode("gpu");
+        t.payload = TreeMock::Payload::FullPath;
+        MgTreeRound r;
+        CHECK(t.model.run_df2_tree_round(42,4096,7,9,0,r,&t.cancelled,3900));
+        CHECK(!r.prompt_only_terminal && r.count == 8 && t.cmd.waits == 1);
+        CHECK(t.model.has_pending_dspark_commit());
+        t.model.flush_pending_dspark_commit();
+        CHECK(t.cmd.waits == 2);
+    }
+    enum class Limit { Hook, Cancel, NoSignal, Future, NoPrompt, MissingPipeline };
+    for (auto limit : {Limit::Hook, Limit::Cancel, Limit::NoSignal, Limit::Future,
+                       Limit::NoPrompt, Limit::MissingPipeline}) {
+        TreeMock t;
+        t.gpu_storage();
+        if (limit == Limit::MissingPipeline) t.cmd->missing = @"mg_tree_device_walk";
+        t.configure_mode("gpu");
+        if (limit == Limit::Hook) t.model.set_inflight_hook([]{});
+        if (limit == Limit::Cancel) t.cancelAt = 1;
+        MgTreeRound r;
+        const auto* signal = limit == Limit::NoSignal ? nullptr : &t.cancelled;
+        const int prompt = limit == Limit::Future ? 4097 : limit == Limit::NoPrompt ? 0 : 4096;
+        CHECK(t.model.run_df2_tree_round(42,4096,7,9,0,r,signal,prompt));
+        CHECK(r.cancelled == (limit == Limit::Cancel));
+        CHECK(!r.prompt_only_terminal && t.cmd.waits == (r.cancelled ? 1 : 2));
+        CHECK(!t.model.has_pending_dspark_commit());
+    }
     for (int which=0; which<4; ++which) {
         TreeMock t;
         t.gpu_storage();

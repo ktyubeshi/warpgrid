@@ -124,6 +124,17 @@ inline void record_dspark_commit(int& slot_start, int& slot_written, int begin, 
     slot_written = end;
 }
 
+// Only aligned, prompt-bounded cache policies can use this. A full
+// Tree path can advance the physical ring by at most eight input rows.
+// Keep the conservative eviction bound even when we omit those writes.
+inline bool mg_tree_prompt_covered(int prompt, int pos, int chunk_end, int start, int written,
+                                   int window, int capacity) {
+    return prompt > 0 && prompt <= pos && chunk_end >= 0 && chunk_end <= prompt &&
+           window > 0 && capacity >= window && capacity - window >= 8 &&
+           written == pos && start >= std::max(0, pos - capacity) &&
+           start <= std::max(0, pos - window);
+}
+
 template <typename M>
 inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int32_t* out_drafts, int slot_id) {
     if constexpr (requires { model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id); }) {
@@ -675,6 +686,12 @@ class OpenAIServer : public HttpServerBase {
         const bool mg_fixed_k = is_mg && !vcap_explicit_on &&
             (mg_spec_policy == MgSpecPolicy::Fixed ||
              (mg_spec_policy == MgSpecPolicy::Auto && model_prefers_fixed_k));
+        const char* prompt_only_env = mg_metal ? std::getenv("WARPGRID_MG_TREE_PROMPT_ONLY") : nullptr;
+        const bool prompt_only_requested = prompt_only_env && std::string_view(prompt_only_env) == "1";
+        const bool prompt_only_tree = prompt_only_requested &&
+            mg_fixed_k && !request_aligned_snapshots && use_inplace_cache &&
+            max_slots == 1 && !model_.num_snapshots && align_prefill && tiled_prefill &&
+            replay_enabled && !nvfp4_tiles && inplace_df2 > 0;
         const bool env_vcap_enabled = !vcap_explicit_off && !mg_fixed_k;
         const MgSpecPolicy eff_mg_spec_policy = (mg_spec_policy == MgSpecPolicy::Auto)
             ? MgSpecPolicy::Fixed : mg_spec_policy;
@@ -722,6 +739,14 @@ class OpenAIServer : public HttpServerBase {
         tiles.resolve_branch(model_, mg_fixed_k, w8_route_s.mode() != MgW8RouteMode::Off, probe_cut);
         if (tiles.requested.branch)
             fprintf(stderr, "[mg-startup] branch_tiles=%d requested=1\n", int(branch_tiles));
+        if constexpr (requires { model_.df2_tree_config().gpu_walk; model_.df2_tree_config().nodes; }) {
+            if (prompt_only_requested) {
+                const auto& tree = model_.df2_tree_config();
+                const bool eligible = prompt_only_tree && tree.gpu_walk && tree.nodes == 7 && !branch_tiles &&
+                    !w8_route_s.active() && force_verify_k == 0 && df2_swa > 0 && df2_cap - df2_swa >= 8;
+                fprintf(stderr, "[mg-tree-prompt-only] requested=1 eligible=%d\n", int(eligible));
+            }
+        }
         if (mg_diag) {
             if (const char* reason = tiles.first_fallback())
                 fprintf(stderr, "[mg-tile-fallback] reason=%s\n", reason);
@@ -1718,11 +1743,12 @@ class OpenAIServer : public HttpServerBase {
                     continue;
                 }
                 MgTreeRound tree;
+                int tree_prompt = 0;
                 const char* tree_reason = nullptr;
 #if defined(WARPGRID_METAL)
                 if constexpr (requires {
-                    model_.df2_tree_config();
-                    { model_.run_df2_tree_round(r->last_tok, r->pos, cur_k, rem, 0, tree, &r->cancelled) }
+                    model_.df2_tree_config().gpu_walk;
+                    { model_.run_df2_tree_round(r->last_tok, r->pos, cur_k, rem, 0, tree, &r->cancelled, 0) }
                         -> std::same_as<bool>;
                 }) {
                     const auto& tc = model_.df2_tree_config();
@@ -1737,7 +1763,19 @@ class OpenAIServer : public HttpServerBase {
                             try {
                                 // Only cur_k+1 input positions were reserved. A larger
                                 // node budget changes the private scratch rows only.
-                                if (model_.run_df2_tree_round(r->last_tok, r->pos, cur_k, rem, 0, tree, &r->cancelled)) {
+                                // Exact replay and the tiled edit/append policies can
+                                // never resume past the previous prompt. Raw LCP and
+                                // branch reuse do not provide that guarantee.
+                                if (prompt_only_tree && tc.gpu_walk && tc.nodes == 7 && !branch_tiles &&
+                                    r->slot_id == 0 && slot_dspark_valid[0] &&
+                                    slot_prompt_end[0] == int(r->prompt_ids.size()) &&
+                                    slot_inplace_toks[0].size() == size_t(r->pos) &&
+                                    mg_tree_prompt_covered(slot_prompt_end[0], r->pos, slot_chunk_end[0],
+                                                           slot_dspark_start[0], slot_dspark_written[0],
+                                                           df2_swa, df2_cap))
+                                    tree_prompt = slot_prompt_end[0];
+                                if (model_.run_df2_tree_round(r->last_tok, r->pos, cur_k, rem, 0, tree, &r->cancelled,
+                                                              tree_prompt)) {
                                     if (tree.cancelled) {
                                         if (trace_width)
                                             width_traces[r->slot_id].append(r->req_id, r->slot_id,
@@ -1887,6 +1925,11 @@ class OpenAIServer : public HttpServerBase {
                 const auto extent = mg_metal
                     ? mg_draft_commit(drafts, acc, next_tok, rem, [&](int32_t t) { return tok_.is_stop_token(t); })
                     : MgDraftCommit{acc, std::min(acc + 1, rem), false};
+                if (tree.prompt_only_terminal && (!tree_prompt || !tree.rows ||
+                    (!extent.stop && extent.emitted != rem))) {
+                    finish_active_at(0, "Tree DF2 terminal mismatch", 500, "server_error", "tree_commit_failed", false);
+                    continue;
+                }
                 if (tree.rows && (extent.emitted != tree.count || extent.accepted != tree.accepted())) {
                     finish_active_at(0, "Tree DF2 commit mismatch", 500, "server_error", "tree_commit_failed", false);
                     continue;
@@ -1922,6 +1965,17 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (!tree.rows) model_.commit_dspark_context(emitted, r->pos);
                 note_dspark(r->slot_id, r->pos, r->pos + emitted);
+                if (tree.prompt_only_terminal) {
+                    // Keep the original ring eviction bound, target high-water mark,
+                    // and LCP length. Advertise only the projected assistant rows.
+                    slot_dspark_written[0] = r->pos;
+#if defined(WARPGRID_MG_SERVER_PARITY) && defined(WARPGRID_METAL)
+                    if (mg_diag)
+                        fprintf(stderr, "[mg-prompt-terminal] req=%llu prompt=%d start=%d end=%d count=%d stop=%d\n",
+                                (unsigned long long)r->req_id, tree_prompt, slot_dspark_start[0], r->pos,
+                                emitted, int(extent.stop));
+#endif
+                }
                 if (is_df2) {
                     double round_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_vcap0).count();

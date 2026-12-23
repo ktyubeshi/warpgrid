@@ -66,6 +66,9 @@ struct MgTreeRound {
     std::array<int32_t, 8> input{}, output{};
     const char* source = "off";
     bool cancelled = false;
+    // The target path was gathered. Only assistant rows before this
+    // round's position may be used by a subsequent request.
+    bool prompt_only_terminal = false;
     int accepted() const { return count ? count - 1 : 0; }
     int32_t next() const { return output.at(size_t(count - 1)); }
 };

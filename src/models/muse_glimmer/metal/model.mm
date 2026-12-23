@@ -9171,7 +9171,8 @@ std::string MuseGlimmerModel::df2_tree_trace_json() const {
 }
 
 bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int remaining, int slot,
-                                          MgTreeRound& result, const std::atomic<bool>* cancelled) {
+                                          MgTreeRound& result, const std::atomic<bool>* cancelled,
+                                          int reusable_prompt) {
     Impl::TreeScratchScope scratch(*impl_);
     result = {};
     auto& p = *impl_;
@@ -9291,18 +9292,21 @@ bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int re
         }
         const double walk_ms = elapsed();
         if (stop()) return true;
-        bool deferred = false;
+        bool deferred = false, omit_terminal = false;
         if (device_walk) {
             // The target KV and selected taps are already durable. Use
             // the chain's existing deferred projection for the assistant
-            // with exactly the accepted width. Never defer terminal work.
+            // with exactly the accepted width. Terminal work is never deferred.
             if (p.pending_df2_commit.valid) throw std::logic_error("unconsumed DF2 context");
             const int n = int(walk.count);
             const Impl::PendingDf2Commit pc{true, n, pos, 0, 0, 0, true};
-            deferred = n < remaining && n < max_seq_len - pos &&
-                       !mg_tree_detail::stopped(walk.output[n-1], x.params);
+            const bool terminal = n == remaining || mg_tree_detail::stopped(walk.output[n-1], x.params);
+            deferred = !terminal && n < max_seq_len - pos;
+            // The server must guarantee that no future request can read
+            // the suffix. A context limit alone is not an end-of-request.
+            omit_terminal = terminal && cancelled && reusable_prompt > 0 && reusable_prompt <= pos;
             if (deferred) p.pending_df2_commit = pc;
-            else p.submit_df2_commit(pc);
+            else if (!omit_terminal) p.submit_df2_commit(pc);
         } else {
             cb = [p.queue commandBuffer];
             enc = mg_checked_compute(cb, "Metal Tree DF2 gather");
@@ -9325,6 +9329,7 @@ bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int re
         if (chain) ++p.tree_split_calls;
         else if (gpu) ++p.tree_gpu_calls;
         else ++p.tree_cpu_calls;
+        result.prompt_only_terminal = omit_terminal;
         result.rows = int(x.rows);
         result.count = int(walk.count);
         result.depth = int(plan.max_depth);
