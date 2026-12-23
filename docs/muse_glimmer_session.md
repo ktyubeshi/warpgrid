@@ -147,3 +147,51 @@ usage was zero before and after. This is a single diagnostic session,
 with a host build overlapping part of the test. Results from independent
 process pairs on the ordinary server are more suitable for performance
 decisions.
+
+## Staying in the same slot beyond 128K
+
+The Wave 41 build at `c459605` completed both commands above using the
+same M3 Ultra, target, assistant, K=7, one slot, and 2,048-row chunks.
+The 88 prompts that built the longer history matched the Wave 36 run
+on input, IDs, first-score vectors, response hashes and stop. The last
+edit and repeat at 131,072 also matched that run's cold process. The
+88 HTTP requests took 534.38 s in total, versus 761.74 s previously.
+Total prefill rows decreased from 259,072 to 171,008. On strict
+appends alone the server repeated 2,048 shared rows, down from
+87,040.
+
+| Last group | Input | Retained | Computed | Generated | To text (s) |
+|---|---:|---:|---:|---:|---:|
+| Add 4,096 | 124,160 | 120,064 | 4,096 | 43 | 14.637 |
+| Add 512 | 124,672 | 124,160 | 512 | 29 | 2.573 |
+| Edit three turns back | 128,640 | 124,032 | 4,608 | 43 | 16.766 |
+| Add 2,432 | 131,072 | 128,640 | 2,432 | 68 | 9.369 |
+| Edit near the end | 131,072 | 130,944 | 128 | 68 | 1.518 |
+| Repeat | 131,072 | 131,072 | 0 | 68 | 0.696 |
+
+Without resetting the server, the next request added a 566-token
+file and its first edit. The following 31 messages added 57 tokens
+apiece, for 1,767 new tokens and 2,323 repeated rows. Both sessions
+used the same number of prefill rows at every step. Generation counts
+differed. Every one of the 32 replies in each session matched the
+expected one-line function.
+
+| History | Engine TTFT median (s) | Visible median (s) | Visible range (s) | Finish median (s) | Sum of 31 HTTP times (s) | Generated |
+|---|---:|---:|---:|---:|---:|---:|
+| 16K | 0.538 | 1.037 | 0.446–1.655 | 1.132 | 35.830 | 1,694 |
+| 128K | 0.974 | 1.477 | 0.618–2.598 | 1.602 | 50.681 | 1,481 |
+
+Each final request matched a fresh process on generated IDs, stops,
+both channel hashes, argmax and all 202,048 first logits. Max absolute
+and relative L2 error were zero. Swap usage was zero before and after.
+Child RSS is a high-water mark, not a complete device memory accounting.
+
+| History | Final input | Retained | Computed | Generated | To text (s) | Fresh (s) | KV MiB | Peak child RSS GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16K | 18,717 | 18,432 | 285 | 39 | 1.176 | 40.334 | 1,006 | 30.29 |
+| 128K | 133,405 | 133,120 | 285 | 39 | 1.737 | 356.247 | 2,306 | 30.30 |
+
+These are diagnostic timings from one session at each size. They do
+not establish p95 for a fixed request. A long-running conversation
+requires space beyond its nominal input length for subsequent turns
+and generation. Here the larger allocation was 135,168 positions.

@@ -49,3 +49,39 @@ matched fresh execution. This included five GPU greedy and four
 logit readouts. These counters include checks of overlapping regions.
 Across the nine cases the probe checked 1,170,872,832 BF16 words
 and 1,818,432 FP32 logits.
+
+## End-to-end diagnostic on M3 Ultra
+
+The `c459605` build passed 431 Python tests, 441 host checks, the mock
+command test and 103 Metal tests. Four GGUF checks lacked their external
+fixtures. Four kernel tests passed with debug and shader validation in
+separate runs.
+
+Each 32-turn short session preserved prompts, generated IDs, first-score
+vectors, both response channels and stop reasons. Every response contained
+the expected function. Each final prompt also matched its own fresh
+execution. Medians below omit the first request. Totals include it.
+
+| Build | Prefill rows | Repeated rows | Median to text (s) | Median to finish (s) | Total HTTP (s) |
+|---|---:|---:|---:|---:|---:|
+| Wave 36 | 37,008 | 32,152 | 3.265 | 3.356 | 99.724 |
+| Wave 38 | 15,376 | 10,520 | 1.558 | 1.644 | 54.463 |
+| Wave 39 | 10,000 | 5,144 | 1.055 | 1.102 | 43.123 |
+| Wave 41 | 8,336 | 3,480 | 0.849 | 0.929 | 38.602 |
+
+Thirteen requests retained an extra 128 rows each, with a median saving
+of 349 ms to visible output on those changed requests.
+
+After growing a separate session to 16,384 tokens, Wave 39 and Wave 41
+matched on all eleven history requests and all 32 new edits. The first
+file request added 566 tokens. Each later turn added 57. The next table
+covers just those 31 subsequent turns, or 1,767 new prompt tokens.
+
+| Build | Prefill rows | Repeated rows | Median to text (s) | Median to finish (s) | Total HTTP (s) |
+|---|---:|---:|---:|---:|---:|
+| Wave 39 | 5,882 | 4,115 | 1.220 | 1.314 | 41.033 |
+| Wave 41 | 4,090 | 2,323 | 1.037 | 1.132 | 35.830 |
+
+Each build used one diagnostic session. These observations are a check
+of dispatch and response equality. They do not provide a latency
+distribution across independent process pairs.
