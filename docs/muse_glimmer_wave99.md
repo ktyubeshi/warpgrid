@@ -27,6 +27,7 @@ experiment accepts the switch too. It has [known output differences](muse_glimme
 | Original GPU | 2 | Verification including draft and planning, then gather and projection |
 | GPU walk during generation | 1 | Verification, path selection and target cache writes |
 | GPU walk finishing the request | 2 | Verification and target writes, then the final assistant projection |
+| GPU walk with an eligible prompt-only terminal | 1 | Verification and target writes. No later request can read the last assistant projection |
 
 The table describes the successful Tree call. Prompt processing, short
 tails on the chain, calls with a hook, cancellation and flushing an
@@ -47,11 +48,37 @@ The assistant needs exactly the accepted number of rows. During
 generation, the existing pending commit runs at the start of the next
 command, before it consumes the assistant history or overwrites the
 taps. This also works when the next call verifies a chain or generates
-a single final token. At EOS or the sequence or generation limit the
+a single final token. By default, at EOS or a sequence or generation limit the
 Tree call submits and checks the projection immediately. A final scalar
 token can have an additional projection of its own at the end. Dropping
 a cancelled slot discards its unsubmitted Tree projection. Already
 submitted work is checked before the slot can be released.
+
+## Skipping an unused final projection on the server
+
+Set `WARPGRID_MG_TREE_PROMPT_ONLY=1` in addition to the three GPU walk
+settings above and restart the server. Unset it to restore immediate
+projection. It is off by default. This option can remove **one wait per
+completed request** when the last round is a full-width Tree verification
+that reaches EOS or the requested output limit. It leaves one checked
+completion per verification. The CPU reads the decision at that point
+and must check it before emitting tokens.
+
+This applies to the greedy N7 server with a fixed draft width, a single
+slot, no snapshots, and effective `WARPGRID_MG_INPLACE_REUSE=exact+tiled`.
+The previous prompt must be intact and the assistant must cover the
+retained window. An in-flight callback, branch reuse, a raw prefix
+policy, a short chain tail or a context limit alone keeps the original
+behavior. The CLI and regular K7 are unchanged.
+
+For example, suppose the prompt ends at 3,089 and the last round commits
+six inputs starting at 3,180. The target history still ends at 3,186.
+The next request can reuse at most 3,089 rows. The assistant advertises
+coverage only through the first 3,180 rows. The six omitted assistant
+rows have no valid contents. The low end of the ring advances as if the
+writes had occurred, so this cannot expose an evicted window. A raw
+prefix hit at 3,186 would need all six rows, which is why that policy
+cannot use this option. No work is moved past the completion notification.
 
 ## Reproduce the comparison
 
@@ -130,7 +157,16 @@ A prior pending projection can count toward the next prefill. No dispatch
 line is produced for a request cancelled before the first token.
 Compare completed requests on the same inputs, cache policy and round
 history. The eager GPU and device walk runs must agree on prefill waits.
-The decrease in decode waits must match `tree_deferred_commits`.
+The decrease in decode waits normally equals `tree_deferred_commits`.
+To check the prompt-only policy, pass `--prompt-only` in **both** HTTP
+commands and use fresh output directories. Only `tree7-single` enables
+it. For this variant the tool requires both executables to report
+`[mg-tree-prompt-only] requested=1 eligible=1` at startup. Each request
+still needs a qualifying terminal walk. The probe checks the extra
+saved wait against the terminal event
+and the shortened assistant extent at the next admission. The ordinary
+server omits these events. Use the matching diagnostic run to attribute
+a timing difference to this path.
 A disconnect can interrupt different rounds, so its counts are reported
 separately. The ordinary server leaves these diagnostics off.
 
