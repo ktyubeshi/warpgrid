@@ -1,0 +1,50 @@
+#pragma once
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+namespace ink {
+
+// Single writer, one buffer per slot. No token IDs, extra command buffers,
+// GPU counters or per-step I/O. Flush at release (or in bounded batches).
+struct MgWidthTrace {
+    struct Round {
+        int pos, remaining, planned, actual, verified, rows, accepted, committed;
+        const char* source;
+        const char* limit;
+        bool eos;
+    };
+    std::vector<Round> pending;
+    uint64_t id = 0;
+    int index = 0;
+
+    void append(uint64_t request, int slot, Round event) {
+        id = request;
+        pending.push_back(event);
+        if (pending.size() == 1024) flush(slot, false);
+    }
+    void flush(int slot, bool released = true) {
+        for (const auto& r : pending) {
+            fprintf(stderr, "[mg-round] req=%llu slot=%d i=%d pos=%d remaining=%d planned=%d "
+                    "actual=%d verified=%d rows=%d accepted=%d committed=%d source=%s limit=%s end=%s\n",
+                    (unsigned long long)id, slot, index++, r.pos, r.remaining, r.planned, r.actual,
+                    r.verified, r.rows, r.accepted, r.committed, r.source, r.limit,
+                    r.eos ? "eos" : (r.committed == r.remaining ? "length" : "none"));
+        }
+        pending.clear();
+        if (released) index = 0;
+    }
+};
+
+inline const char* mg_width_limit(int configured, int planned, int actual, int verified,
+                                  int remaining, int available, bool history, bool batch) {
+    if (history) return "history";
+    if (verified < actual) return "verify";
+    if (actual < planned && actual + 1 == available) return "context";
+    if (actual < planned && actual + 1 == remaining) return "budget";
+    if (actual < planned) return batch ? "batch" : "proposal";
+    return planned < configured ? "adaptive" : "none";
+}
+
+} // namespace ink

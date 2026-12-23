@@ -1,5 +1,6 @@
 #pragma once
 #include "json.hpp"
+#include "models/muse_glimmer/draft_width.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>

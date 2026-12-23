@@ -7,6 +7,7 @@
 #include "models/ergo/hicache.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
+#include "models/muse_glimmer/width_trace.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
@@ -187,6 +188,14 @@ class OpenAIServer : public HttpServerBase {
                                  prefix_cache.total_blocks());
         std::vector<float> logits;
         std::vector<float> verify_logits;
+#if defined(WARPGRID_METAL)
+        const bool mg_metal = tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer;
+        const char* trace_width_env = mg_metal ? std::getenv("WARPGRID_MG_WIDTH_TRACE") : nullptr;
+        const bool trace_width = trace_width_env && std::strcmp(trace_width_env, "1") == 0;
+#else
+        constexpr bool mg_metal = false, trace_width = false;
+#endif
+        std::vector<MgWidthTrace> width_traces(trace_width ? max_slots : 0);
 
         auto ensure_blocks = [&](int sid, int end_pos) -> bool {
             int needed = (end_pos + kKvBlockSize - 1) / kKvBlockSize;
@@ -238,6 +247,7 @@ class OpenAIServer : public HttpServerBase {
             metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
         };
         auto release_slot = [&](int sid, bool keep_inplace = true) {
+            if (trace_width) width_traces[sid].flush(sid);
             if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
                 slot_inplace_toks[sid].clear();
@@ -270,7 +280,7 @@ class OpenAIServer : public HttpServerBase {
             int sid = r->slot_id;
             r->mark_done(err, status, type, code);
             if (sid >= 0 && sid < max_slots) {
-                release_slot(sid, keep_inplace);
+                release_slot(sid, keep_inplace && !(mg_metal && r->cancelled.load(std::memory_order_relaxed)));
             }
             active.erase(active.begin() + (ptrdiff_t)idx);
         };
@@ -1055,7 +1065,7 @@ class OpenAIServer : public HttpServerBase {
                 auto& r = active[0];
                 if (r->cancelled) {
                     r->mark_done();
-                    release_slot(r->slot_id);
+                    release_slot(r->slot_id, !mg_metal);
                     active.clear();
                     continue;
                 }
@@ -1083,6 +1093,9 @@ class OpenAIServer : public HttpServerBase {
                         model_.draft_k, rem, ctx_rem, kMaxDraftTokens, kMaxDraftTokens - 1);
                 }
 #endif
+                const int planned_k = is_df2 && cur_k == std::min(model_.draft_k, ctx_rem)
+                    ? model_.draft_k : cur_k;
+                if (mg_metal) cur_k = mg_round_candidates(cur_k, rem, ctx_rem + 1);
                 if (cur_k >= 1) {
                 constexpr int target_rows = std::max(kMaxDraftTokens, kMgW8MaxVerifyWidth);
                 int32_t drafts[target_rows], verify_in[target_rows], verify_out[target_rows];
@@ -1241,6 +1254,19 @@ class OpenAIServer : public HttpServerBase {
                     acc = sr.accepted;
                     next_tok = sr.next_token;
                 }
+                if (mg_metal && r->cancelled.load(std::memory_order_relaxed)) {
+                    // The verifier has already written tentative target KV.
+                    // Invalidate this slot before any subsequent admission.
+                    if (trace_width)
+                        width_traces[r->slot_id].append(r->req_id, r->slot_id,
+                            {r->pos, rem, planned_k, cur_k, verify_k, verify_k + 1, 0, 0, "cancel", "cancel", false});
+                    finish_active_at(0, "", 500, "server_error", "cancelled", false);
+                    continue;
+                }
+                const auto extent = mg_metal
+                    ? mg_draft_commit(drafts, acc, next_tok, rem, [&](int32_t t) { return tok_.is_stop_token(t); })
+                    : MgDraftCommit{acc, std::min(acc + 1, rem), false};
+                acc = extent.accepted;
                 r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                 r->spec_drafted.fetch_add(verify_k, std::memory_order_relaxed);
                 r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
@@ -1249,11 +1275,15 @@ class OpenAIServer : public HttpServerBase {
                     if (acc == verify_k && r->dyn_k < model_.draft_k) r->dyn_k++;
                     else if (acc <= verify_k - 2 && r->dyn_k > 3) r->dyn_k--;
                 }
-                int emitted = std::min(acc + 1, std::max(1, rem));
-                if (did_w8_cpu_verify) {
-                    for (int j = 0; j < acc; ++j) {
-                        if (tok_.is_stop_token(drafts[j])) { emitted = j + 1; break; }
-                    }
+                const int emitted = extent.emitted;
+                if (trace_width) {
+                    const int actual = (did_w8_cpu_verify || !is_df2) ? verify_k : cur_k;
+                    const char* source = did_w8_cpu_verify ? "history" : !is_df2 ? "ngram"
+                        : did_chained_verify ? "chained" : need_logits_verify ? "sampled" : "df2";
+                    width_traces[r->slot_id].append(r->req_id, r->slot_id,
+                        {r->pos, rem, planned_k, actual, verify_k, verify_k + 1, acc, emitted, source,
+                         mg_width_limit(model_.draft_k, planned_k, actual, verify_k, rem, ctx_rem + 1,
+                                        did_w8_cpu_verify, false), extent.stop});
                 }
                 if (emitted < verify_k + 1) model_.rollback_conv_states(emitted);
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
@@ -1334,6 +1364,7 @@ class OpenAIServer : public HttpServerBase {
                     min_ctx_rem = std::min(min_ctx_rem, std::max(0, model_.max_seq_len - r->pos - 1));
                 }
                 int eff_rem = std::min((B > 1 && min_rem >= 1) ? model_.draft_k : min_rem, min_ctx_rem);
+                if (mg_metal) eff_rem = mg_round_candidates(model_.draft_k, min_rem, min_ctx_rem + 1);
                 int batch_k = select_batch_verify_k(!model_.dflash2_dir.empty(), B, model_.draft_k, eff_rem, model_.max_batch_tokens);
                 if constexpr (requires(const ModelT& m) { m.effective_batch_draft_k(B, batch_k, any_stochastic); }) {
                     batch_k = model_.effective_batch_draft_k(B, batch_k, any_stochastic);
@@ -1532,7 +1563,25 @@ class OpenAIServer : public HttpServerBase {
                             next_tok = batch_sr[b].next_token;
                         }
                         int rem_b = r->max_tokens - r->generated;
-                        int emitted = std::min(acc + 1, std::max(1, rem_b));
+                        if (mg_metal && r->cancelled.load(std::memory_order_relaxed)) {
+                            if (trace_width)
+                                width_traces[r->slot_id].append(r->req_id, r->slot_id,
+                                    {r->pos, rem_b, model_.draft_k, draft_k_batch, batch_k, L, 0, 0, "cancel", "cancel", false});
+                            finish_active_at(dec_indices[b], "", 500, "server_error", "cancelled", false);
+                            continue;
+                        }
+                        const auto extent = mg_metal
+                            ? mg_draft_commit(drafts[b], acc, next_tok, rem_b, [&](int32_t t) { return tok_.is_stop_token(t); })
+                            : MgDraftCommit{acc, std::min(acc + 1, rem_b), false};
+                        acc = extent.accepted;
+                        const int emitted = extent.emitted;
+                        if (trace_width) {
+                            const int configured = model_.draft_k;
+                            width_traces[r->slot_id].append(r->req_id, r->slot_id,
+                                {r->pos, rem_b, configured, draft_k_batch, batch_k, L, acc, emitted, "batch",
+                                 mg_width_limit(configured, configured, draft_k_batch, batch_k, min_rem,
+                                                min_ctx_rem + 1, false, true), extent.stop});
+                        }
                         r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                         r->spec_drafted.fetch_add(batch_k, std::memory_order_relaxed);
                         r->spec_accepted.fetch_add(acc, std::memory_order_relaxed);
@@ -1725,7 +1774,7 @@ class OpenAIServer : public HttpServerBase {
                     }
                     if (r->cancelled) {
                         r->mark_done();
-                        release_slot(r->slot_id);
+                        release_slot(r->slot_id, !mg_metal);
                         active.erase(active.begin() + (ptrdiff_t)ai);
                         continue;
                     }

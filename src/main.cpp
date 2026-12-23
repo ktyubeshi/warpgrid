@@ -3090,11 +3090,19 @@ int main(int argc, char** argv) {
 #endif
             mgmodel.dflash2_dir = dflash2_dir;
             mgmodel.spec_ngram = spec_ngram;
+#if defined(WARPGRID_METAL)
+            static_assert(ink::kMaxDraftTokens == ink::kMgDraftRows);
+            const bool mg_explicit_k = ink::auto_opt::has_flag(auto_explicit_flags, ink::auto_opt::ExplicitFlag::DraftK);
+            const auto mg_width_request = ink::mg_draft_width(draft_k, !dflash2_dir.empty(), spec_ngram,
+                                                               bench_mode, ink::kMaxDraftTokens);
+            mgmodel.draft_k = mg_width_request.configured;
+#else
             const int default_mg_k = !dflash2_dir.empty() ? (bench_mode ? 15 : 7) : (spec_ngram ? 5 : 0);
             mgmodel.draft_k = (draft_k > 0) ? draft_k : default_mg_k;
             if (!bench_mode && bench_prefill == 0 && mgmodel.draft_k > 7) {
                 mgmodel.draft_k = 7;
             }
+#endif
 #if defined(WARPGRID_METAL)
             int mg_chunk = max_chunk_explicit ? max_chunk : 2048;
             mgmodel.enable_prefix_snapshots = !(bench_mode || bench_prefill > 0);
@@ -3104,6 +3112,16 @@ int main(int argc, char** argv) {
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
 #if defined(WARPGRID_METAL)
+            const auto mg_width = ink::mg_draft_width(draft_k, mgmodel.df2.loaded, spec_ngram, bench_mode,
+                                                       ink::kMaxDraftTokens, mgmodel.df2.block_size,
+                                                       mgmodel.target_verify_capacity);
+            if (mg_width.configured != mgmodel.draft_k)
+                throw std::runtime_error("Muse draft width inconsistent after model load");
+            fprintf(stderr, "[mg-width] requested=%s selected=%d configured=%d limit=%s "
+                    "block=%d scratch_rows=%d source=%s\n",
+                    mg_explicit_k ? std::to_string(draft_k).c_str() : "omitted", mg_width.selected,
+                    mg_width.configured, mg_width.limit, mgmodel.df2.loaded ? mgmodel.df2.block_size : 0,
+                    mgmodel.target_verify_capacity, mgmodel.df2.loaded ? "df2" : spec_ngram ? "ngram" : "plain");
             if (!bench_prepack_micro_path.empty()) {
                 mgmodel.run_prepack_microbench(bench_prepack_micro_path);
                 return 0;
@@ -3206,6 +3224,8 @@ int main(int argc, char** argv) {
                    << ",\"max_seq_len\":" << mgmodel.max_seq_len
                    << ",\"max_chunk\":" << mgmodel.max_batch_tokens
                    << ",\"max_slots\":" << mgmodel.max_slots
+                   << ",\"draft_k_requested\":" << (mg_explicit_k ? std::to_string(draft_k) : "null")
+                   << ",\"draft_k_limit\":\"" << mg_width.limit << "\""
                    << ",\"draft_k\":" << mgmodel.draft_k
                    << ",\"dflash2_loaded\":" << (mgmodel.df2.loaded ? "true" : "false")
                    << ",\"env\":" << wg_warpgrid_env_json() << "}"
@@ -3764,11 +3784,12 @@ int main(int argc, char** argv) {
                         int gen_steps = 0;
                         int spec_rounds = 0;
                         int spec_accepted = 0;
+                        int scalar_fallbacks = 0;
                         std::string stop_reason = "length";
                         std::string trial_fallback_note = engram_init_failed ? "engram_init_failed"
                             : (w8_env.mode != ink::MgW8RouteMode::Off && !w8_route.active() ? w8_reason_str : "");
                         struct RoundRec {
-                            int draft_k, verify_k, verify_m, accepted, committed, emitted;
+                            int planned_k, draft_k, verify_k, verify_m, accepted, committed, emitted;
                             double draft_ms, verify_ms, commit_ms, round_ms;
                             std::string stop_r;
                             const char* source;
@@ -3796,12 +3817,22 @@ int main(int argc, char** argv) {
                                 if (tok.is_stop_token(next_tok)) { stop_reason = "eos"; break; }
                                 const int rem_out = std::max(1, bench_tokens - (gen_steps + 1));
                                 const int ctx_rem = std::max(0, mgmodel.max_seq_len - pos - 1);
-                                const int cur_dk = is_fixed
+                                const int planned_dk = is_fixed
                                     ? std::min(cfg_k, std::max(0, ctx_rem))
                                     : (use_dctrl
                                            ? dctrl.select_draft_k(cfg_k, rem_out, ctx_rem, mgmodel.df2.block_size, ink::kMaxDraftTokens - 1)
                                            : ink::mg_m3_clamp_adaptive_k(cfg_k, rem_out, ctx_rem, mgmodel.df2.block_size, ink::kMaxDraftTokens - 1));
-                                if (cur_dk <= 0) break;
+                                const int cur_dk = ink::mg_round_candidates(planned_dk, rem_out, mgmodel.max_seq_len - pos);
+                                if (cur_dk <= 0) {
+                                    if (pos >= mgmodel.max_seq_len) break;
+                                    next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
+                                    mgmodel.commit_dspark_context(1, pos++, 0, 0);
+                                    ++scalar_fallbacks;
+                                    gen_ids.push_back(next_tok);
+                                    ++gen_steps;
+                                    if (tok.is_stop_token(next_tok)) stop_reason = "eos";
+                                    continue;
+                                }
                                 const int32_t round_anchor = next_tok;
                                 auto tr0 = std::chrono::steady_clock::now();
 
@@ -4015,6 +4046,7 @@ int main(int argc, char** argv) {
                                         r_draft_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tr_d1 - te0).count();
                                         draft_ms = (double)r_draft_ns / 1e6;
                                         if (nd <= 0) {
+                                            ++scalar_fallbacks;
                                             next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
                                             mgmodel.commit_dspark_context(1, pos, 0, 0);
                                             if (shadow_ok || bypass_ok) {
@@ -4046,21 +4078,11 @@ int main(int argc, char** argv) {
                                 }
                                 int acc = 0;
                                 while (acc < vk && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
-                                int emitted_kv = acc + 1;
                                 auto tr_c0 = std::chrono::steady_clock::now();
-                                int kept_preview = 0;
-                                bool preview_eos = false;
-                                for (int i = 0; i < acc && gen_steps + 1 + kept_preview < bench_tokens; ++i) {
-                                    ++kept_preview;
-                                    if (tok.is_stop_token(drafts[(size_t)i])) { preview_eos = true; break; }
-                                }
-                                if (!preview_eos && gen_steps + 1 + kept_preview < bench_tokens) {
-                                    ++kept_preview;
-                                    if (tok.is_stop_token(vout[(size_t)acc])) preview_eos = true;
-                                }
-                                if (preview_eos || gen_steps + 1 + kept_preview >= bench_tokens) {
-                                    emitted_kv = std::max(1, std::min(emitted_kv, kept_preview));
-                                }
+                                const auto extent = ink::mg_draft_commit(drafts.data(), acc, vout[(size_t)acc], rem_out,
+                                    [&](int32_t id) { return tok.is_stop_token(id); });
+                                acc = extent.accepted;
+                                const int emitted_kv = extent.emitted;
                                 mgmodel.rollback_conv_states(emitted_kv, 0);
                                 mgmodel.commit_dspark_context(emitted_kv, pos, 0, 0);
                                 auto tr_c1 = std::chrono::steady_clock::now();
@@ -4079,7 +4101,7 @@ int main(int argc, char** argv) {
                                     if (need_engram_idx && !r_anchor_appended_inflight) {
                                         engram_idx.append_token(round_anchor);
                                     }
-                                    for (int i = 0; i < acc; ++i) {
+                                    for (int i = 0; i < emitted_kv - 1; ++i) {
                                         lookup_hist.push_back(drafts[(size_t)i]);
                                         if (need_engram_idx) engram_idx.append_token(drafts[(size_t)i]);
                                     }
@@ -4187,7 +4209,9 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 pos += emitted_kv;
-                                if (log_trial) rounds.push_back({cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop, r_source, w8_dec.lookup_ns});
+                                if (broke_eos) rstop = stop_reason = "eos";
+                                else if (gen_steps + 1 >= bench_tokens) rstop = "length";
+                                if (log_trial) rounds.push_back({planned_dk, cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop, r_source, w8_dec.lookup_ns});
                                 if (broke_eos) break;
                             }
                         } else {
@@ -4266,6 +4290,7 @@ int main(int argc, char** argv) {
                                << ",\"decode_ms\":" << d_ms
                                << ",\"tail_flush_ms\":" << tail_flush_ms
                                << ",\"emitted\":" << gen_steps
+                               << ",\"scalar_fallbacks\":" << scalar_fallbacks
                                << ",\"spec_rounds\":" << spec_rounds
                                << ",\"mean_accepted\":" << (spec_rounds > 0 ? (double)spec_accepted / (double)spec_rounds : 0.0)
                                << ",\"stop_reason\":\"" << stop_reason << "\""
@@ -4283,6 +4308,7 @@ int main(int argc, char** argv) {
                                    << ",\"variant\":" << (bench_variant.empty() ? "null" : ("\"" + wg_json_escape(bench_variant) + "\""))
                                    << ",\"case_id\":\"" << wg_json_escape(case_id_s) << "\""
                                    << ",\"trial_idx\":" << trial_idx
+                                   << ",\"planned_k\":" << rr.planned_k
                                    << ",\"draft_k\":" << rr.draft_k
                                    << ",\"source\":\"" << rr.source << "\""
                                    << ",\"w8_lookup_ns\":" << rr.lookup_ns
@@ -4501,16 +4527,19 @@ int main(int argc, char** argv) {
 #if defined(WARPGRID_METAL) || defined(WARPGRID_ROCM)
                 if (mgmodel.max_dspark_slots() > 0 && mgmodel.draft_k > 0) {
                     mgmodel.commit_dspark_context((int)prompt_ids.size(), 0, 0, 0);
-                    const int k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
-                    std::vector<int32_t> drafts((size_t)k);
-                    std::vector<int32_t> vin((size_t)(k + 1));
-                    std::vector<int32_t> vout((size_t)(k + 1));
+                    const int max_k = mgmodel.effective_batch_draft_k(1, mgmodel.draft_k);
+                    std::vector<int32_t> drafts((size_t)max_k);
+                    std::vector<int32_t> vin((size_t)(max_k + 1));
+                    std::vector<int32_t> vout((size_t)(max_k + 1));
                     while (gen_steps + 1 < bench_tokens) {
                         if (tok.is_stop_token(next_tok)) break;
+                        if (pos >= mgmodel.max_seq_len) break;
+                        const int remaining = bench_tokens - gen_steps - 1;
+                        const int k = ink::mg_round_candidates(max_k, remaining, mgmodel.max_seq_len - pos);
                         int nd = 0;
                         bool did_chained = false;
 #if defined(WARPGRID_METAL)
-                        if (!profile_mode && mgmodel.df2.loaded) {
+                        if (k > 0 && !profile_mode && mgmodel.df2.loaded) {
                             if (mgmodel.draft_and_verify_greedy_round(next_tok, pos, k, drafts.data(), vout.data(), 0)) {
                                 nd = k;
                                 did_chained = true;
@@ -4518,7 +4547,7 @@ int main(int argc, char** argv) {
                         }
 #endif
                         if (!did_chained) {
-                            nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
+                            if (k > 0) nd = mgmodel.try_draft_tokens(next_tok, pos, k, drafts.data(), 0);
                             if (nd <= 0) {
                                 next_tok = mgmodel.forward_and_greedy(&next_tok, 1, pos, 0);
                                 mgmodel.commit_dspark_context(1, pos, 0, 0);
@@ -4533,7 +4562,10 @@ int main(int argc, char** argv) {
                         }
                         int acc = 0;
                         while (acc < nd && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
-                        int emitted = acc + 1;
+                        const auto extent = ink::mg_draft_commit(drafts.data(), acc, vout[(size_t)acc], remaining,
+                            [&](int32_t id) { return tok.is_stop_token(id); });
+                        acc = extent.accepted;
+                        const int emitted = extent.emitted;
                         mgmodel.rollback_conv_states(emitted, 0);
                         mgmodel.commit_dspark_context(emitted, pos, 0, 0);
                         ++spec_rounds;

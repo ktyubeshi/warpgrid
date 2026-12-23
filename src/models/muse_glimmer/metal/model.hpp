@@ -202,7 +202,8 @@ public:
     bool snapshots_include_dspark() const { return df2.loaded; }
     int effective_batch_draft_k(int batch_size, int requested_k, bool = false) const {
         if (df2.loaded && requested_k > 0 && batch_size >= 1) {
-            return std::min(requested_k, std::max(1, df2.block_size - 1));
+            return mg_draft_width(requested_k, true, false, true, kMgDraftRows,
+                                  df2.block_size, target_verify_capacity).configured;
         }
         return (spec_ngram && batch_size == 1 && requested_k > 0) ? std::min(requested_k, 7) : 0;
     }

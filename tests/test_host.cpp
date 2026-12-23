@@ -26126,6 +26126,63 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(128, 40, 0), 0);
         EXPECT_EQ(ink::deepseek_v41_exact_decoder_suffix_min_rows(0, 40, 20), 0);
     });
+    run_test("muse_glimmer_draft_width_contract", []() {
+        using ink::mg_draft_width;
+        constexpr int rows = ink::kMaxDraftTokens;
+        EXPECT_EQ(rows, ink::kMgDraftRows);
+        EXPECT_EQ(mg_draft_width(0, true, false, false, rows).configured, 7);
+        EXPECT_EQ(mg_draft_width(0, true, false, true, rows).configured, 15);
+        EXPECT_EQ(mg_draft_width(0, false, true, false, rows).configured, 5);
+        EXPECT_EQ(mg_draft_width(15, false, true, false, rows).configured, 7);
+        EXPECT_EQ(mg_draft_width(15, false, false, false, rows).configured, 0);
+        for (int k : {1, 3, 7, 8, 15, 16, 99999}) {
+            for (int block : {2, 8, 16, 32}) {
+                for (int scratch : {2, 8, 16, 64}) {
+                    const auto w = mg_draft_width(k, true, false, false, rows, block, scratch);
+                    EXPECT_EQ(w.selected, k);
+                    EXPECT_EQ(w.configured, std::min({k, rows - 1, block - 1, scratch - 1}));
+                }
+            }
+        }
+        EXPECT_EQ(std::string(mg_draft_width(16, true, false, false, rows).limit), "array");
+        EXPECT_EQ(std::string(mg_draft_width(15, true, false, false, rows, 8).limit), "block");
+        EXPECT_EQ(std::string(mg_draft_width(15, true, false, false, rows, 16, 8).limit), "scratch");
+        for (auto values : {std::array{-1,16,16}, std::array{1,1,16}, std::array{15,8,1}}) {
+            bool rejected = false;
+            try { mg_draft_width(values[0], true, false, false, rows, values[1], values[2]); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            EXPECT_TRUE(rejected);
+        }
+        for (std::string value : {"-1", "0", "1", "null", "false", "2.9", "2147483648", "\"8\""}) {
+            bool rejected = false;
+            try { ink::mg_assistant_block_size(json::parse("{\"block_size\":" + value + "}")); }
+            catch (const std::runtime_error&) { rejected = true; }
+            EXPECT_TRUE(rejected);
+        }
+        EXPECT_EQ(ink::mg_assistant_block_size(json::parse("{}")), 16);
+        EXPECT_EQ(ink::mg_assistant_block_size(json::parse(R"({"block_size":8})")), 8);
+    });
+
+    run_test("muse_glimmer_verify_tail_and_eos", []() {
+        for (int rem = 0; rem <= 18; ++rem) {
+            for (int room = 0; room <= 18; ++room) {
+                const int k = ink::mg_round_candidates(15, rem, room);
+                EXPECT_EQ(k, std::max(0, std::min({15, rem - 1, room - 1})));
+            }
+        }
+        const int32_t ids[] = {1,2,3,4,5};
+        for (int rem = 0; rem <= 6; ++rem) {
+            for (int accepted = 0; accepted <= 5; ++accepted) {
+                for (int stop = 1; stop <= 7; ++stop) {
+                    const auto e = ink::mg_draft_commit(ids, accepted, 6, rem, [stop](int32_t id) { return id == stop; });
+                    EXPECT_EQ(e.accepted, std::min({rem, stop, accepted}));
+                    EXPECT_EQ(e.emitted, std::min({rem, stop, accepted + 1}));
+                    EXPECT_EQ(e.stop, (stop <= rem && stop <= accepted) || (stop == 6 && rem > accepted));
+                }
+            }
+        }
+    });
+
     run_test("muse_glimmer_model_family_and_config", []() {
         EXPECT_EQ((int)ink::classify_arch("muse_glimmer"), (int)ink::ModelFamily::MuseGlimmer);
         EXPECT_EQ((int)ink::classify_arch("muse_glimmer_text"), (int)ink::ModelFamily::MuseGlimmer);

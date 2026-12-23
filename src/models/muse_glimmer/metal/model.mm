@@ -6035,7 +6035,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
         if (jc.contains("dflash_config") && jc["dflash_config"].is_object()) {
             const auto& dc = jc["dflash_config"];
-            impl_->df2_block = dc["block_size"].as_int(16);
+            // Preserve the checkpoint value for diagnostics. No caller can
+            // submit more rows than the fixed draft arrays can hold.
+            df2.block_size = mg_assistant_block_size(dc);
+            impl_->df2_block = std::min(df2.block_size, kMgDraftRows);
             impl_->df2_mask_id = dc["mask_token_id"].as_int(201818);
             impl_->df2_group_size = dc["conv_group_size"].as_int(16);
             impl_->df2_sel_rank = dc["selector_rank"].as_int(256);
@@ -6160,12 +6163,12 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
         impl_->df2_loaded = true;
         df2.loaded = true;
-        df2.block_size = impl_->df2_block;
         df2.window = impl_->df2_window;
-        if (draft_k <= 0) draft_k = std::max(1, impl_->df2_block - 1);
+        draft_k = mg_draft_width(draft_k, true, false, true, kMgDraftRows, df2.block_size,
+                                 std::min(target_verify_capacity, impl_->df2_aux_stride)).configured;
         fprintf(stderr,
                 "[warpgrid] MuseGlimmer DFlash2 loaded: %d layers, block=%d, mask=%d, taps=%u, window=%d, draft_k=%d\n",
-                impl_->df2_num_layers, impl_->df2_block, impl_->df2_mask_id, n_taps, impl_->df2_window, draft_k);
+                impl_->df2_num_layers, df2.block_size, impl_->df2_mask_id, n_taps, impl_->df2_window, draft_k);
     }
 
     if (impl_->prefill_gemm_mode != 0 && impl_->metal4_lib &&
@@ -7345,7 +7348,9 @@ int MuseGlimmerModel::try_draft_tokens(
     int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
     if (impl_->df2_loaded) {
         if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
-        const int nd = std::min(num_draft, std::max(1, impl_->df2_block - 1));
+        if (anchor_pos < 0 || anchor_pos >= max_seq_len) return 0;
+        const int nd = std::min({num_draft, impl_->df2_block - 1, max_seq_len - anchor_pos - 1});
+        if (nd < 1) return 0;
         draft_tokens(anchor_tok, anchor_pos, nd, h_out_drafts, slot_id);
         return nd;
     }
@@ -7698,7 +7703,8 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
     int32_t* h_out_drafts, int32_t* h_out_verify, int slot_id) {
     if (impl_->gpu_df2_verify_mode != MgGpuDf2VerifyMode::Chained ||
         !impl_->df2_loaded || spec_ngram || profile_stages ||
-        slot_id != 0 || k < 1 || k >= impl_->df2_block ||
+        slot_id != 0 || k < 1 || k >= impl_->df2_block || start_pos < 0 ||
+        k >= max_seq_len - start_pos || k >= target_verify_capacity || k >= impl_->df2_aux_stride ||
         (k + 1) > std::max(max_slots, 16) ||
         (k + 1) > std::max(max_batch_tokens, std::max(max_slots, 16)) ||
         impl_->df2_sel_rank <= 0 || impl_->df2_sel_rank > 512 ||
