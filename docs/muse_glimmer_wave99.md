@@ -19,6 +19,9 @@ previous path in place. Check the effective tree mode as well. Unset
 unset all three variables to return to the regular chain. The 15-node
 experiment accepts the switch too. It has [known output differences](muse_glimmer_wave60.md).
 
+For a separate comparison of GPU execution time at the same number of
+waits, see [eight-row INT4 verification](muse_glimmer_eight_row.md).
+
 ## When the CPU waits
 
 | Mode | Waits in one full Tree round | Work at the boundaries |
