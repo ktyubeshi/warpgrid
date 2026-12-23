@@ -38,6 +38,21 @@ uint64_t g_test_res_bf16_budget_bytes = 0u;
 std::mutex g_test_prepack_mu;
 uint64_t g_test_prepack_budget_bytes = 0u;
 
+// A nil encoder silently drops every dispatch, even if the empty buffer completes.
+inline id<MTLComputeCommandEncoder> mg_checked_compute(id<MTLCommandBuffer> cb, const char* op) {
+    if (!cb) throw std::runtime_error(std::string(op) + " command buffer unavailable");
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) throw std::runtime_error(std::string(op) + " compute encoder unavailable");
+    return enc;
+}
+
+// Only call after the existing wait. Never read results from a failed submission.
+inline void mg_require_completed(id<MTLCommandBuffer> cb, const char* op) {
+    if (cb && cb.status == MTLCommandBufferStatusCompleted && cb.error == nil) return;
+    const char* detail = cb.error.localizedDescription.UTF8String;
+    throw std::runtime_error(std::string(op) + " failed (" + (detail ? detail : "not completed") + ")");
+}
+
 inline float mg_bf16_bits_to_f32(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
     float f;
@@ -2514,8 +2529,7 @@ struct MuseGlimmerModel::Impl {
 
         id<MTLComputeCommandEncoder> begin() {
             cb = [model.queue commandBuffer];
-            enc = [cb computeCommandEncoder];
-            if (!enc) throw std::runtime_error("Metal profile encoder unavailable");
+            enc = mg_checked_compute(cb, "Metal profile");
             return enc;
         }
         void finish(bool dequant = false) {
@@ -2523,9 +2537,7 @@ struct MuseGlimmerModel::Impl {
             [cb commit];
             [cb waitUntilCompleted];
             model.record_cb_completed(cb);
-            if (cb.status != MTLCommandBufferStatusCompleted)
-                throw std::runtime_error(std::string("Metal profile command failed: ") +
-                                         (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
+            mg_require_completed(cb, "Metal profile command");
             if (cb.GPUEndTime > cb.GPUStartTime) {
                 const double ms = (cb.GPUEndTime - cb.GPUStartTime) * 1e3;
                 total += ms;
@@ -4378,6 +4390,8 @@ struct MuseGlimmerModel::Impl {
     }
 
     void encode_df2_commit_context(id<MTLComputeCommandEncoder> enc, const PendingDf2Commit& pc) {
+        if (!df2_loaded || !b_aux_taps || pc.count <= 0)
+            throw std::runtime_error("Metal DF2 commit missing taps or rows");
         const uint32_t T = (uint32_t)pc.count;
         const uint32_t D = (uint32_t)df2_hidden;
         const uint32_t n_taps = (uint32_t)df2_target_layer_ids.size();
@@ -4453,20 +4467,34 @@ struct MuseGlimmerModel::Impl {
         }
     }
 
-    void flush_pending_df2_commit() {
+    // A failed command is fatal to the worker. Do not retry a descriptor
+    // after a fused forward may already have overwritten its source taps.
+    void encode_pending_df2_commit(id<MTLComputeCommandEncoder> enc) {
         if (!pending_df2_commit.valid) return;
-        PendingDf2Commit pc = pending_df2_commit;
+        const auto pc = pending_df2_commit;
         pending_df2_commit.valid = false;
-        if (!queue || !df2_loaded || !b_aux_taps || pc.count <= 0) return;
+        encode_df2_commit_context(enc, pc);
+        if (trace_dispatch) df2_pipelined_commits_calls++;
+    }
+
+    void submit_df2_commit(const PendingDf2Commit& pc) {
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc = mg_checked_compute(cb, "Metal DF2 commit");
             encode_df2_commit_context(enc, pc);
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
             record_cb_completed(cb);
+            mg_require_completed(cb, "Metal DF2 commit");
         }
+    }
+
+    void flush_pending_df2_commit() {
+        if (!pending_df2_commit.valid) return;
+        const auto pc = pending_df2_commit;
+        pending_df2_commit.valid = false;
+        submit_df2_commit(pc);
     }
 
     int encode_df2_draft_to_topk(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
@@ -4925,15 +4953,8 @@ struct MuseGlimmerModel::Impl {
         if (!do_prof) {
             @autoreleasepool {
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                if (pending_df2_commit.valid) {
-                    PendingDf2Commit pc = pending_df2_commit;
-                    pending_df2_commit.valid = false;
-                    if (df2_loaded && b_aux_taps && pc.count > 0) {
-                        encode_df2_commit_context(enc, pc);
-                        if (trace_dispatch) df2_pipelined_commits_calls++;
-                    }
-                }
+                id<MTLComputeCommandEncoder> enc = mg_checked_compute(cb, "Metal forward");
+                encode_pending_df2_commit(enc);
                 encode_forward_single_slot_enc(enc, cfg, T, start_pos, slot_id, need, aux_row_offset);
                 [enc endEncoding];
                 [cb commit];
@@ -4949,11 +4970,8 @@ struct MuseGlimmerModel::Impl {
                 }
                 [cb waitUntilCompleted];
                 record_cb_completed(cb);
+                mg_require_completed(cb, "Metal forward");
                 if (hook_ep) std::rethrow_exception(hook_ep);
-                if (cb.status != MTLCommandBufferStatusCompleted) {
-                    throw std::runtime_error(std::string("Metal command buffer failed: ") +
-                                             (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
-                }
             }
             return;
         }
@@ -5112,7 +5130,7 @@ struct MuseGlimmerModel::Impl {
 
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc = mg_checked_compute(cb, "Metal batch decode");
 
             MgEmbedParams ep{B, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
             [enc setComputePipelineState:(embed_tokens.is_int4 ? int4_psos.p_embed : p_embed)];
@@ -5229,10 +5247,7 @@ struct MuseGlimmerModel::Impl {
             [cb commit];
             [cb waitUntilCompleted];
             record_cb_completed(cb);
-            if (cb.status != MTLCommandBufferStatusCompleted) {
-                throw std::runtime_error(std::string("Metal batch decode failed: ") +
-                                         (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
-            }
+            mg_require_completed(cb, "Metal batch decode");
         }
     }
 };
@@ -5240,7 +5255,15 @@ struct MuseGlimmerModel::Impl {
 MuseGlimmerModel::MuseGlimmerModel() : impl_(std::make_unique<Impl>()) {}
 MuseGlimmerModel::~MuseGlimmerModel() {
     if (impl_) {
-        impl_->flush_pending_df2_commit();
+        // A final deferred cache write has no consumer after teardown.
+        // Preserve best-effort trace accounting without throwing from destruction.
+        try {
+            impl_->flush_pending_df2_commit();
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[warpgrid] DF2 cleanup failed (%s)\n", e.what());
+        } catch (...) {
+            fprintf(stderr, "[warpgrid] DF2 cleanup failed\n");
+        }
         impl_->print_dispatch_trace();
     }
 }
@@ -6758,6 +6781,7 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
         id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        if (!cb || !bl) throw std::runtime_error("Metal cache reset blit unavailable");
         for (const auto& lw : impl_->layers) {
             const size_t slot_bytes = (size_t)lw.slot_stride * 2u;
             const size_t off = (size_t)slot_id * slot_bytes;
@@ -6780,6 +6804,7 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
         [cb commit];
         [cb waitUntilCompleted];
         impl_->record_cb_completed(cb);
+        mg_require_completed(cb, "Metal cache reset");
     }
 }
 
@@ -7380,7 +7405,8 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
 }
 
 void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
-    if (!impl_->df2_loaded || !impl_->b_aux_taps || count <= 0) return;
+    if (!impl_->df2_loaded || count <= 0) return;
+    if (!impl_->b_aux_taps) throw std::runtime_error("Metal DF2 commit taps unavailable");
     if (slot_id < 0 || slot_id >= max_slots) return;
     int& pre = impl_->df2_precommitted_len[(size_t)slot_id];
     if (pre > 0 && aux_tok_offset == 0 && count > pre) {
@@ -7405,15 +7431,7 @@ void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_
         impl_->pending_df2_commit = pc;
         return;
     }
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        impl_->encode_df2_commit_context(enc, pc);
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        impl_->record_cb_completed(cb);
-    }
+    impl_->submit_df2_commit(pc);
 }
 
 void MuseGlimmerModel::commit_dspark_context_batch(
@@ -7485,16 +7503,8 @@ void MuseGlimmerModel::draft_tokens(
         for (uint32_t i = 1u; i < B; ++i) tids[i] = impl_->df2_mask_id;
 
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-        if (impl_->pending_df2_commit.valid) {
-            Impl::PendingDf2Commit pc = impl_->pending_df2_commit;
-            impl_->pending_df2_commit.valid = false;
-            if (impl_->df2_loaded && impl_->b_aux_taps && pc.count > 0) {
-                impl_->encode_df2_commit_context(enc, pc);
-                if (impl_->trace_dispatch) impl_->df2_pipelined_commits_calls++;
-            }
-        }
+        id<MTLComputeCommandEncoder> enc = mg_checked_compute(cb, "Metal DF2 draft");
+        impl_->encode_pending_df2_commit(enc);
 
         if ((impl_->df2_fusion_enabled || (impl_->verify_v2_min_m > 0u && B >= impl_->verify_v2_min_m)) &&
             sel_params == nullptr) {
@@ -7669,6 +7679,7 @@ void MuseGlimmerModel::draft_tokens(
         [cb commit];
         [cb waitUntilCompleted];
         impl_->record_cb_completed(cb);
+        mg_require_completed(cb, "Metal DF2 draft");
 
         if (use_gpu_sel) {
             const int32_t* gd = reinterpret_cast<const int32_t*>(impl_->df2_sel_drafts.contents);
@@ -7813,16 +7824,8 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
         auto vt0 = impl_->trace_dispatch ? std::chrono::steady_clock::now()
                                          : std::chrono::steady_clock::time_point{};
         id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-
-        if (impl_->pending_df2_commit.valid) {
-            Impl::PendingDf2Commit pc = impl_->pending_df2_commit;
-            impl_->pending_df2_commit.valid = false;
-            if (impl_->df2_loaded && impl_->b_aux_taps && pc.count > 0) {
-                impl_->encode_df2_commit_context(enc, pc);
-                if (impl_->trace_dispatch) impl_->df2_pipelined_commits_calls++;
-            }
-        }
+        id<MTLComputeCommandEncoder> enc = mg_checked_compute(cb, "Metal DF2 chained draft+verify");
+        impl_->encode_pending_df2_commit(enc);
 
         const int nd = impl_->encode_df2_draft_to_topk(enc, cfg, anchor_tok, start_pos, k, slot_id);
         MgDf2SelectParams sp{(uint32_t)nd, (uint32_t)impl_->df2_sel_rank,
@@ -7857,11 +7860,8 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
         }
         [cb waitUntilCompleted];
         impl_->record_cb_completed(cb);
+        mg_require_completed(cb, "Metal DF2 chained draft+verify");
         if (hook_ep) std::rethrow_exception(hook_ep);
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            throw std::runtime_error(std::string("Metal chained draft+verify command buffer failed: ") +
-                                     (cb.error ? cb.error.localizedDescription.UTF8String : "unknown"));
-        }
         std::memcpy(h_out_drafts, impl_->df2_sel_drafts.contents, (size_t)nd * sizeof(int32_t));
         std::memcpy(h_out_verify, impl_->d_out_ids.contents, (size_t)(nd + 1) * sizeof(int32_t));
         impl_->light_df2_chained_calls++;
