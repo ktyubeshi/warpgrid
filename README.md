@@ -206,6 +206,9 @@ Measured end-to-end on **`warpgrid`** (`make ROCM=1` / auto-detected via `hipcc`
 
 ### 1. Install (Prebuilt Binary or Build from Source)
 
+For the M3 Ultra changes in this fork, build from source and follow the
+[Muse-Glimmer INT4 editing guide](docs/muse_glimmer_m3_ultra.md).
+
 **Option A — Download the latest release** from [GitHub Releases (latest)](https://github.com/cglab-public/warpgrid/releases/latest) (`darwin-arm64`, `linux-aarch64-sm121a-cuda13.0`, `linux-aarch64-sm121a-cuda13.5`, `linux-x86_64-gfx1151-rocm7.2`, `linux-x86_64-gfx950-rocm7.2`, `linux-x86_64-gfx1100-rocm7.2` + `SHA256SUMS`) or [GitLab Releases](https://gitlab.com/opensource_cglab/warpgrid/-/releases). Prebuilt binaries from earlier releases are archived on GitHub Releases.
 
 **Option B — Build from source** (auto-detects macOS/Metal, Linux/CUDA, or Linux/ROCm):
