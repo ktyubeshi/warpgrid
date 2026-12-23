@@ -132,16 +132,25 @@ tests/test_metal_kernels: tests/test_metal_kernels.mm src/models/muse_glimmer/me
 tools/mg_lookup_replay: tools/mg_lookup_replay.cpp src/models/muse_glimmer/spec_lookup.hpp src/models/muse_glimmer/edit_prompt.hpp src/models/muse_glimmer/suffix_drafter.hpp src/json.hpp
 	$(CXX) $(CXXFLAGS) tools/mg_lookup_replay.cpp -o tools/mg_lookup_replay
 
+# The fake Metal command queue tests the real submission code without a device.
+tests/test_mg_metal_commands: tests/test_mg_metal_commands.mm tests/mg_mock/metal/kernels_source_embed.hpp src/models/muse_glimmer/metal/model.mm src/models/muse_glimmer/metal/model.hpp $(COMMON_HDRS)
+	$(CXX) -Itests/mg_mock $(OBJCXXFLAGS) -UWARPGRID_METAL_PRECOMPILED $< -o $@ $(LDFLAGS)
+
 tests/test_mg_cache_probe: tests/test_mg_cache_probe.cpp src/models/muse_glimmer/cache_probe.hpp
 	$(CXX) $(CXXFLAGS) -UNDEBUG $< -o $@
 
-test: tests/test_host tests/test_mg_cache_probe tests/test_metal_kernels tools/mg_lookup_replay
+tests/test_mg_id_range: tests/test_mg_id_range.cpp src/models/muse_glimmer/width_trace.hpp
+	$(CXX) $(CXXFLAGS) -UNDEBUG $< -o $@
+
+test: tests/test_host tests/test_mg_cache_probe tests/test_mg_id_range tests/test_mg_metal_commands tests/test_metal_kernels tools/mg_lookup_replay
 	./tests/test_mg_cache_probe
+	./tests/test_mg_id_range
 	./tests/test_host
+	./tests/test_mg_metal_commands
 	./tests/test_metal_kernels
 
 clean:
-	rm -rf $(TARGET) tests/test_mg_cache_probe tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_wave17_o tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
+	rm -rf $(TARGET) tests/test_mg_cache_probe tests/test_mg_id_range tests/test_mg_metal_commands tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_wave17_o tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)

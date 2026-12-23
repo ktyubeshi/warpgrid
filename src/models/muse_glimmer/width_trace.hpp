@@ -6,6 +6,16 @@
 
 namespace ink {
 
+#ifdef WARPGRID_MG_SERVER_PARITY
+// Include all consumed IDs, including EOS, before channel parsing. No ID
+// values are emitted. This checks the model's vocabulary, not token text.
+inline size_t mg_invalid_output_ids(const std::vector<int32_t>& ids, int vocab) {
+    return (size_t)std::count_if(ids.begin(), ids.end(), [vocab](int32_t id) {
+        return id < 0 || id >= vocab;
+    });
+}
+#endif
+
 // Single writer, one buffer per slot. No token IDs, extra command buffers,
 // GPU counters or per-step I/O. Flush at release (or in bounded batches).
 struct MgWidthTrace {
