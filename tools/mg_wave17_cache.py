@@ -378,6 +378,14 @@ def request(session, args, turn, number, steps, *, snapshot_parts=None, transpor
 
 
 
+def first_append_hit(previous, current, alignment):
+    """Enumerate complete 32-query groups, optionally requiring full adaptive panels."""
+    if (alignment not in (32, 128) or not 385 <= previous < current < 2048 or
+            not 33 <= current - previous <= 128):
+        return None
+    return max(end for end in range(32, previous + 1, 32) if alignment == 32 or end % 128 == 0)
+
+
 def direct_append_plan(previous, current, allow32, allow64):
     """Enumerate the last safe original panel independently of the C++ planner."""
     if previous <= 2048 or current - previous < 8:
@@ -421,6 +429,7 @@ class Geometry:
     fine_append: bool = False
     direct32_append: bool = False
     direct64_append: bool = False
+    first_append: int = 0
 
     def tile_floor(self, rows):
         if self.nvfp4_tiles:
@@ -442,6 +451,10 @@ class Geometry:
             raise ValueError("wrong append route")
         if previous == start+2048:
             return previous
+        if self.first_append and self.partial_tiles and self.short_tiles and not self.nvfp4_tiles:
+            first = first_append_hit(previous, current, self.first_append)
+            if first is not None:
+                return first
         if (self.direct32_append or self.direct64_append) and self.partial_tiles and self.short_tiles and not self.nvfp4_tiles:
             direct = direct_append_plan(previous, current, self.direct32_append, self.direct64_append)
             if direct is not None:
@@ -838,6 +851,8 @@ def main(argv=None):
         del flags["direct32_append"]
     if not geo.direct64_append:
         del flags["direct64_append"]
+    if not geo.first_append:
+        del flags["first_append"]
     if not geo.partial_tiles:
         del flags["partial_tiles"]
     if args.split_cold or args.numeric_logits:

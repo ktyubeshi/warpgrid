@@ -17526,6 +17526,55 @@ int main(int argc, char** argv) {
         }
 
         const MgTiledOptions partial{.short_tiles=true, .append_tiles=true, .partial_tiles=true};
+        // First-prompt appends require a certified cold final call, complete
+        // LCP and a fresh final endpoint even if generated rows also match.
+        for (int alignment : {128,32}) {
+            auto policy=partial;
+            policy.first_append=alignment;
+            for (int a : {384,385,416,448,511,512,897,900,960,1536,1919,1990,2014,2047}) {
+                for (int d : {1,32,33,57,64,65,127,128,129}) {
+                    const int n=a+d;
+                    int want=0;
+                    if (a>=385 && n<2048 && 33<=d && d<=128)
+                        for (int p=alignment; p<=a; p+=alignment) want=p;
+                    EXPECT_EQ(mg_tiled_prefill_hit(a,0,a,n,policy),want);
+                    EXPECT_EQ(mg_tiled_prefill_hit(a+1,0,a,n,policy),want);
+                    EXPECT_EQ(mg_tiled_prefill_hit(a-1,0,a,n,policy),0);
+                    EXPECT_EQ(mg_first_append_resume(0,a,want,want,n-want,n,alignment),want!=0);
+                    EXPECT_TRUE(!mg_first_append_resume(0,a,want,want,n-want-1,n,alignment));
+                    EXPECT_TRUE(!mg_first_append_resume(0,a,want,want+1,n-want-1,n,alignment));
+                    EXPECT_EQ(mg_tiled_prefill_hit(a,0,a,n,partial),0);
+                }
+            }
+            for (int omit=0;omit<3;++omit) {
+                auto off=policy;
+                off.short_tiles=omit!=0; off.partial_tiles=omit!=1; off.append_tiles=omit!=2;
+                EXPECT_EQ(mg_tiled_prefill_hit(900,0,900,957,off),0);
+            }
+            EXPECT_EQ(mg_tiled_prefill_hit(900,0,0,957,policy),0);
+            EXPECT_EQ(mg_tiled_prefill_hit(900,0,900,900,policy),0);
+            EXPECT_EQ(mg_tiled_prefill_hit(900,0,900,899,policy),0);
+            EXPECT_EQ(mg_tiled_prefill_hit(2048,0,2048,2105,policy),2048);
+            EXPECT_EQ(mg_checked_prefill_hit(896,true,[](int pos){return pos==0;}),0);
+            policy.fine_append=policy.direct32_append=policy.direct64_append=true;
+            int old=512;
+            for (int end : {569,626,683,740}) {
+                const int hit=mg_tiled_prefill_hit(old+1,0,old,end,policy);
+                EXPECT_EQ(hit,old/alignment*alignment);
+                EXPECT_TRUE(mg_first_append_resume(0,old,hit,hit,end-hit,end,alignment));
+                old=end;
+            }
+            EXPECT_EQ(mg_tiled_prefill_hit(2219,2048,2219,2276,policy),2208);
+            EXPECT_EQ(mg_tiled_prefill_hit(2352,2048,2352,2409,policy),2304);
+            EXPECT_EQ(mg_tiled_prefill_hit(3146,2048,3146,3203,policy),3144);
+        }
+        for (int v : {INT32_MIN,-1,0,1,8,64,INT32_MAX}) {
+            EXPECT_EQ(mg_first_append_hit(0,900,957,v),0);
+            EXPECT_EQ(mg_first_append_hit(0,v,INT32_MAX,128),0);
+            EXPECT_TRUE(!mg_first_append_resume(0,v,v,v,1,INT32_MAX,32));
+        }
+        EXPECT_TRUE(!mg_first_append_resume(2048,2948,2944,2944,61,3005,128));
+        EXPECT_TRUE(!mg_first_append_resume(0,960,896,896,121,1017,32));
         // The direct routes are separate, opt-in proof domains. Enumerate
         // whole panels independently of the production arithmetic.
         auto direct = partial;

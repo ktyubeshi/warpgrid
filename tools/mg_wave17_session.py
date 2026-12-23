@@ -173,7 +173,7 @@ def run(args, emit):
          chunk=args.max_chunk, max_tokens=args.tokens, inplace_reuse=args.inplace_reuse,
          layers_per_command=args.layers_per_command, planned_only=args.plan, short_tiles=args.short_tiles,
          append_tiles=args.append_tiles, partial_tiles=args.partial_tiles,
-         fine_append=args.fine_append,
+         fine_append=args.fine_append, first_append=args.first_append,
          direct32_append=args.direct32_append, direct64_append=args.direct64_append,
          resident_tiles=args.resident_tiles, resident_bf16=args.resident_bf16, prepack=args.prepack,
          k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),

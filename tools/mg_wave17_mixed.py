@@ -7,6 +7,9 @@
 
 The probe accepts the long-edit driver's --binary, --source-root, --draft-k, --timeout,
 --max-chunk, --max-seq-len (8192), --tokens (512), and supported route flags.
+The append experiments accept --direct32-append, --direct64-append and
+--first-append {128,32}. A requested mode can have zero eligible calls.
+Use --fixture-size 48 --plan to preview shorter inputs with the same edit tickets.
 --plan uses canonical replies and only the tokenizer. Measurements carry actual visible
 answers and check the final request again on an empty server. Answers are never run.
 Token-sequence, formatting and stop checks are distinct from reuse and digest parity.
@@ -37,9 +40,12 @@ def check(condition, message):
         raise EvidenceError(message)
 
 
+FIXTURE_SIZE = 96
+
+
 # Historical prices are the output of the original program, before the tickets.
 # These cover the weight, order-value and destination boundaries that motivated the changes.
-def fixture():
+def fixture(size=FIXTURE_SIZE):
     records = ["case,grams,subtotal,zone,rush,points,old_fee,old_total"]
     weights = (1, 249, 250, 251, 499, 500, 501, 749, 750, 751, 999, 1000, 1001, 1999, 2000, 2001,
                4999, 5000, 5001, 9999, 10000, 10001, 19999, 20000)
@@ -51,10 +57,10 @@ def fixture():
             fee = (0 if amount > 3000 else 290 + 40 * (weight // 250)) + 180*rush + 250*(zone == 3)
             total = amount + fee - min(amount, points)
             records.append(f"pkg{j:02d}{zone},{weight},{amount},{region},{rush},{points},{fee},{total}")
-    return "\n".join(records)
+    return "\n".join(records[:size+1])
 
 
-PROJECT = """I maintain a small C++17 checkout library. Please handle one review ticket at a time.
+PROJECT_START = """I maintain a small C++17 checkout library. Please handle one review ticket at a time.
 Each accepted reply replaces ONLY the named function body. Keep signatures and other
 files unchanged. Use integer arithmetic on bounded, nonnegative inputs. Each answer
 must contain ONLY the requested statements, one per line, semicolons included.
@@ -153,7 +159,14 @@ Changes audit_prices(const Record* begin, const Record* end) {
 
 --- test/reference_before_migration.csv
 The table documents the old prices. Update the library according to the tickets.
-""" + fixture() + "\n--- end of project\n\n"
+"""
+
+
+def project(size):
+    return PROJECT_START + fixture(size) + "\n--- end of project\n\n"
+
+
+PROJECT = project(FIXTURE_SIZE)
 
 
 @dataclass(frozen=True)
@@ -247,7 +260,11 @@ def digest(body):
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-TRACE = digest([PROJECT, [(action(i), vars(t)) for i, t in enumerate(TICKETS)]])
+def trace(size):
+    return digest([project(size), [(action(i), vars(t)) for i, t in enumerate(TICKETS)]])
+
+
+TRACE = trace(FIXTURE_SIZE)
 MATCH = ("response_match", "ids_match", "logits_match", "argmax_match")
 SCORES = ("code_correct", "code_exact", "lines_correct", "answer_ok")
 PROMPT = ("prompt_count", "prompt_sha256", "request_sha256")
@@ -274,6 +291,11 @@ def expected(kind, old, n, lcp, geo):
     return long.expected_edit_hit(n, lcp, geo)
 
 
+def request(history, text, tokens):
+    return dict(model="Muse-Glimmer-1.5", messages=history + [cache.user(text)], temperature=0,
+                max_tokens=tokens, stream=True, reasoning_effort="low")
+
+
 def walk(args, encode, visit, geo):
     history, prior = [], None
     for i, ticket in enumerate(TICKETS):
@@ -283,9 +305,8 @@ def walk(args, encode, visit, geo):
         else:
             if kind == "branch":
                 history = history[:2*ticket.rewind_to]
-            text = (PROJECT if i == 0 else "") + ticket.task
-            body = dict(model="Muse-Glimmer-1.5", messages=history + [cache.user(text)], temperature=0,
-                        max_tokens=args.tokens, stream=True, reasoning_effort="low")
+            text = (project(args.fixture_size) if i == 0 else "") + ticket.task
+            body = request(history, text, args.tokens)
             turn = cache.Turn(body, encode(body))
         old = prior.ids if prior else ()
         n, lcp = len(turn.ids), cache.common(old, turn.ids)
@@ -314,13 +335,17 @@ def record(row):
     keys = ("req", "prompt_count", "prompt_sha256", "lcp", "cached", "recomputed", "prefill_rows",
             "short_tile_rows", "id_range_valid", "ids_sha256", "verification", "visible_ms",
             "elapsed_ms", "ttft_ms", "total_ms", *OUTPUT, *SCORES)
+    keys += tuple(k for k in ("direct_append_panel", "first_append_alignment") if k in row)
     return dict(logits_sha256=row["logits"]["sha256"], **{k: row[k] for k in keys})
 
 
 def probe(args, encode, emit, vocab, geo):
     if args.plan:
         def preview(turn, ticket, meta):
-            emit(phase="input", prompt_count=len(turn.ids), prompt_sha256=turn.digest, **meta)
+            n = len(turn.ids)
+            routes = expected_dispatch(n-meta["added"], n, meta["kind"] == "append", geo)
+            emit(phase="input", prompt_count=n, prompt_sha256=turn.digest, **meta,
+                 **{"expected_"+key: value for key, value in routes.items()})
             return ticket.answer
 
         walk(args, encode, preview, geo)
@@ -359,14 +384,17 @@ def probe(args, encode, emit, vocab, geo):
 
 def run(args, emit):
     vocab, geo = long.layout(args)
-    emit(phase="plan", planned_only=args.plan, trace_sha256=TRACE, vocab=vocab, tokens=args.tokens,
+    size = args.fixture_size
+    emit(phase="plan", planned_only=args.plan, trace_sha256=trace(size), vocab=vocab, tokens=args.tokens,
+         **({"fixture_size": size} if size != FIXTURE_SIZE else {}),
          context=args.max_seq_len, chunk=args.max_chunk, k=args.draft_k if args.dflash2 else None,
          target_config_sha256=server.sha(args.model / "config.json"),
          tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
          draft_config_sha256=server.sha(args.dflash2 / "config.json") if args.dflash2 else None,
          **{k: getattr(args, k) for k in ("inplace_reuse", "layers_per_command", "short_tiles", "append_tiles",
                                         "partial_tiles", "resident_tiles", "resident_bf16", "prepack",
-                                        "fine_append") if hasattr(args, k)})
+                                        "fine_append", "direct32_append", "direct64_append",
+                                        "first_append") if hasattr(args, k)})
     with cache.tokenizer(args) as encode:
         return probe(args, encode, emit, vocab, geo)
 
@@ -376,6 +404,60 @@ def compare_outputs(a, b):
     return dict(prompt_match=paired, response_match=all(a[k] == b[k] for k in OUTPUT) if paired else None,
                 ids_match=a["ids_sha256"] == b["ids_sha256"] if paired else None,
                 logits_match=a["logits_sha256"] == b["logits_sha256"] if paired else None)
+
+
+def geometry(plan):
+    # Earlier reports predate fine, direct and first. Accept whole absent feature
+    # groups, but never interpret a partial group or non-boolean option as off.
+    tiled = plan["inplace_reuse"] == "exact+tiled"
+    direct = ("direct32_append", "direct64_append")
+    flags = {k: plan[k] for k in ("short_tiles", "partial_tiles", "append_tiles")}
+    flags.update({k: plan[k] for k in ("fine_append", *direct) if k in plan})
+    first = plan.get("first_append", 0)
+    check(all(type(v) is bool for v in flags.values()) and
+          type(first) is int and first in (0, 32, 128) and
+          ("direct32_append" in plan) == ("direct64_append" in plan) and
+          ("first_append" not in plan or "direct32_append" in plan) and
+          (plan["chunk"] == 2048 if tiled else not any(flags.values())) and
+          (not plan["partial_tiles"] or plan["short_tiles"]), "inconsistent reuse policy")
+    if first or any(flags.get(k) for k in ("fine_append", *direct)):
+        check(tiled and plan["partial_tiles"] and plan["append_tiles"] and plan["k"] in (None, 7)
+              and plan.get("layers_per_command") == 0 and plan.get("resident_tiles") is False
+              and plan.get("resident_bf16") == plan.get("prepack") == "off", "invalid append configuration")
+    if "first_append" in plan:
+        flags["first_append"] = first
+    return cache.Geometry(2048, 2048+cache.SLACK, aligned_chunk=plan["chunk"], exact=True,
+                          tiled=tiled, **flags)
+
+
+def check_dispatch(row, old, append, geo):
+    # Only the first residual call may start inside a tile. The live long
+    # driver has already checked the ordered target and deferred DF2 events.
+    n, pos = row["prompt_count"], row["cached"]
+    parts = row["prefill_rows"]
+    for rows in parts:
+        check(rows == min(geo.aligned_chunk - pos % geo.aligned_chunk, n-pos), "prefill partition")
+        pos += rows
+    short = parts[0] if geo.short_tiles and parts and row["cached"] % 2048 and parts[0] < 385 else 0
+    check(wave.integer(row["short_tile_rows"]) and row["short_tile_rows"] == short, "short dispatch")
+
+    wanted = expected_dispatch(old, n, append, geo)
+    for key in ("direct_append_panel", "first_append_alignment"):
+        check((key in row) == (key in wanted) and
+              (key not in wanted or (wave.integer(row[key]) and row[key] == wanted[key])), "append dispatch")
+
+
+def expected_dispatch(old, n, append, geo):
+    out = {}
+    d32, d64 = getattr(geo, "direct32_append", False), getattr(geo, "direct64_append", False)
+    if d32 or d64:
+        direct = cache.direct_append_plan(old, n, d32, d64) if append else None
+        out["direct_append_panel"] = direct[1] if direct else 0
+    first = getattr(geo, "first_append", 0)
+    if first:
+        hit = cache.first_append_hit(old, n, first) if append else None
+        out["first_append_alignment"] = first if hit is not None else 0
+    return out
 
 
 def read(path):
@@ -388,7 +470,11 @@ def read(path):
     def sha(value):
         return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
 
-    check(plan["trace_sha256"] == TRACE and plan["planned_only"] is False and
+    size = plan.get("fixture_size", FIXTURE_SIZE)
+    check(wave.integer(size, 1) and size <= FIXTURE_SIZE and plan["trace_sha256"] == trace(size)
+          and rows[0]["request_sha256"] == digest(request([], project(size) + TICKETS[0].task, plan["tokens"])),
+          "wrong fixture")
+    check(plan["planned_only"] is False and
           wave.integer(plan["tokens"], 1) and plan["tokens"] <= 2048 and
           wave.integer(plan["context"], plan["chunk"]) and plan["context"] <= 1 << 20 and
           wave.integer(plan["vocab"], 1) and
@@ -399,15 +485,7 @@ def read(path):
           "incorrect plan")
     check(sha(data[1]["binary_sha256"]) and data[1]["binary_sha256"] == data[-3]["binary_sha256"] and
           data[1]["configured_k"] == data[-3]["configured_k"] == (plan["k"] or 0), "different replay server")
-    flags = {k: plan[k] for k in ("short_tiles", "partial_tiles", "append_tiles", "fine_append") if k in plan}
-    tiled = plan["inplace_reuse"] == "exact+tiled"
-    check(all(type(v) is bool for v in flags.values()) and
-          (plan["chunk"] == 2048 if tiled else not any(flags.values())) and
-          (not plan["partial_tiles"] or plan["short_tiles"]) and
-          (not flags.get("fine_append") or (plan["partial_tiles"] and plan["append_tiles"])),
-          "inconsistent reuse policy")
-    geo = cache.Geometry(2048, 2048+cache.SLACK, aligned_chunk=plan["chunk"], exact=True,
-                         tiled=tiled, **flags)
+    geo = geometry(plan)
     old = 0
     for i, r in enumerate(rows):
         cold = i == len(TICKETS)
@@ -430,6 +508,7 @@ def read(path):
                   "unexpected reuse")
         else:
             check(lcp == hit == 0, "nonempty fresh reference")
+        check_dispatch(r, old, not cold and action(i) == "append", geo)
         if cold or action(i) == "repeat":
             same = summary["fresh" if cold else "repeat"]
             check(all(same[k] is True for k in MATCH) and all(compare_outputs(rows[i-1], r).values()),
@@ -461,15 +540,22 @@ def options(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                 allow_abbrev=False)
     p.add_argument("--compare", type=Path, nargs=2, metavar=("LEFT", "RIGHT"))
+    p.add_argument("--fixture-size", type=int, metavar="N",
+                   help="keep the first N historical CSV rows (1..96, default 96)")
     p.add_argument("--out", type=Path, required=True)
     args, rest = p.parse_known_args(argv)
     if args.compare:
-        if rest:
+        if rest or args.fixture_size is not None:
             p.error("offline comparison accepts only --compare and --out")
         return args
     if any(v.split("=")[0] in ("--steps", "--lines", "--seed", "--grow-to") for v in rest):
         p.error("the project and edit sequence are fixed")
-    return long.options(["--tokens", "512", "--max-seq-len", "8192", "--out", str(args.out), *rest], edits=True)
+    size = FIXTURE_SIZE if args.fixture_size is None else args.fixture_size
+    if not 1 <= size <= FIXTURE_SIZE:
+        p.error("use 1..96 historical rows")
+    opts = long.options(["--tokens", "512", "--max-seq-len", "8192", "--out", str(args.out), *rest], edits=True)
+    opts.fixture_size = size
+    return opts
 
 
 def main(argv=None):

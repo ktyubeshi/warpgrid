@@ -464,6 +464,113 @@ void check_short_tiled_prefill() {
         run_final(2048,1024,rows,true,true);
     }
     model.draft_k=7;
+    // Legacy QK and attention are independent of the later-chunk DevQ64 guard.
+    {
+        using Impl = std::remove_pointer_t<decltype(p)>;
+        using Caller = Impl::LinearCaller;
+        using Path = Impl::LinearPath;
+        auto enabled=[&](int a) { return model.supports_first_tiled_append(a); };
+        p->df2_loaded=true;
+        p->p_qk=p->p_attn_p=s;
+        CHECK(enabled(32) && enabled(128) && !enabled(0) && !enabled(64));
+        auto fail=[&](auto& field,auto bad) {
+            auto good=field;
+            field=bad;
+            CHECK(!enabled(32) && !enabled(128));
+            reject([&]{ (void)model.first_tiled_append_scope(0,900,896,61,0,957,128); });
+            field=good;
+        };
+        fail(p->p_qk,nil); fail(p->p_attn_p,nil);
+        auto small=(id<MTLComputePipelineState>)[MgFakeSubmission new];
+        ((MgFakeSubmission*)small).maxThreads=31;
+        fail(p->p_qk,small);
+        ((MgFakeSubmission*)small).maxThreads=255;
+        fail(p->p_attn_p,small);
+        fail(model.max_slots,2); fail(model.draft_k,3); fail(p->attn_split_kv_mode,4);
+        fail(p->gqa_attn_mode,1); fail(p->metal4_lib,false); fail(p->gqa_balanced_split_enabled,true);
+        fail(p->prepack_eff,ink::MgPrepackMode::GateUpPair); fail(p->prefill_layers_per_command,4);
+        fail(p->resident_bf16_mode,ink::MgResidentBf16Mode::AllLinear);
+        fail(p->resident_bf16_effective,ink::MgResidentBf16Mode::AllLinear);
+        fail(p->resident_bf16_active,true); fail(p->resident_bf16_bytes,1u); fail(p->load_dequant_calls,1u);
+        fail(p->layers.back().kv_cap,0u); fail(p->layers.front().mlp_down_proj.is_int4,false);
+        fail(p->df2_layers.front().k_proj.is_int4,false); fail(p->p_bf16_qkvg32_sg4,nil);
+        for (auto [base,prev,pos,rows,slot,end,align] : std::vector<std::array<int,7>>{
+                {2048,2948,2944,61,0,3005,128},{0,384,384,57,0,441,128},
+                {0,900,896,61,1,957,128},{0,900,896,60,0,957,128},
+                {0,960,896,121,0,1017,32},{0,960,960,57,0,1017,128},
+                {0,960,960,57,0,1017,64},{0,512,512,32,0,544,32},
+                {0,512,512,129,0,641,128},{0,1991,1920,128,0,2048,128},
+                {0,1992,1984,65,0,2049,32},{0,INT32_MIN,INT32_MIN,1,0,INT32_MAX,32}}) {
+            reject([&]{ (void)model.first_tiled_append_scope(base,prev,pos,rows,slot,end,align); });
+        }
+        auto legacy=(id<MTLComputePipelineState>)[MgFakeSubmission new];
+        p->p_attn_p=legacy; cmd.watched=legacy; cmd.watchSingleY=false;
+        auto run_first=[&](int old,int end,int align,bool logits,bool df2) {
+            const int pos=old/align*align,rows=end-pos;
+            p->df2_loaded=df2;
+            p->df2_fusion_enabled=!logits;
+            for (const auto& l:p->layers) for (int n:{old,end}) {
+                auto plan=p->make_attn_plan(l,model.cfg,n,0,32,2,128,-1);
+                CHECK(ink::mg_first_append_attention(plan,n));
+                CHECK(!ink::mg_first_append_attention(plan,n==old?end:old));
+                plan.fallback_reason=ink::MgAttnFallback::GqaDisabled;
+                CHECK(!ink::mg_first_append_attention(plan,n));
+            }
+            reset();
+            cmd.watchedGroupsY=cmd.watchedThreads=0;
+            {
+                auto scope=model.first_tiled_append_scope(0,old,pos,rows,0,end,align);
+                CHECK(p->short_tile.first_append && p->short_tile.cold_rows==unsigned(end));
+                reject([&]{ (void)model.first_tiled_append_scope(0,old,pos,rows,0,end,align); });
+                reject([&]{ model.forward_kv_only(ids.data(),rows,pos); });
+                reject([&]{ (void)model.forward_and_greedy(ids.data(),rows-1,pos); });
+                if (logits) {
+                    std::vector<float> scores;
+                    model.forward_logits(ids.data(),rows,pos,scores);
+                    CHECK(scores.size()==128);
+                } else (void)model.forward_and_greedy(ids.data(),rows,pos);
+                CHECK(!p->attn_gqa_devq64_calls && p->attn_prefill_legacy_calls==52);
+                CHECK(p->attn_splits_act_min==1 && p->attn_splits_act_max==1);
+                CHECK(p->attn_fallback_counts[size_t(ink::MgAttnFallback::BelowKvThreshold)]==52);
+                CHECK(p->qkvg_deq_sg8_calls==52 && p->gate_up_deq_sg8_calls==52);
+                CHECK(!p->last_layer_kv_stop_chunks && p->target_lm_head_calls==1);
+                if (df2) {
+                    reject([&]{ model.commit_dspark_context(rows-1,pos); });
+                    model.commit_dspark_context(rows,pos);
+                    CHECK(model.has_pending_dspark_commit()==!logits);
+                    if (!logits) CHECK(p->pending_df2_commit.cold_rows==unsigned(end));
+                }
+            }
+            CHECK(!p->short_tile.rows && !p->short_tile.first_append);
+            model.flush_pending_dspark_commit();
+            CHECK(!model.has_pending_dspark_commit() && p->dequant_calls==(df2?263u:260u));
+            CHECK(p->linear_caller_path[size_t(Caller::Df2Ctx)][size_t(Path::DeqBf16Sg8Adapt)]==(df2?3u:0u));
+            CHECK(cmd.watchedGroupsY==52u*((rows+31)/32) && cmd.watchedThreads==256);
+            reset();
+            (void)model.forward_and_greedy(ids.data(),rows,pos);
+            CHECK(p->qkvg_mpp32_calls==52 && !p->qkvg_deq_sg8_calls && !p->attn_prefill_legacy_calls);
+            CHECK(p->attn_splits_act_min==4 && p->attn_gqa_splitkv_calls==52);
+        };
+        run_first(385,418,128,false,true);
+        run_first(512,569,128,false,true);
+        run_first(900,957,128,true,true);
+        run_first(1536,1593,128,true,false);
+        run_first(960,1017,32,false,true);
+        run_first(511,639,128,false,true);
+        run_first(511,639,32,true,false);
+        run_first(1990,2047,32,true,true);
+        set_fault(cmd,Fault::Failed);
+        bool failed=false;
+        try {
+            auto hold=model.first_tiled_append_scope(0,512,512,57,0,569,32);
+            (void)model.forward_and_greedy(ids.data(),57,512);
+        } catch (const std::runtime_error&) { failed=true; }
+        CHECK(failed && !p->short_tile.rows && !p->short_tile.first_append && !model.has_pending_dspark_commit());
+        set_fault(cmd,Fault::None);
+        p->p_qk=p->p_attn_p=nil;
+        cmd.watched=watch;
+    }
+
     // Direct INT4 requires its own explicit scope and cold split plan.
     {
         using Impl = std::remove_pointer_t<decltype(p)>;

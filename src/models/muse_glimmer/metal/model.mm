@@ -875,6 +875,7 @@ struct MuseGlimmerModel::Impl {
         uint32_t cold_rows = 0;
         bool forwarded = false, committed = false;
         int direct_panel = 0;
+        bool first_append = false;
         void validate(int start, int count, int slot, bool kv_only = false) const {
             if (rows && (slot || pos != start || count != rows || forwarded ||
                          (kv_only && cold_rows != kMgReuseChunk)))
@@ -3954,7 +3955,12 @@ struct MuseGlimmerModel::Impl {
         const auto plan = make_attn_plan(lw, cfg, original, start_pos - (original - T),
                                          Hq, Hkv, HD, gqa_attn_mode);
         if (cold_rows) {
-            if (short_tile.direct_panel) {
+            if (short_tile.first_append) {
+                if (short_tile.direct_panel || slot_id || cold_rows != short_tile.cold_rows ||
+                    start_pos != uint32_t(short_tile.pos) || T != uint32_t(short_tile.rows) ||
+                    T > cold_rows || start_pos != cold_rows - T || !mg_first_append_attention(plan, cold_rows))
+                    throw std::logic_error("invalid MuseGlimmer first attention dispatch");
+            } else if (short_tile.direct_panel) {
                 if (cold_rows != short_tile.cold_rows || start_pos != uint32_t(short_tile.pos) ||
                     T != uint32_t(short_tile.rows) || !mg_direct_append_attention(plan, short_tile.direct_panel))
                     throw std::logic_error("invalid MuseGlimmer direct attention dispatch");
@@ -7306,6 +7312,51 @@ MuseGlimmerModel::fine_tiled_append_scope(int base, int previous, int pos, int r
     if (impl_->trace_dispatch)
         fprintf(stderr, "[mg-fine-append] previous=%d pos=%d rows=%d\n", previous, pos, rows);
     impl_->short_tile = {pos, rows, uint32_t(prompt_end - base)};
+    return ShortTiledPrefillScope(this);
+}
+
+bool MuseGlimmerModel::supports_first_tiled_append(int alignment) const {
+    const auto& p = *impl_;
+    // Keep legacy first prompts independent of any resident append support.
+    if ((alignment != 128 && alignment != 32) || p.resident_bf16_mode != MgResidentBf16Mode::Off ||
+        p.resident_bf16_effective != MgResidentBf16Mode::Off || p.resident_bf16_active ||
+        p.resident_bf16_bytes || p.load_dequant_calls || !supports_fine_tiled_append()) return false;
+    const auto ready = [](id<MTLComputePipelineState> ps, NSUInteger threads) {
+        return ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= threads;
+    };
+    // The later-chunk capability checks the common adaptive INT4 and DF2
+    // prerequisites. First prompts also need the plain QK and legacy PSOs.
+    if (!ready(p.p_qk, 32) || !ready(p.p_attn_p, 256)) return false;
+    for (const auto& l : p.layers)
+        for (int count : {kMgReuseMinRows, kMgReuseChunk - 1})
+            if (!mg_first_append_attention(p.make_attn_plan(l, cfg, count, 0, cfg.num_attention_heads,
+                    cfg.num_key_value_heads, cfg.head_dim, p.gqa_attn_mode), count)) return false;
+    return true;
+}
+
+MuseGlimmerModel::ShortTiledPrefillScope
+MuseGlimmerModel::first_tiled_append_scope(int base, int previous, int pos, int rows, int slot,
+                                          int prompt_end, int alignment) {
+    auto& p = *impl_;
+    if (p.short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
+    if (slot || prompt_end > max_seq_len ||
+        !mg_first_append_resume(base, previous, pos, pos, rows, prompt_end, alignment))
+        throw std::invalid_argument("invalid MuseGlimmer first append");
+    if (!supports_first_tiled_append(alignment))
+        throw std::logic_error("unsupported MuseGlimmer first append");
+    for (const auto& l : p.layers) {
+        for (int count : {previous, prompt_end}) {
+            const auto plan = p.make_attn_plan(l, cfg, count, 0, cfg.num_attention_heads,
+                                               cfg.num_key_value_heads, cfg.head_dim, p.gqa_attn_mode);
+            if (!mg_first_append_attention(plan, count))
+                throw std::logic_error("mismatched MuseGlimmer first attention plan");
+        }
+    }
+    if (p.trace_dispatch)
+        fprintf(stderr, "[mg-first-append] align=%d previous=%d pos=%d rows=%d cold=%d\n",
+                alignment, previous, pos, rows, prompt_end);
+    p.short_tile = {pos, rows, uint32_t(prompt_end)};
+    p.short_tile.first_append = true;
     return ShortTiledPrefillScope(this);
 }
 

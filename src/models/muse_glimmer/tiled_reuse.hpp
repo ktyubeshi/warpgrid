@@ -63,6 +63,7 @@ struct MgTiledOptions {
     bool fine_append = false;
     bool direct32_append = false;
     bool direct64_append = false;
+    int first_append = 0;
 
     int minimum_rows(int base, int rows) const {
         if (!short_tiles) return kMgReuseMinRows;
@@ -72,6 +73,29 @@ struct MgTiledOptions {
             ? kMgReuseMinPartialRows : kMgReuseMinRows;
     }
 };
+
+// A completed first prompt and its strict extension both use legacy
+// prefill below 2048. The shader groups 32 queries. A 128-row boundary
+// also preserves the cold adaptive projection panel origin and width.
+inline int mg_first_append_hit(int base, int previous, int prompt, int alignment) {
+    if (base != 0 || (alignment != 128 && alignment != 32) ||
+        previous < kMgReuseMinRows || prompt <= previous || prompt >= kMgReuseChunk ||
+        prompt - previous < 33 || prompt - previous > 128) return 0;
+    return previous - previous % alignment;
+}
+
+inline bool mg_first_append_resume(int base, int previous, int hit, int pos, int rows,
+                                   int prompt, int alignment) {
+    return hit > 0 && pos == hit && prompt > pos && rows == prompt - pos &&
+           mg_first_append_hit(base, previous, prompt, alignment) == pos;
+}
+
+inline bool mg_first_append_attention(const MgAttnPlan& plan, uint32_t rows) {
+    return rows >= kMgReuseMinRows && rows < kMgReuseChunk &&
+           plan.kernel == MgAttnKernel::LegacyPrefill && plan.eff_kv == rows &&
+           plan.n_kv_tiles == (rows + 63u) / 64u && plan.fallback_reason == MgAttnFallback::BelowKvThreshold &&
+           plan.splits_requested == 1 && plan.splits_actual == 1 && !plan.uses_reduce;
+}
 
 // Each direct INT4 mode requires both cold calls in the same projection
 // and attention band. Exclude the 65..128 band where scratch clamps the
@@ -153,6 +177,10 @@ inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt,
     const int before = previous_prompt - aligned;
     const int after = prompt - aligned;
     if (options.append_tiles && candidate >= previous_prompt && after > before) {
+        if (options.first_append && options.short_tiles && options.partial_tiles) {
+            const int first = mg_first_append_hit(aligned, previous_prompt, prompt, options.first_append);
+            if (first) return first;
+        }
         if ((options.direct32_append || options.direct64_append) && options.short_tiles && options.partial_tiles) {
             const auto plan = mg_direct_append_plan(aligned, previous_prompt, prompt,
                                                     options.direct32_append, options.direct64_append);

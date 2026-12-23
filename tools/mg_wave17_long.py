@@ -174,19 +174,21 @@ class Commands:
 
 class ShortTiles:
     """Require independent target and deferred assistant evidence for each short replay."""
-    def __init__(self, enabled, draft, partial=False, fine=False, direct32=False, direct64=False):
+    def __init__(self, enabled, draft, partial=False, fine=False, direct32=False, direct64=False, first=0):
         self.enabled, self.draft = enabled, draft
         self.partial = partial
         self.fine = fine
         self.direct32, self.direct64 = direct32, direct64
+        self.first = first
         self.startup, self.events = [], []
 
     def observe(self, line):
         if line.startswith((b"[mg-startup] short_tiled_prefill=", b"[mg-startup] partial_tiled_prefill=",
                             b"[mg-startup] fine_append=", b"[mg-startup] direct32_append=",
-                            b"[mg-startup] direct64_append=")):
+                            b"[mg-startup] direct64_append=", b"[mg-startup] first_append=")):
             self.startup.append(line.strip())
-        if line.startswith((b"[mg-short-tile", b"[mg-short-final", b"[mg-fine-append", b"[mg-direct-append")):
+        if line.startswith((b"[mg-short-tile", b"[mg-short-final", b"[mg-fine-append",
+                            b"[mg-direct-append", b"[mg-first-append")):
             self.events.append(line.strip())
 
     def check(self, row):
@@ -199,17 +201,27 @@ class ShortTiles:
             startup.append(b"[mg-startup] direct32_append=1 requested=1")
         if self.direct64:
             startup.append(b"[mg-startup] direct64_append=1 requested=1")
+        if self.first:
+            startup.append(f"[mg-startup] first_append={self.first} requested={self.first}".encode())
         if self.startup != startup:
             raise ValueError("unexpected short tile startup or fallback")
         pos = row["cached"]
         rows = row["prefill_rows"][0] if row["prefill_rows"] else 0
         expected = []
         panel = 0
+        alignment = 0
         short = 0 < rows < 385 and pos % 2048 != 0
         if short:
             fine = (self.fine and self.partial and pos + rows == row["prompt_count"] and
                     row.get("lcp") == row["prompt_count"] - row["prompt_length_delta"] and
                     cache.fine_append_hit(row["lcp"], row["prompt_count"]) == pos)
+            if self.first and self.partial and pos + rows == row["prompt_count"] < 2048:
+                previous = row["prompt_count"] - row["prompt_length_delta"]
+                if (row.get("lcp") == previous and len(row["prefill_rows"]) == 1 and
+                        cache.first_append_hit(previous, row["prompt_count"], self.first) == pos):
+                    alignment = self.first
+                    expected.append(f"[mg-first-append] align={alignment} previous={previous} pos={pos} "
+                                    f"rows={rows} cold={row['prompt_count']}".encode())
             if (self.direct32 or self.direct64) and self.partial and pos + rows == row["prompt_count"]:
                 previous = row["prompt_count"] - row["prompt_length_delta"]
                 if row["lcp"] == previous:
@@ -220,13 +232,13 @@ class ShortTiles:
                                         f"rows={rows} splits={splits}".encode())
             if fine:
                 expected.append(f"[mg-fine-append] previous={row['lcp']} pos={pos} rows={rows}".encode())
-            if not self.enabled or rows < 17 or (pos % 128 and not (fine or panel)):
+            if not self.enabled or rows < 17 or (pos % 128 and not (fine or panel or alignment)):
                 raise ValueError("unrequested short replay")
             cold = pos % 2048 + rows
             need = "last_greedy" if pos+rows == row["prompt_count"] else "kv_only"
             if cold == 2048:
                 name, trace = "tile", f"pos={pos} rows={rows}"
-            elif panel or fine or (self.partial and 513 <= cold < 2048 and pos >= 2048 and need == "last_greedy"):
+            elif alignment or panel or fine or (self.partial and 513 <= cold < 2048 and pos >= 2048 and need == "last_greedy"):
                 name, trace = "final", f"pos={pos} rows={rows} cold={cold}"
             else:
                 raise ValueError("incompatible short prefill end")
@@ -239,6 +251,8 @@ class ShortTiles:
         row["short_tile_rows"] = rows if short else 0
         if self.direct32 or self.direct64:
             row["direct_append_panel"] = panel
+        if self.first:
+            row["first_append_alignment"] = alignment
 
 
 class Progress:
@@ -252,7 +266,8 @@ class Progress:
         self.commands = Commands(args.layers_per_command)
         self.tiles = ShortTiles(getattr(args, "short_tiles", False), bool(args.dflash2),
                                 getattr(args, "partial_tiles", False), getattr(args, "fine_append", False),
-                                getattr(args, "direct32_append", False), getattr(args, "direct64_append", False))
+                                getattr(args, "direct32_append", False), getattr(args, "direct64_append", False),
+                                getattr(args, "first_append", 0))
         self.append_tiles = getattr(args, "append_tiles", False)
         self.append_startup = []
         self.nvfp4_tiles = getattr(args, "nvfp4_tiles", False)
@@ -276,6 +291,8 @@ class Progress:
             env["WARPGRID_MG_DIRECT32_APPEND"] = "1"
         if self.tiles.direct64:
             env["WARPGRID_MG_DIRECT64_APPEND"] = "1"
+        if self.tiles.first:
+            env["WARPGRID_MG_FIRST_APPEND"] = str(self.tiles.first)
         if self.tiles.partial:
             env["WARPGRID_MG_PARTIAL_TILED_PREFILL"] = "1"
         if self.tiles.enabled:
@@ -393,7 +410,8 @@ def layout(args):
                                  partial_tiles=args.partial_tiles, nvfp4_tiles=getattr(args, "nvfp4_tiles", False),
                                  fine_append=getattr(args, "fine_append", False),
                                  direct32_append=getattr(args, "direct32_append", False),
-                                 direct64_append=getattr(args, "direct64_append", False))
+                                 direct64_append=getattr(args, "direct64_append", False),
+                                 first_append=getattr(args, "first_append", 0))
 
 
 def options(argv=None, *, session=False, edits=False):
@@ -437,6 +455,8 @@ def options(argv=None, *, session=False, edits=False):
     p.add_argument("--partial-tiles", action="store_true",
                    help="verify short resumes of eligible partial final chunks")
     if session:
+        p.add_argument("--first-append", type=int, choices=(128, 32), default=0,
+                       help="resume strict INT4 appends below 2048 rows at this query boundary")
         p.add_argument("--direct32-append", action="store_true",
                        help="check direct INT4 append for original widths 129..256 with four attention splits")
         p.add_argument("--direct64-append", action="store_true",
@@ -479,10 +499,10 @@ def options(argv=None, *, session=False, edits=False):
         args.resident_bf16 = args.prepack = None
     if args.partial_tiles and not args.short_tiles:
         p.error("--partial-tiles requires --short-tiles")
-    if session and (args.fine_append or args.direct32_append or args.direct64_append):
+    if session and (args.fine_append or args.direct32_append or args.direct64_append or args.first_append):
         if (not args.append_tiles or not args.partial_tiles or args.layers_per_command or
                 args.resident_tiles or (args.dflash2 and args.draft_k != 7)):
-            p.error("fine and direct modes require --append-tiles --partial-tiles, plain or K=7, and dynamic weights")
+            p.error("fine, direct and first modes require --append-tiles --partial-tiles, plain or K=7, and dynamic weights")
         args.resident_bf16, args.prepack = "off", "off"
     if session and args.append_tiles and args.inplace_reuse != "exact+tiled":
         p.error("--append-tiles requires --inplace-reuse exact+tiled")

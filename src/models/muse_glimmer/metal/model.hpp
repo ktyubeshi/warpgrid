@@ -222,6 +222,9 @@ public:
     bool supports_direct_tiled_append(int panel) const;
     [[nodiscard]] ShortTiledPrefillScope direct_tiled_append_scope(
         int base, int previous, int pos, int rows, int slot, int prompt_end, int panel);
+    bool supports_first_tiled_append(int alignment) const;
+    [[nodiscard]] ShortTiledPrefillScope first_tiled_append_scope(
+        int base, int previous, int pos, int rows, int slot, int prompt_end, int alignment);
     bool supports_aligned_snapshots() const {
         return mg_snapshot_reuse_supported(max_slots, num_snapshots, max_batch_tokens,
                                            prefill_mega_chunk_size(), has_vision(), ssd_cache_enabled(),

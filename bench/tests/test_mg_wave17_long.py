@@ -109,6 +109,90 @@ class LongContext(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     long.cache.verify_tile(geo, 1, n-1, n-1, n-15, wrong)
 
+    def test_first_append_controls(self):
+        base = ["--model", "m", "--out", "o", "--dflash2", "a", "--draft-k", "7"]
+        policy = ["--short-tiles", "--partial-tiles", "--append-tiles"]
+        for mode in (128, 32):
+            flag = ["--first-append", str(mode)]
+            for extra in (policy[:-1], policy[1:], policy+["--resident-tiles"],
+                          policy+["--draft-k", "3"], policy+["--layers-per-command", "4"]):
+                with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                    long.options(base + extra + flag, edits=True)
+            for more in ([], ["--direct32-append", "--direct64-append", "--fine-append"]):
+                args = long.options(base + policy + more + flag, edits=True)
+                self.assertEqual(args.first_append, mode)
+                env = {}
+                long.Progress(args).configure(env)
+                self.assertEqual(env["WARPGRID_MG_FIRST_APPEND"], str(mode))
+                self.assertEqual(env["WARPGRID_MG_RESIDENT_BF16"], "off")
+                self.assertEqual(env["WARPGRID_MG_PREPACK"], "off")
+                self.assertEqual("WARPGRID_MG_FINE_APPEND" in env, bool(more))
+        for value in ("8", "64", "-1", "0"):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                long.options(base + policy + ["--first-append", value], edits=True)
+        args = long.options(base + policy, edits=True)
+        env = {}
+        long.Progress(args).configure(env)
+        self.assertNotIn("WARPGRID_MG_FIRST_APPEND", env)
+
+    def test_first_append_plan_and_chain(self):
+        def geometry(align=0, **changes):
+            kw = dict(short_tiles=True, partial_tiles=True, append_tiles=True, first_append=align)
+            return long.cache.Geometry(2048, 10240, 2048, 10240, 2048, True, True, **(kw | changes))
+        for align in (128,32):
+            geo = geometry(align)
+            for old, new, big, small in ((385,418,384,384),(416,473,384,416),(511,639,384,480),
+                                         (512,569,512,512),(900,957,896,896),(960,1017,896,960),
+                                         (1536,1593,1536,1536),(1990,2047,1920,1984)):
+                self.assertEqual(geo.append_hit(old,new), big if align == 128 else small)
+                self.assertEqual(geometry().append_hit(old,new), 0)
+            for old,new in ((384,441),(512,544),(512,641),(1991,2048),(1992,2049)):
+                self.assertEqual(geo.append_hit(old,new), 0)
+            for off in ("short_tiles", "partial_tiles", "append_tiles"):
+                self.assertEqual(geometry(align,**{off:False}).append_hit(900,957),0)
+            self.assertEqual(geometry(align,nvfp4_tiles=True).append_hit(900,957),0)
+            both = geometry(align,fine_append=True,direct32_append=True,direct64_append=True)
+            self.assertEqual(both.append_hit(2219,2276),2208)
+            self.assertEqual(both.append_hit(2352,2409),2304)
+            self.assertEqual(both.append_hit(3146,3203),3144)
+            self.assertEqual([both.append_hit(a,a+57) for a in (512,569,626,683)],
+                             [512,512,512,640] if align == 128 else [512,544,608,672])
+
+    def test_first_append_dispatch_evidence(self):
+        for align, prev, pos, end in ((128,900,896,957),(32,960,960,1017),(128,511,384,639),(32,511,480,639)):
+            rows = end-pos
+            row = dict(prompt_count=end, cached=pos, lcp=prev, prompt_length_delta=end-prev, prefill_rows=[rows])
+            for draft in (False, True):
+                def check(events, startup=align, **changes):
+                    proof = long.ShortTiles(True, draft, partial=True, first=align)
+                    for tag in ("short_tiled_prefill", "partial_tiled_prefill"):
+                        proof.observe(f"[mg-startup] {tag}=1 requested=1".encode())
+                    proof.observe(f"[mg-startup] first_append={startup} requested={align}".encode())
+                    for event in events:
+                        proof.observe(event)
+                    result = dict(row, **changes)
+                    proof.check(result)
+                    return result["first_append_alignment"]
+                marker = f"[mg-first-append] align={align} previous={prev} pos={pos} rows={rows} cold={end}"
+                suffix = f"pos={pos} rows={rows} cold={end}"
+                events = [marker.encode(), f"[mg-short-final] {suffix} need=last_greedy".encode()]
+                if draft:
+                    events.append(f"[mg-short-final-df2] {suffix}".encode())
+                self.assertEqual(check(events),align)
+                self.assertEqual(check([],cached=0,prefill_rows=[end]),0)
+                self.assertEqual(check([],cached=end,prefill_rows=[],lcp=end,prompt_length_delta=0),0)
+                for missing in range(len(events)):
+                    with self.assertRaises(ValueError):
+                        check(events[:missing] + events[missing+1:])
+                for altered in (events[::-1],events*2,[marker.replace(f"align={align}","align=64").encode()]+events[1:],
+                                [marker.replace(f"cold={end}",f"cold={end-1}").encode()]+events[1:]):
+                    with self.assertRaises(ValueError):
+                        check(altered)
+                for bad in (dict(startup=0),dict(lcp=prev-1),dict(prefill_rows=[rows,1]),
+                            dict(prompt_length_delta=end-prev+1),dict(cached=pos-1)):
+                    with self.assertRaises(ValueError):
+                        check(events,**bad)
+
     def test_direct_append_controls(self):
         base = ["--model", "m", "--out", "o", "--dflash2", "a", "--draft-k", "7"]
         policy = ["--short-tiles", "--partial-tiles", "--append-tiles"]
