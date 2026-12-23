@@ -29165,6 +29165,98 @@ int main(int argc, char** argv) {
         EXPECT_EQ(mg_decode_span(254, 8, 0), 1u);
         EXPECT_EQ(mg_decode_span(4094, 8, 2048), 8u);
     });
+    run_test("muse_glimmer_narrow_route_guards", []() {
+        using namespace ink;
+        constexpr auto mode = MgW8RouteMode::Narrow;
+        const auto env = parse_mg_w8_route_env("narrow");
+        EXPECT_EQ(env.mode, mode);
+        EXPECT_EQ(std::string(mg_w8_route_mode_name(mode)), "narrow");
+        auto resolve = [&](int k, const char* width, int slots = 1, bool greedy = true) {
+            return resolve_mg_w8_route(env, parse_mg_w8_max_w_env(width),
+                                       MgLookupMode::Off, greedy, true, false, slots, k);
+        };
+        EXPECT_EQ(resolve(2, nullptr).effective, mode);
+        EXPECT_EQ(resolve(2, "64").max_w, 3);
+        EXPECT_EQ(resolve(2, "3").effective, MgW8RouteMode::Off); // MAX_W parsing stays unchanged
+        EXPECT_EQ(resolve(7, "8").effective, MgW8RouteMode::Off);
+        EXPECT_EQ(resolve(2, "8", 2).effective, MgW8RouteMode::Off);
+        EXPECT_EQ(resolve(2, "8", 1, false).effective, MgW8RouteMode::Off);
+        struct Diagnostics {
+            std::string quant_format = "int4", opt_profile = "m3_ultra", gpu_df2_verify = "chained";
+            std::string resident_bf16 = "off", prepack_eff = "off", attn_split_kv = "decode", attn_t1_gqa = "off";
+            unsigned linear_multi_m_max = 3;
+        } d;
+        EXPECT_TRUE(mg_w8_calibrated(d, 2, mode));
+        EXPECT_TRUE(!mg_w8_calibrated(d, 7, mode));
+        d.attn_split_kv = "auto";
+        EXPECT_TRUE(!mg_w8_calibrated(d, 2, mode));
+        EXPECT_TRUE(mg_w8_calibrated(d, 7, MgW8RouteMode::Adaptive));
+        d.attn_split_kv = "decode";
+        d.attn_t1_gqa = "on";
+        EXPECT_TRUE(!mg_w8_calibrated(d, 2, mode));
+        d.attn_t1_gqa = "off";
+        d.linear_multi_m_max = 2;
+        EXPECT_TRUE(!mg_w8_calibrated(d, 2, mode));
+        d.linear_multi_m_max = 3;
+        d.quant_format = "nvfp4";
+        EXPECT_TRUE(!mg_w8_calibrated(d, 2, mode));
+        MgW8RouteController rc;
+        EXPECT_TRUE(!rc.init(mode, 64, {}, {}, false));
+        EXPECT_TRUE(!rc.active());
+        auto plan = [&](int w, int budget, MgW8RouteMode route = MgW8RouteMode::Narrow) {
+            return mg_history_plan(62, 68, 6, w, 8, 8, 8, 1, [=](int n) { return budget < n; }, route);
+        };
+        EXPECT_EQ(plan(3, 3).logical_end, 65);
+        EXPECT_TRUE(plan(3, 2).needs_logits);
+        EXPECT_TRUE(!plan(2, 3).allowed() && !plan(4, 4).allowed());
+        EXPECT_TRUE(!plan(3, 3, MgW8RouteMode::Adaptive).allowed());
+    });
+    run_test("muse_glimmer_narrow_prompt", []() {
+        using namespace ink;
+        MgW8RouteController rc;
+        EXPECT_TRUE(rc.init(MgW8RouteMode::Narrow, 64, {}, {}, true));
+        EXPECT_EQ(rc.max_w(), 3);
+        std::vector<int32_t> prompt(32);
+        std::iota(prompt.begin(), prompt.end(), 1);
+        auto append = [&](int v) { rc.commit_round(v, nullptr, 0, 1, true, v+1, rc.history_size()+1, {}); };
+        auto select = [&](int ctx, int rem, int cap, int stop = -1, int k = 2, int delta = 0) {
+            return rc.select_round(16, ctx, rem, cap, [=](int t) { return t == stop; }, rc.history_size()+delta, k);
+        };
+        rc.reset_prompt(prompt);
+        for (int i = 2; i <= 15; ++i) append(i);
+        EXPECT_TRUE(select(2, 3, 3).prompt_unavailable); // only 15 matching tokens including anchor
+        rc.reset_prompt(prompt);
+        for (int i = 1; i <= 15; ++i) append(i);
+        EXPECT_TRUE(!select(1, 3, 3).use_cpu_verify);
+        EXPECT_TRUE(!select(2, 2, 3).use_cpu_verify);
+        EXPECT_TRUE(!select(2, 3, 2).use_cpu_verify);
+        EXPECT_TRUE(!select(2, 3, 3, -1, 1).use_cpu_verify);
+        EXPECT_TRUE(!select(2, 3, 3, -1, 2, 1).use_cpu_verify);
+        EXPECT_TRUE(!select(2, 3, 3, 17).use_cpu_verify);
+        EXPECT_TRUE(select(2, 3, 3, 18).use_cpu_verify);
+        const auto d = select(2, 3, 3);
+        EXPECT_TRUE(d.use_cpu_verify && d.verify_w == 3 && d.verify_k == 2);
+        EXPECT_EQ(d.cand.origin, MgMatchOrigin::Prompt);
+        EXPECT_TRUE(d.cand.len == 2 && d.cand.tokens[0] == 17 && d.cand.tokens[1] == 18);
+        rc.commit_round(16, d.cand.tokens.data(), 2, 3, true, 19, 50, d);
+        const auto c = rc.select_round(19, 100, 100, 64, [](int){ return false; }, 50, 2);
+        EXPECT_TRUE(c.use_cpu_verify && c.cand.from_cursor && c.verify_w == 3);
+        rc.commit_round(19, c.cand.tokens.data(), 1, 2, true, 500, 52, c);
+        EXPECT_TRUE(!rc.suffix().cursor_locked());
+        EXPECT_EQ(rc.suffix().snapshot().hist.back(), 20);
+        EXPECT_EQ(rc.history_size(), 52);
+        EXPECT_EQ(rc.stats().verify_w_hist[3], 2u);
+        EXPECT_EQ(rc.stats().suffix_accepted, 3u);
+        append(500);
+        EXPECT_EQ(rc.stats().df2_rounds, 16u);
+        rc.reset();
+        EXPECT_EQ(rc.history_size(), 0);
+        EXPECT_EQ(rc.stats().suffix_rounds, 0u);
+        rc.reset_prompt({400, 401, 402});
+        for (int i = 1; i <= 32; ++i) append(i);
+        for (int i = 1; i <= 15; ++i) append(i);
+        EXPECT_TRUE(select(100, 100, 64).prompt_unavailable); // matching continuation only in generated history
+    });
     run_test("muse_glimmer_wave14_round_plan", []() {
         using namespace ink;
         ThinkingBudgetTracker t;

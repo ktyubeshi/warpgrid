@@ -22,6 +22,11 @@
 #include <thread>
 #include <vector>
 
+#ifdef WARPGRID_MG_SERVER_PARITY
+// Defined by main.cpp only for the standalone diagnostic server build.
+namespace { static std::string wg_sha256_bytes_hex(const void*, size_t); }
+#endif
+
 namespace ink {
 
 template <typename> struct member_fn_owner;
@@ -187,6 +192,10 @@ class OpenAIServer : public HttpServerBase {
                                  prefix_cache.total_blocks());
         std::vector<float> logits;
         std::vector<float> verify_logits;
+#if defined(WARPGRID_METAL)
+        MgW8RouteController w8_route_s;
+        uint64_t narrow_req_id = 0;
+#endif
 
         auto ensure_blocks = [&](int sid, int end_pos) -> bool {
             int needed = (end_pos + kKvBlockSize - 1) / kKvBlockSize;
@@ -238,6 +247,20 @@ class OpenAIServer : public HttpServerBase {
             metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
         };
         auto release_slot = [&](int sid, bool keep_inplace = true) {
+#if defined(WARPGRID_METAL)
+            // Include cancellation, but never attribute the last request's
+            // counters to an admission that failed before prefill completed.
+            if (sid == 0 && narrow_req_id != 0) {
+                const auto& s = w8_route_s.stats();
+                fprintf(stderr, "[warpgrid] req=%llu w8_route=narrow w8_suffix_rounds=%llu "
+                        "w8_suffix_accepted=%llu w8_df2_rounds=%llu w8_df2_accepted=%llu "
+                        "w8_prompt_unavailable=%llu\n",
+                        (unsigned long long)narrow_req_id, (unsigned long long)s.suffix_rounds,
+                        (unsigned long long)s.suffix_accepted, (unsigned long long)s.df2_rounds,
+                        (unsigned long long)s.df2_accepted, (unsigned long long)s.prompt_unavailable);
+                narrow_req_id = 0;
+            }
+#endif
             if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
                 slot_inplace_toks[sid].clear();
@@ -342,7 +365,6 @@ class OpenAIServer : public HttpServerBase {
         std::vector<MgM3DraftLengthController> mg_draft_ctrls((size_t)std::max(1, max_slots));
         const auto w8_env_s = parse_mg_w8_route_env(std::getenv("WARPGRID_MG_W8_ROUTE"));
         const auto w8_mw_s = parse_mg_w8_max_w_env(std::getenv("WARPGRID_MG_W8_MAX_W"), 8);
-        MgW8RouteController w8_route_s;
         if (is_mg && w8_env_s.mode != MgW8RouteMode::Off) {
             const auto l_env_s = parse_mg_lookup_env(std::getenv("WARPGRID_MG_LOOKUP"));
             const auto w8_res_s = resolve_mg_w8_route(
@@ -354,13 +376,13 @@ class OpenAIServer : public HttpServerBase {
                 scfg.max_width = w8_res_s.max_w;
                 bool calibrated = false;
                 if constexpr (requires { model_.target_verify_capacity; model_.startup_diagnostics(); }) {
-                    if (w8_res_s.effective == MgW8RouteMode::Cost || w8_res_s.effective == MgW8RouteMode::Adaptive)
-                        calibrated = mg_w8_calibrated(model_.startup_diagnostics(), model_.draft_k);
+                    calibrated = mg_w8_calibrated(model_.startup_diagnostics(), model_.draft_k, w8_res_s.effective);
                 }
                 if (!w8_route_s.init(w8_res_s.effective, w8_res_s.max_w, MgDynamicEngramConfig{}, scfg, calibrated)) {
-                    fprintf(stderr, "[warpgrid] CPU history route disabled (%s)\n",
-                            w8_res_s.effective == MgW8RouteMode::Adaptive ? "adaptive_uncalibrated" : "w8_init_failed");
+                    fprintf(stderr, "[warpgrid] CPU history route disabled (%s)\n", mg_w8_init_failure(w8_res_s.effective));
                 }
+            } else if (w8_env_s.mode == MgW8RouteMode::Narrow) {
+                fprintf(stderr, "[warpgrid] CPU history route disabled (%s)\n", w8_res_s.reason.c_str());
             }
         }
         (void)eff_mg_spec_policy;
@@ -373,6 +395,8 @@ class OpenAIServer : public HttpServerBase {
             if (w8_route_s.active() && r->slot_id == 0) {
                 if (r->temperature <= 0.0f) w8_route_s.reset_prompt(r->prompt_ids);
                 else w8_route_s.reset();
+                if (w8_route_s.mode() == MgW8RouteMode::Narrow && r->temperature <= 0.0f)
+                    narrow_req_id = r->req_id;
             }
 #endif
         };
@@ -1113,13 +1137,13 @@ class OpenAIServer : public HttpServerBase {
                             capacity = model_.target_verify_capacity;
                         w8_dec_s = w8_route_s.select_round(
                             r->last_tok, ctx_rem, rem, capacity,
-                            [&](int32_t t) { return tok_.is_stop_token(t); });
+                            [&](int32_t t) { return tok_.is_stop_token(t); }, r->pos, cur_k);
                         // The single-slot Metal loader allocates both tap stride and
                         // SWA padding for at least max(max_batch_tokens, 16) rows.
                         const int rows = std::max(model_.max_batch_tokens, 16);
                         const auto plan = mg_history_plan(r->pos, model_.max_seq_len, rem, w8_dec_s.verify_w,
                             std::min(capacity, target_rows), rows, rows, max_slots,
-                            [&](int n){ return r->think_tracker.may_trigger_within(n); });
+                            [&](int n){ return r->think_tracker.may_trigger_within(n); }, w8_route_s.mode());
                         if (w8_dec_s.use_cpu_verify && plan.allowed() &&
                             w8_dec_s.verify_k == plan.physical_rows - 1 &&
                             ensure_blocks(r->slot_id, plan.logical_end)) {
@@ -2020,6 +2044,9 @@ class OpenAIServer : public HttpServerBase {
         std::string pending_reasoning_utf8, pending_content_utf8;
         std::vector<json::Value> tool_calls;
         int completion_tokens = 0;
+#ifdef WARPGRID_MG_SERVER_PARITY
+        std::vector<int32_t> consumed_ids;
+#endif
         std::string finish_reason = "length";
         const json::Value* req_tools = (req.contains("tools") && req["tools"].is_array()) ? &req["tools"] : nullptr;
 
@@ -2177,6 +2204,10 @@ class OpenAIServer : public HttpServerBase {
                 ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
             }
             ++completion_tokens;
+#ifdef WARPGRID_MG_SERVER_PARITY
+            // Capture the IDs before channel parsing, including any consumed EOS.
+            consumed_ids.push_back(tid);
+#endif
             if (tok_.is_stop_token(tid)) {
                 client_ok = flush_muse_atem() && client_ok;
                 client_ok = flush_pending_utf8() && client_ok;
@@ -2412,6 +2443,13 @@ class OpenAIServer : public HttpServerBase {
         }
         RequestErrorInfo worker_err = st->read_error();
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
+#ifdef WARPGRID_MG_SERVER_PARITY
+            if (!consumed_ids.empty()) {
+                const auto digest = ::wg_sha256_bytes_hex(consumed_ids.data(), consumed_ids.size()*sizeof(int32_t));
+                fprintf(stderr, "[mg-parity] req=%llu consumed=%zu ids_sha256=%s\n",
+                        (unsigned long long)st->req_id, consumed_ids.size(), digest.c_str());
+            }
+#endif
             RequestTelemetryInput tin;
             tin.req_id = st->req_id;
             tin.slot_id = st->slot_id;

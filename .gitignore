@@ -49,3 +49,4 @@ tools/mg_projection_fp32.metallib.air
 tools/mg_exact_check
 tools/mg_exact_int4.metallib
 tools/mg_exact_int4.metallib.air
+tools/mg_server_probe

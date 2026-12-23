@@ -28,6 +28,7 @@ enum class MgW8RouteMode : uint8_t {
     Engram = 4,
     Cost = 5,
     Adaptive = 6,
+    Narrow = 7,
 };
 
 inline const char* mg_w8_route_mode_name(MgW8RouteMode m) {
@@ -36,6 +37,7 @@ inline const char* mg_w8_route_mode_name(MgW8RouteMode m) {
         case MgW8RouteMode::Shadow: return "shadow";
         case MgW8RouteMode::Suffix: return "suffix";
         case MgW8RouteMode::Adaptive: return "adaptive";
+        case MgW8RouteMode::Narrow: return "narrow";
         case MgW8RouteMode::Cost: return "cost";
         case MgW8RouteMode::Engram: return "engram";
         case MgW8RouteMode::Hybrid: return "hybrid";
@@ -81,6 +83,7 @@ inline MgW8EnvParse parse_mg_w8_route_env(const char* raw) {
     else if (s == "shadow") r.mode = MgW8RouteMode::Shadow;
     else if (s == "suffix") r.mode = MgW8RouteMode::Suffix;
     else if (s == "adaptive") r.mode = MgW8RouteMode::Adaptive;
+    else if (s == "narrow") r.mode = MgW8RouteMode::Narrow;
     else if (s == "cost") r.mode = MgW8RouteMode::Cost;
     else if (s == "engram") r.mode = MgW8RouteMode::Engram;
     else if (s == "hybrid") r.mode = MgW8RouteMode::Hybrid;
@@ -141,6 +144,11 @@ inline MgW8RouteResolution resolve_mg_w8_route(
     if (logits_override) return {MgW8RouteMode::Off, max_w_env.max_w, "logits_override"};
     if (max_slots != 1) return {MgW8RouteMode::Off, max_w_env.max_w, "multi_slot"};
     if (draft_k <= 0) return {MgW8RouteMode::Off, max_w_env.max_w, "draft_k_disabled"};
+    if (route_env.mode == MgW8RouteMode::Narrow) {
+        if (draft_k != 2) return {MgW8RouteMode::Off, max_w_env.max_w, "narrow_requires_k2"};
+        // MAX_W still has to parse. Narrow always uses one anchor and two drafts.
+        return {route_env.mode, 3, "ok"};
+    }
     return {route_env.mode, max_w_env.max_w, "ok"};
 }
 
@@ -150,7 +158,7 @@ struct MgW8Candidate {
     int stable_rank = 99;
     std::array<int32_t, kMgW8MaxVerifyWidth - 1> tokens{};
     int len = 0;                 // unpadded continuation tokens available after clamping
-    int verify_w = 0;            // chosen target verify width W in {4, 8, 16, 32, 64}
+    int verify_w = 0;            // 3 for Narrow, otherwise W in {4, 8, 16, 32, 64}
     int match_len = 0;
     int support = 0;
     MgMatchOrigin origin = MgMatchOrigin::None;
@@ -174,10 +182,11 @@ struct MgRoundPlan {
 template<class Budget>
 inline MgRoundPlan mg_history_plan(int pos, int seq, int remaining, int width,
                                    int capacity, int tap_stride, int swa_padding,
-                                   int slots, Budget&& trigger) {
+                                   int slots, Budget&& trigger, MgW8RouteMode mode = MgW8RouteMode::Off) {
     MgRoundPlan p;
     if (slots != 1) p.fallback_reason = "slots";
-    else if (width < 4 || width > kMgW8MaxVerifyWidth || width > capacity) p.fallback_reason = "capacity";
+    else if ((mode == MgW8RouteMode::Narrow ? width != 3 : width < 4) ||
+             width > kMgW8MaxVerifyWidth || width > capacity) p.fallback_reason = "capacity";
     else if (width > tap_stride) p.fallback_reason = "taps";
     else if (width > swa_padding) p.fallback_reason = "swa";
     else if (pos < 0 || seq < pos || width > seq - pos) p.fallback_reason = "context";
@@ -251,9 +260,19 @@ struct MgW8Cost {
 };
 
 template<class Diagnostics>
-inline bool mg_w8_calibrated(const Diagnostics& d, int draft_k) {
-    return draft_k == 7 && d.quant_format == "int4" && d.opt_profile == "m3_ultra" &&
-           d.resident_bf16 == "off" && d.prepack_eff == "off" && d.gpu_df2_verify == "chained";
+inline bool mg_w8_calibrated(const Diagnostics& d, int draft_k, MgW8RouteMode mode) {
+    if (d.quant_format != "int4" || d.opt_profile != "m3_ultra" ||
+        d.resident_bf16 != "off" || d.prepack_eff != "off" || d.gpu_df2_verify != "chained") return false;
+    if (mode == MgW8RouteMode::Narrow) {
+        return draft_k == 2 && d.linear_multi_m_max >= 3 && d.attn_split_kv == "decode" && d.attn_t1_gqa == "off";
+    }
+    return draft_k == 7 && (mode == MgW8RouteMode::Cost || mode == MgW8RouteMode::Adaptive);
+}
+
+inline const char* mg_w8_init_failure(MgW8RouteMode mode) {
+    if (mode == MgW8RouteMode::Narrow) return "narrow_uncalibrated";
+    if (mode == MgW8RouteMode::Adaptive) return "adaptive_uncalibrated";
+    return "w8_init_failed";
 }
 
 inline int mg_w8_cost_width(const MgW8Candidate& c, int64_t pos, bool calibrated) {
@@ -317,12 +336,12 @@ public:
               const MgSuffixConfig& suffix_cfg = MgSuffixConfig{}, bool calibrated = false) {
         calibrated_ = calibrated;
         mode_ = mode;
-        max_w_ = std::clamp(max_w, 4, kMgW8MaxVerifyWidth);
+        max_w_ = mode == MgW8RouteMode::Narrow ? 3 : std::clamp(max_w, 4, kMgW8MaxVerifyWidth);
         stats_ = MgW8RouteStats{};
         adaptive_ = {};
         initialized_ = false;
         if (mode_ == MgW8RouteMode::Off) return true;
-        if (mode_ == MgW8RouteMode::Adaptive && !calibrated_) {
+        if ((mode_ == MgW8RouteMode::Adaptive || mode_ == MgW8RouteMode::Narrow) && !calibrated_) {
             mode_ = MgW8RouteMode::Off;
             return false;
         }
@@ -374,19 +393,24 @@ public:
         int ctx_rem,
         int rem_out,
         int model_max_verify_w,
-        StopPred&& is_stop) const {
+        StopPred&& is_stop,
+        int pos = -1,
+        int round_k = -1) const {
         MgW8RoundDecision dec;
-        if (!active() || ctx_rem < 3 || rem_out <= 1 || model_max_verify_w < 4) return dec;
+        const bool narrow = mode_ == MgW8RouteMode::Narrow;
+        if (narrow && (round_k != 2 || pos != history_size())) return dec;
+        const int min_w = narrow ? 3 : 4;
+        if (!active() || ctx_rem < min_w - 1 || rem_out < min_w || model_max_verify_w < min_w) return dec;
         const int eff_max_w = std::min({max_w_, model_max_verify_w, kMgW8MaxVerifyWidth});
         const int eff_max_d = std::min({eff_max_w - 1, ctx_rem, rem_out - 1});
-        if (eff_max_d < 3) return dec;
+        if (eff_max_d < min_w - 1) return dec;
 
         auto t0 = std::chrono::steady_clock::now();
         std::vector<MgW8Candidate> cands;
         cands.reserve(4);
 
         auto push_or_merge = [&](const MgW8Candidate& nc) {
-            if (nc.len < 3 || nc.verify_w < 4) return;
+            if (nc.len < min_w - 1 || nc.verify_w < min_w) return;
             const int cmp_n = nc.verify_w - 1;
             for (auto& ex : cands) {
                 if (ex.verify_w == nc.verify_w &&
@@ -406,7 +430,12 @@ public:
         };
 
         MgSuffixProposal sp;
-        if (mode_ == MgW8RouteMode::Adaptive || mode_ == MgW8RouteMode::Cost) {
+        if (narrow) {
+            sp = suffix_.peek_prompt(anchor_tok, 2, 2, is_stop);
+            // Require a full match even when a cursor points at this occurrence.
+            if (sp.matched_n < 16) sp = {};
+            dec.prompt_unavailable = !sp.has_draft();
+        } else if (mode_ == MgW8RouteMode::Adaptive || mode_ == MgW8RouteMode::Cost) {
             const bool cost = mode_ == MgW8RouteMode::Cost;
             if (calibrated_ && (cost ? history_size() <= 2048 : !adaptive_.cooldown))
                 sp = suffix_.peek_prompt(anchor_tok, eff_max_d, cost ? 15 : 7, is_stop);
@@ -431,8 +460,8 @@ public:
             c.tentative_cursor = sp.tentative_cursor;
             c.from_cursor = sp.from_cursor;
             c.history_epoch = sp.history_epoch;
-            c.verify_w = mg_w8_select_bucket_width(c.len, eff_max_w, model_max_verify_w, c.from_cursor, c.match_len);
-            if (c.verify_w >= 4) push_or_merge(c);
+            c.verify_w = narrow ? 3 : mg_w8_select_bucket_width(c.len, eff_max_w, model_max_verify_w, c.from_cursor, c.match_len);
+            if (c.verify_w >= min_w) push_or_merge(c);
         }
 
         if (uses_engram()) {
@@ -491,7 +520,7 @@ public:
         if (mode_ == MgW8RouteMode::Adaptive) {
             best.verify_w = adaptive_.choose(best, calibrated_);
         }
-        if (best.verify_w < 4) return dec;
+        if (best.verify_w < min_w) return dec;
         dec.use_cpu_verify = true;
         dec.verify_w = best.verify_w;
         dec.verify_k = best.verify_w - 1;

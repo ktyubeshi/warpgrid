@@ -3539,12 +3539,10 @@ int main(int argc, char** argv) {
                         scfg.upstream_compat = true;
                         scfg.max_width = w8_res.max_w;
                         if (!w8_route.init(w8_res.effective, w8_res.max_w, engram_cfg, scfg,
-                                           (w8_res.effective == ink::MgW8RouteMode::Cost ||
-                                            w8_res.effective == ink::MgW8RouteMode::Adaptive) &&
-                                           ink::mg_w8_calibrated(mgmodel.startup_diagnostics(), eff_cfg_k))) {
+                                           ink::mg_w8_calibrated(mgmodel.startup_diagnostics(), eff_cfg_k,
+                                                                 w8_res.effective))) {
                             w8_eff_str = "off";
-                            w8_reason_str = w8_res.effective == ink::MgW8RouteMode::Adaptive
-                                ? "adaptive_uncalibrated" : "w8_init_failed";
+                            w8_reason_str = ink::mg_w8_init_failure(w8_res.effective);
                         }
                     }
                     emit_startup_jsonl(jf, eff_run_id,
@@ -3913,11 +3911,11 @@ int main(int argc, char** argv) {
                                     const int model_max_vw = mgmodel.target_verify_capacity;
                                     w8_dec = w8_route.select_round(
                                         round_anchor, ctx_rem, rem_out, model_max_vw,
-                                        [&](int32_t t) { return tok.is_stop_token(t); });
+                                        [&](int32_t t) { return tok.is_stop_token(t); }, pos, cur_dk);
                                     const int rows = std::max(mgmodel.max_batch_tokens, 16);
                                     const auto plan = ink::mg_history_plan(pos, mgmodel.max_seq_len, rem_out,
                                         w8_dec.verify_w, std::min(model_max_vw, (int)vin.size()), rows, rows,
-                                        mgmodel.max_slots, [](int){ return false; }); // benchmark has no thinking bias
+                                        mgmodel.max_slots, [](int){ return false; }, w8_route.mode()); // no thinking bias
                                     if (w8_dec.use_cpu_verify && (!plan.allowed() ||
                                         w8_dec.verify_k != plan.physical_rows - 1)) w8_dec = {};
                                     if (w8_dec.use_cpu_verify) {
