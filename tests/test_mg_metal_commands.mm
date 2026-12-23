@@ -208,6 +208,18 @@ public:
 
 int main() {
     @autoreleasepool {
+        {
+            MuseGlimmerModel model;
+            auto* impl = MgTestAccess::impl(model);
+            ink::RuntimeProfile profile;
+            for (auto label : {"INT4", "MIXED", "NVFP4"}) {
+                impl->has_int4_weights = std::string_view(label) != "NVFP4";
+                impl->has_nvfp4_weights = std::string_view(label) != "INT4";
+                model.fill_runtime_profile(profile);
+                CHECK(profile.weight_format == label);
+                CHECK(profile.kv_format == "BF16");
+            }
+        }
         for (Route route : {Route::Eager, Route::Flush, Route::Forward, Route::Verify, Route::Draft,
                             Route::Chained, Route::Save, Route::Restore, Route::Reset}) {
             for (Fault fault : {Fault::Buffer, Fault::Encoder, Fault::Failed, Fault::Incomplete, Fault::Error})

@@ -6617,7 +6617,9 @@ void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
     p.kv_bytes_per_token = (double)cfg.num_full_layers() * (double)cfg.num_key_value_heads *
                            (double)cfg.head_dim * 2.0 * 2.0;
     p.kv_total_mib = (double)impl_->kv_bytes_total / (1024.0 * 1024.0);
-    p.weight_format = "NVFP4";
+    // Keep the status label consistent with the benchmark's loaded weights.
+    p.weight_format = impl_->quant_format_name();
+    for (char& c : p.weight_format) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     p.model_load_s = impl_->model_load_s;
     p.gpu_name = impl_->gpu_name;
     p.vram_total_mib = impl_->vram_total_mib;
