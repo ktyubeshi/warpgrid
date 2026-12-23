@@ -57,4 +57,5 @@ tests/test_mg_cache_probe
 tests/test_mg_id_range
 tests/test_mg_metal_commands
 tests/test_mg_tree_plan
+tests/test_mg_df2_shape
 tests/test_mg_tree_metal

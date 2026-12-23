@@ -17186,7 +17186,7 @@ int main(int argc, char** argv) {
 
             const std::string df2_cfg =
                 std::string(R"({"num_hidden_layers":1,"hidden_size":)") + std::to_string(D) +
-                R"(,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"intermediate_size":)" + std::to_string(I) +
+                R"(,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"intermediate_size":)" + std::to_string(I) +
                 R"(,"rms_norm_eps":1e-5,"sliding_window":128,"rope_theta":500000.0,"dflash_config":{"block_size":8,"mask_token_id":1,"conv_group_size":16,"selector_rank":16,"target_layer_ids":[1]}})";
             write_st(df2_dir, df2_cfg, [&](auto& add_bf16, auto& add_bf16_shape, auto& add_nvfp4) {
                 add_nvfp4("fc", D, D);
@@ -17198,16 +17198,16 @@ int main(int argc, char** argv) {
                 std::string lp = "layers.0";
                 add_bf16(lp + ".input_layernorm.weight", D, 1.0f);
                 add_bf16(lp + ".post_attention_layernorm.weight", D, 1.0f);
-                add_bf16(lp + ".self_attn.q_norm.weight", 32, 1.0f);
-                add_bf16(lp + ".self_attn.k_norm.weight", 32, 1.0f);
+                add_bf16(lp + ".self_attn.q_norm.weight", 128, 1.0f);
+                add_bf16(lp + ".self_attn.k_norm.weight", 128, 1.0f);
                 add_bf16_shape(lp + ".attention_conv.base_kernel", {D, 4});
                 add_bf16_shape(lp + ".attention_conv.kernel_projection.weight", {4 * (D / 16), D});
                 add_bf16_shape(lp + ".mlp_conv.base_kernel", {D, 4});
                 add_bf16_shape(lp + ".mlp_conv.kernel_projection.weight", {4 * (D / 16), D});
-                add_nvfp4(lp + ".self_attn.q_proj", 128, D);
-                add_nvfp4(lp + ".self_attn.k_proj", 64, D);
-                add_nvfp4(lp + ".self_attn.v_proj", 64, D);
-                add_nvfp4(lp + ".self_attn.o_proj", D, 128);
+                add_nvfp4(lp + ".self_attn.q_proj", 512, D);
+                add_nvfp4(lp + ".self_attn.k_proj", 256, D);
+                add_nvfp4(lp + ".self_attn.v_proj", 256, D);
+                add_nvfp4(lp + ".self_attn.o_proj", D, 512);
                 add_nvfp4(lp + ".mlp.gate_proj", I, D);
                 add_nvfp4(lp + ".mlp.up_proj", I, D);
                 add_nvfp4(lp + ".mlp.down_proj", D, I);

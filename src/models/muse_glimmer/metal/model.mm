@@ -2,6 +2,7 @@
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include "models/muse_glimmer/metal/model.hpp"
+#include "models/muse_glimmer/df2_shape.hpp"
 #include "models/muse_glimmer/tiled_reuse.hpp"
 #include "models/muse_glimmer/weight_pack.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
@@ -6180,6 +6181,40 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     const int blocks_per_seq = mg_checked_blocks_per_seq(cfg, max_seq_len, max_batch_tokens, max_slots);
     num_kv_blocks = blocks_per_seq * max_slots;
 
+    // Inspect assistant metadata before device setup or loading either set
+    // of tensor values. Keep the checked catalog for the later reads.
+    std::unique_ptr<SafetensorsFile> assistant;
+    if (!dflash2_dir.empty()) {
+        std::ifstream cf(dflash2_dir + "/config.json");
+        if (!cf) throw std::runtime_error("Cannot open DFlash2 config.json: " + dflash2_dir + "/config.json");
+        std::stringstream ss;
+        ss << cf.rdbuf();
+        const auto jc = json::parse(ss.str());
+        auto shape = mg_df2_shape(jc, cfg, max_slots);
+        assistant = std::make_unique<SafetensorsFile>();
+        assistant->open(dflash2_dir);
+        mg_check_df2_weights(*assistant, shape, cfg.vocab_size);
+
+        impl_->df2_num_layers = shape.layers;
+        impl_->df2_hidden = shape.hidden;
+        impl_->df2_heads = shape.heads;
+        impl_->df2_kv_heads = shape.kv_heads;
+        impl_->df2_head_dim = shape.head_dim;
+        impl_->df2_inter = shape.intermediate;
+        impl_->df2_eps = (float)jc["rms_norm_eps"].as_double(1e-5);
+        impl_->df2_window = shape.window;
+        impl_->df2_kv_cap = shape.kv_cap;
+        const auto& rope = jc["rope_parameters"].is_object() ? jc["rope_parameters"] : jc;
+        impl_->df2_rope_theta = (float)rope["rope_theta"].as_double(500000.0);
+        // Keep the declared width for diagnostics and the bounded width for dispatch.
+        df2.block_size = shape.block_size;
+        impl_->df2_block = std::min(df2.block_size, kMgDraftRows);
+        impl_->df2_mask_id = shape.mask_id;
+        impl_->df2_group_size = shape.group_size;
+        impl_->df2_sel_rank = shape.rank;
+        impl_->df2_target_layer_ids = std::move(shape.taps);
+    }
+
     impl_->dev = MTLCreateSystemDefaultDevice();
     if (!impl_->dev) throw std::runtime_error("No Metal device available");
     impl_->queue = [impl_->dev newCommandQueue];
@@ -6700,51 +6735,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     impl_->kv_pool_v.clear();
     impl_->snapshots.clear();
 
-    if (!dflash2_dir.empty()) {
-        std::ifstream cf(dflash2_dir + "/config.json");
-        if (!cf) throw std::runtime_error("Cannot open DFlash2 config.json: " + dflash2_dir + "/config.json");
-        std::stringstream ss;
-        ss << cf.rdbuf();
-        auto jc = json::parse(ss.str());
-        impl_->df2_num_layers = jc["num_hidden_layers"].as_int(5);
-        impl_->df2_hidden = jc["hidden_size"].as_int(cfg.hidden_size);
-        impl_->df2_heads = jc["num_attention_heads"].as_int(32);
-        impl_->df2_kv_heads = jc["num_key_value_heads"].as_int(8);
-        impl_->df2_head_dim = jc["head_dim"].as_int(128);
-        impl_->df2_inter = jc["intermediate_size"].as_int(cfg.intermediate_size);
-        impl_->df2_eps = (float)jc["rms_norm_eps"].as_double(1e-5);
-        impl_->df2_window = jc["sliding_window"].as_int(2048);
-        impl_->df2_kv_cap = MuseGlimmerConfig::dflash2_kv_cap_for(impl_->df2_window);
+    if (assistant) {
         impl_->df2_snapshot = MgSnapshotRing::layout(impl_->df2_kv_cap, impl_->df2_window, impl_->snapshot_window);
-        if (impl_->df2_num_layers <= 0 || impl_->df2_hidden <= 0 || impl_->df2_inter <= 0 ||
-            impl_->df2_heads <= 0 || impl_->df2_kv_heads <= 0 ||
-            impl_->df2_heads < impl_->df2_kv_heads ||
-            (impl_->df2_heads % impl_->df2_kv_heads) != 0 ||
-            impl_->df2_head_dim <= 0 || impl_->df2_kv_cap <= 0) {
-            throw std::runtime_error("Invalid DFlash2 assistant geometry or kv_cap");
-        }
-        if (jc.contains("rope_parameters") && jc["rope_parameters"].is_object()) {
-            impl_->df2_rope_theta = (float)jc["rope_parameters"]["rope_theta"].as_double(500000.0);
-        } else if (jc.contains("rope_theta")) {
-            impl_->df2_rope_theta = (float)jc["rope_theta"].as_double(500000.0);
-        }
-        if (jc.contains("dflash_config") && jc["dflash_config"].is_object()) {
-            const auto& dc = jc["dflash_config"];
-            // Preserve the checkpoint value for diagnostics. No caller can
-            // submit more rows than the fixed draft arrays can hold.
-            df2.block_size = mg_assistant_block_size(dc);
-            impl_->df2_block = std::min(df2.block_size, kMgDraftRows);
-            impl_->df2_mask_id = dc["mask_token_id"].as_int(201818);
-            impl_->df2_group_size = dc["conv_group_size"].as_int(16);
-            impl_->df2_sel_rank = dc["selector_rank"].as_int(256);
-            if (dc.contains("target_layer_ids") && dc["target_layer_ids"].is_array()) {
-                impl_->df2_target_layer_ids.clear();
-                for (const auto& x : dc["target_layer_ids"].arr) {
-                    impl_->df2_target_layer_ids.push_back((int)x.as_int());
-                }
-            }
-        }
-
         impl_->p_bf16_gemv = impl_->make_pso("bf16_gemv_kernel");
         // The embedded Metal 3.1 source has no tiled BF16 GEMM. Its GEMV
         // accepts all M rows via the Y dimension of the dispatch grid.
@@ -6777,8 +6769,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->p_df2_topk16_merge = impl_->make_pso("dflash2_topk16_merge_kernel");
         impl_->p_df2_select_top16 = impl_->make_pso_optional("mg_df2_select_top16_greedy");
 
-        SafetensorsFile df2_st;
-        df2_st.open(dflash2_dir);
+        auto& df2_st = *assistant;
         const uint32_t dD = (uint32_t)impl_->df2_hidden;
         const uint32_t dI = (uint32_t)impl_->df2_inter;
         const uint32_t dQ = (uint32_t)(impl_->df2_heads * impl_->df2_head_dim);
@@ -6859,6 +6850,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         impl_->df2_sel_drafts = impl_->alloc_shared(max_B * sizeof(int32_t));
         impl_->df2_sel_pre_conf = impl_->alloc_shared(max_B * sizeof(float));
 
+        assistant.reset();
         impl_->df2_loaded = true;
         df2.loaded = true;
         df2.window = impl_->df2_window;

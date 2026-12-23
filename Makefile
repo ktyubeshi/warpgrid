@@ -8,6 +8,7 @@ NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S)
 COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/models/nemochonk/config.hpp src/models/ergo/hicache.hpp src/models/muse_glimmer/config.hpp src/models/muse_glimmer/draft_width.hpp src/models/muse_glimmer/width_trace.hpp src/models/muse_glimmer/spec_lookup.hpp src/models/muse_glimmer/edit_prompt.hpp src/models/muse_glimmer/suffix_drafter.hpp src/models/muse_glimmer/w8_route.hpp src/models/muse_glimmer/weight_pack.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp
 COMMON_HDRS += src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/host_test_filter.hpp src/exl3_format.hpp src/exl3_math.hpp
 
+COMMON_HDRS += src/models/muse_glimmer/df2_shape.hpp
 COMMON_HDRS += src/models/muse_glimmer/tree_plan.hpp src/models/muse_glimmer/tree_round.hpp
 COMMON_HDRS += src/models/muse_glimmer/tiled_reuse.hpp src/models/muse_glimmer/tiled_config.hpp src/models/muse_glimmer/greedy_replay.hpp src/models/muse_glimmer/snapshot_reuse.hpp
 
@@ -169,18 +170,24 @@ tests/test_mg_metal_commands: tests/test_mg_metal_commands.mm tests/test_mg_tree
 tests/test_mg_cache_probe: tests/test_mg_cache_probe.cpp src/models/muse_glimmer/cache_probe.hpp
 	$(CXX) $(CXXFLAGS) -UNDEBUG $< -o $@
 
+tests/test_mg_df2_shape: tests/test_mg_df2_shape.cpp src/models/muse_glimmer/df2_shape.hpp $(COMMON_HDRS)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+test: tests/test_mg_df2_shape
+
 tests/test_mg_id_range: tests/test_mg_id_range.cpp src/models/muse_glimmer/width_trace.hpp
 	$(CXX) $(CXXFLAGS) -UNDEBUG $< -o $@
 
 test: tests/test_host tests/test_mg_cache_probe tests/test_mg_id_range tests/test_mg_metal_commands tests/test_metal_kernels tools/mg_lookup_replay
 	./tests/test_mg_cache_probe
 	./tests/test_mg_id_range
+	./tests/test_mg_df2_shape
 	./tests/test_host
 	./tests/test_mg_metal_commands
 	./tests/test_metal_kernels
 
 clean:
-	rm -f tests/test_mg_tree_plan tests/test_mg_tree_metal tests/mg_tree_plan.metallib tests/mg_tree_plan.metallib.air
+	rm -f tests/test_mg_df2_shape tests/test_mg_tree_plan tests/test_mg_tree_metal tests/mg_tree_plan.metallib tests/mg_tree_plan.metallib.air
 	rm -rf $(TARGET) tests/test_mg_cache_probe tests/test_mg_id_range tests/test_mg_metal_commands tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_wave17_o tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else
