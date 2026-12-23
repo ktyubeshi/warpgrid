@@ -827,6 +827,8 @@ struct MuseGlimmerModel::Impl {
     int prefix_blit_coalesce_mode = -1;
     bool prefix_blit_coalesce_enabled = false;
     int kv_only_prefill_mode = -1;
+    int prefill_layers_per_command = 0;
+    bool prefill_command_trace = false;
     int int4_fast_mode = -1;
     bool int4_fast_enabled = false;
     int verify_v2_mode = -1;
@@ -4904,7 +4906,9 @@ struct MuseGlimmerModel::Impl {
     void encode_forward_single_slot_enc(id<MTLComputeCommandEncoder> enc,
                                         const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                         uint32_t slot_id, MgOutputNeed need,
-                                        uint32_t aux_row_offset = 0u) {
+                                        uint32_t aux_row_offset = 0u,
+                                        int first_layer = 0, int layer_end = -1) {
+        if (layer_end < 0) layer_end = cfg.num_hidden_layers;
         const bool all_logits = (need == MgOutputNeed::AllLogits || need == MgOutputNeed::AllGreedy);
         const bool want_output = (need != MgOutputNeed::KvOnly);
         const bool do_argmax = (need == MgOutputNeed::LastGreedy || need == MgOutputNeed::AllGreedy);
@@ -4917,143 +4921,184 @@ struct MuseGlimmerModel::Impl {
         const uint32_t KVdim = Hkv * HD;
         const uint32_t V = (uint32_t)cfg.vocab_size;
 
-                MgEmbedParams ep{T, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
-                [enc setComputePipelineState:(embed_tokens.is_int4 ? int4_psos.p_embed : p_embed)];
-                [enc setBuffer:d_tokens offset:0 atIndex:0];
-                [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
-                [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
-                [enc setBuffer:d_hidden offset:0 atIndex:3];
-                [enc setBytes:&ep length:sizeof(ep) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        if (first_layer == 0) {
+            MgEmbedParams ep{T, D, V, embed_tokens.gscale, cfg.rms_norm_eps};
+            [enc setComputePipelineState:(embed_tokens.is_int4 ? int4_psos.p_embed : p_embed)];
+            [enc setBuffer:d_tokens offset:0 atIndex:0];
+            [enc setBuffer:embed_tokens.fp4 offset:0 atIndex:1];
+            [enc setBuffer:embed_tokens.sc offset:0 atIndex:2];
+            [enc setBuffer:d_hidden offset:0 atIndex:3];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
 #ifdef WARPGRID_MG_PARITY_PROBE
-                parity_capture(enc, -1, "embedding", d_hidden, D);
+            parity_capture(enc, -1, "embedding", d_hidden, D);
 #endif
-                MgRmsNormParams rp0{T, D, cfg.rms_norm_eps, 1u, 1u};
-                [enc setComputePipelineState:p_rms];
-                [enc setBuffer:d_hidden offset:0 atIndex:0];
-                [enc setBuffer:layers[0].input_layernorm offset:0 atIndex:1];
-                [enc setBuffer:d_norm offset:0 atIndex:2];
-                [enc setBytes:&rp0 length:sizeof(rp0) atIndex:3];
-                [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            MgRmsNormParams rp0{T, D, cfg.rms_norm_eps, 1u, 1u};
+            [enc setComputePipelineState:p_rms];
+            [enc setBuffer:d_hidden offset:0 atIndex:0];
+            [enc setBuffer:layers[0].input_layernorm offset:0 atIndex:1];
+            [enc setBuffer:d_norm offset:0 atIndex:2];
+            [enc setBytes:&rp0 length:sizeof(rp0) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
 
-                for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-                    const auto& lw = layers[(size_t)l];
-                    if (l + 1 == cfg.num_hidden_layers && !want_output &&
-                        kv_only_prefill_mode >= 2 && !final_layer_tapped_by_df2(cfg)) {
-                        encode_last_layer_kv_stop(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, Qdim, KVdim, D);
-                        break;
-                    }
+        for (int l = first_layer; l < layer_end; ++l) {
+            const auto& lw = layers[(size_t)l];
+            if (l + 1 == cfg.num_hidden_layers && !want_output &&
+                kv_only_prefill_mode >= 2 && !final_layer_tapped_by_df2(cfg)) {
+                encode_last_layer_kv_stop(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, Qdim, KVdim, D);
+                break;
+            }
 #ifdef WARPGRID_MG_PARITY_PROBE
-                    parity_capture(enc, l, "norm", d_norm, D);
+            parity_capture(enc, l, "norm", d_norm, D);
 #endif
-                    encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, all_logits);
+            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, all_logits);
 #ifdef WARPGRID_MG_PARITY_PROBE
-                    parity_capture(enc, l, "q", d_q, Qdim);
-                    parity_capture(enc, l, "k", d_k, KVdim);
-                    parity_capture(enc, l, "v", d_v, KVdim);
-                    parity_capture(enc, l, "gate", d_gate, Qdim);
+            parity_capture(enc, l, "q", d_q, Qdim);
+            parity_capture(enc, l, "k", d_k, KVdim);
+            parity_capture(enc, l, "v", d_v, KVdim);
+            parity_capture(enc, l, "gate", d_gate, Qdim);
 #endif
-                    encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
+            encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
 #ifdef WARPGRID_MG_PARITY_PROBE
-                    parity_capture(enc, l, "attention", d_attn_out, Qdim);
+            parity_capture(enc, l, "attention", d_attn_out, Qdim);
 #ifdef WARPGRID_MG_O_REPLAY
-                    parity_capture(enc, l, "residual_in", d_hidden, D);
+            parity_capture(enc, l, "residual_in", d_hidden, D);
 #endif
 #endif
-                    DeferredSplitK def_o;
-                    encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o);
+            DeferredSplitK def_o;
+            encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o);
 #ifdef WARPGRID_MG_O_REPLAY
-                    if (def_o.deferred) throw std::runtime_error("O observation requires materialized BF16");
-                    parity_capture(enc, l, "o", d_sub_out, D);
+            if (def_o.deferred) throw std::runtime_error("O observation requires materialized BF16");
+            parity_capture(enc, l, "o", d_sub_out, D);
 #endif
-                    encode_post_norm_epilogue(enc, cfg, T, D, def_o,
-                                              lw.post_attention_layernorm, true, 1u,
-                                              lw.pre_feedforward_layernorm, false, 0u);
+            encode_post_norm_epilogue(enc, cfg, T, D, def_o,
+                                      lw.post_attention_layernorm, true, 1u,
+                                      lw.pre_feedforward_layernorm, false, 0u);
 
 #ifdef WARPGRID_MG_PARITY_PROBE
-                    parity_capture(enc, l, "post_attention", d_hidden, D);
-                    parity_capture(enc, l, "mlp_input", d_norm, D);
+            parity_capture(enc, l, "post_attention", d_hidden, D);
+            parity_capture(enc, l, "mlp_input", d_norm, D);
 #endif
-                    encode_gate_up(enc, T, lw, I, D);
+            encode_gate_up(enc, T, lw, I, D);
 #ifdef WARPGRID_MG_PARITY_PROBE
-                    parity_capture(enc, l, "swiglu", d_mlp_act, I);
+            parity_capture(enc, l, "swiglu", d_mlp_act, I);
 #endif
-                    DeferredSplitK def_d;
-                    encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out,
-                                  LinearCaller::TargetMlpDn, lw.mlp_down_bf16, &def_d);
+            DeferredSplitK def_d;
+            encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out,
+                          LinearCaller::TargetMlpDn, lw.mlp_down_bf16, &def_d);
 
-                    int tap_matches = 0;
-                    size_t single_tap_off = 0u;
-                    if (df2_loaded && b_aux_taps != nil) {
-                        for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
-                            if (df2_target_layer_ids[ti] - 1 == l) {
-                                tap_matches++;
-                                single_tap_off = (ti * (size_t)df2_aux_stride + (size_t)aux_row_offset) * (size_t)D * 2u;
-                            }
-                        }
-                    }
-                    const bool try_single_tap = (tap_matches == 1);
-                    TapWriteResult tap_res;
-
-                    if (l + 1 < cfg.num_hidden_layers) {
-                        tap_res = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
-                                                            lw.post_feedforward_layernorm, true, 1u,
-                                                            layers[(size_t)(l + 1)].input_layernorm,
-                                                            try_single_tap, single_tap_off);
-                    } else if (all_logits) {
-                        tap_res = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
-                                                            lw.post_feedforward_layernorm, true, 0u,
-                                                            final_norm, try_single_tap, single_tap_off);
-                    } else {
-                        tap_res = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
-                                                            lw.post_feedforward_layernorm, false, 0u,
-                                                            final_norm, try_single_tap, single_tap_off);
-
-                        if (want_output) {
-                            MgRmsNormParams rpf{1u, D, cfg.rms_norm_eps, 0u, 1u};
-                            [enc setComputePipelineState:p_rms];
-                            [enc setBuffer:d_hidden offset:(size_t)(T - 1u) * (size_t)D * 2u atIndex:0];
-                            [enc setBuffer:final_norm offset:0 atIndex:1];
-                            [enc setBuffer:d_norm offset:0 atIndex:2];
-                            [enc setBytes:&rpf length:sizeof(rpf) atIndex:3];
-                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                        }
-                    }
-
-#ifdef WARPGRID_MG_PARITY_PROBE
-                    parity_capture(enc, l, "output", d_hidden, D);
-#endif
-                    if (df2_loaded && b_aux_taps != nil) {
-                        for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
-                            if (df2_target_layer_ids[ti] - 1 == l) {
-                                size_t tap_off = (ti * (size_t)df2_aux_stride + (size_t)aux_row_offset) * (size_t)D * 2u;
-                                if (tap_res.wrote_tap && tap_res.tap_off == tap_off &&
-                                    tap_res.row_offset == 0u && tap_res.row_count == T) {
-                                    continue;
-                                }
-                                MgSwigluParams cp{T * D};
-                                uint32_t n4 = (T * D + 3u) / 4u;
-                                [enc setComputePipelineState:p_copy_bf16];
-                                [enc setBuffer:d_hidden offset:0 atIndex:0];
-                                [enc setBuffer:b_aux_taps offset:tap_off atIndex:1];
-                                [enc setBytes:&cp length:sizeof(cp) atIndex:2];
-                                [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
-                                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                                light_tap_copy_calls++;
-                            }
-                        }
+            int tap_matches = 0;
+            size_t single_tap_off = 0u;
+            if (df2_loaded && b_aux_taps != nil) {
+                for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
+                    if (df2_target_layer_ids[ti] - 1 == l) {
+                        tap_matches++;
+                        single_tap_off = (ti * (size_t)df2_aux_stride + (size_t)aux_row_offset) * (size_t)D * 2u;
                     }
                 }
+            }
+            const bool try_single_tap = (tap_matches == 1);
+            TapWriteResult tap_res;
+
+            if (l + 1 < cfg.num_hidden_layers) {
+                tap_res = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
+                                                    lw.post_feedforward_layernorm, true, 1u,
+                                                    layers[(size_t)(l + 1)].input_layernorm,
+                                                    try_single_tap, single_tap_off);
+            } else if (all_logits) {
+                tap_res = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
+                                                    lw.post_feedforward_layernorm, true, 0u,
+                                                    final_norm, try_single_tap, single_tap_off);
+            } else {
+                tap_res = encode_post_norm_epilogue(enc, cfg, T, D, def_d,
+                                                    lw.post_feedforward_layernorm, false, 0u,
+                                                    final_norm, try_single_tap, single_tap_off);
 
                 if (want_output) {
-                    const uint32_t n_logits = all_logits ? T : 1u;
-                    if (do_argmax) {
-                        encode_lm_head_and_argmax(enc, n_logits, cfg);
-                    } else {
-                        encode_lm_head(enc, n_logits, cfg);
+                    MgRmsNormParams rpf{1u, D, cfg.rms_norm_eps, 0u, 1u};
+                    [enc setComputePipelineState:p_rms];
+                    [enc setBuffer:d_hidden offset:(size_t)(T - 1u) * (size_t)D * 2u atIndex:0];
+                    [enc setBuffer:final_norm offset:0 atIndex:1];
+                    [enc setBuffer:d_norm offset:0 atIndex:2];
+                    [enc setBytes:&rpf length:sizeof(rpf) atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
+            }
+
+#ifdef WARPGRID_MG_PARITY_PROBE
+            parity_capture(enc, l, "output", d_hidden, D);
+#endif
+            if (df2_loaded && b_aux_taps != nil) {
+                for (size_t ti = 0; ti < df2_target_layer_ids.size(); ++ti) {
+                    if (df2_target_layer_ids[ti] - 1 == l) {
+                        size_t tap_off = (ti * (size_t)df2_aux_stride + (size_t)aux_row_offset) * (size_t)D * 2u;
+                        if (tap_res.wrote_tap && tap_res.tap_off == tap_off &&
+                            tap_res.row_offset == 0u && tap_res.row_count == T) {
+                            continue;
+                        }
+                        MgSwigluParams cp{T * D};
+                        uint32_t n4 = (T * D + 3u) / 4u;
+                        [enc setComputePipelineState:p_copy_bf16];
+                        [enc setBuffer:d_hidden offset:0 atIndex:0];
+                        [enc setBuffer:b_aux_taps offset:tap_off atIndex:1];
+                        [enc setBytes:&cp length:sizeof(cp) atIndex:2];
+                        [enc dispatchThreadgroups:MTLSizeMake((n4 + 255u) / 256u, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        light_tap_copy_calls++;
                     }
                 }
+            }
+        }
+
+        if (want_output && layer_end == cfg.num_hidden_layers) {
+            const uint32_t n_logits = all_logits ? T : 1u;
+            if (do_argmax) {
+                encode_lm_head_and_argmax(enc, n_logits, cfg);
+            } else {
+                encode_lm_head(enc, n_logits, cfg);
+            }
+        }
+    }
+
+    // Preserve the original token partition, row order and whole layers. All
+    // inter-layer state lives in persistent buffers. Stop at the first failed
+    // command so its outputs cannot feed a subsequent group.
+    template<class Encode>
+    void submit_forward_layers(int layers, int limit, uint32_t T, uint32_t start_pos, Encode encode) {
+        auto hook = std::move(inflight_hook);
+        inflight_hook = nullptr;
+        int first = 0;
+        do {
+            const int end = limit > 0 ? first + std::min(layers - first, limit) : layers;
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = mg_checked_compute(cb, "Metal forward");
+                if (!first) encode_pending_df2_commit(enc);
+                encode(enc, first, end);
+                [enc endEncoding];
+                [cb commit];
+                std::exception_ptr hook_ep;
+                if (end == layers && hook) {
+                    try {
+                        hook();
+                    } catch (...) {
+                        hook_ep = std::current_exception();
+                    }
+                }
+                [cb waitUntilCompleted];
+                record_cb_completed(cb);
+                mg_require_completed(cb, "Metal forward");
+                if (hook_ep) std::rethrow_exception(hook_ep);
+                if (limit && prefill_command_trace) {
+                    const double ms = std::max(0., cb.GPUEndTime - cb.GPUStartTime) * 1000.;
+                    fprintf(stderr, "[mg-prefill-cb] pos=%u rows=%u first=%d end=%d gpu_ms=%.3f\n",
+                            start_pos, T, first, end, ms);
+                }
+            }
+            first = end;
+        } while (first < layers);
     }
 
     void run_forward_single_slot(const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
@@ -5073,28 +5118,12 @@ struct MuseGlimmerModel::Impl {
         const uint32_t V = (uint32_t)cfg.vocab_size;
 
         if (!do_prof) {
-            @autoreleasepool {
-                id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = mg_checked_compute(cb, "Metal forward");
-                encode_pending_df2_commit(enc);
-                encode_forward_single_slot_enc(enc, cfg, T, start_pos, slot_id, need, aux_row_offset);
-                [enc endEncoding];
-                [cb commit];
-                std::function<void()> hook = std::move(inflight_hook);
-                inflight_hook = nullptr;
-                std::exception_ptr hook_ep;
-                if (hook) {
-                    try {
-                        hook();
-                    } catch (...) {
-                        hook_ep = std::current_exception();
-                    }
-                }
-                [cb waitUntilCompleted];
-                record_cb_completed(cb);
-                mg_require_completed(cb, "Metal forward");
-                if (hook_ep) std::rethrow_exception(hook_ep);
-            }
+            const int limit = !all_logits && T >= 16 ? prefill_layers_per_command : 0;
+            submit_forward_layers(cfg.num_hidden_layers, limit, T, start_pos,
+                [&](id<MTLComputeCommandEncoder> enc, int first, int end) {
+                    encode_forward_single_slot_enc(enc, cfg, T, start_pos, slot_id, need, aux_row_offset,
+                                                   first, end);
+                });
             return;
         }
         flush_pending_df2_commit();
@@ -5912,6 +5941,20 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         const auto prof_plan = muse_glimmer_resolve_exec_profile(prof_in);
         impl_->prof_plan = prof_plan;
         impl_->opt_profile_effective = prof_plan.profile_effective;
+        impl_->prefill_layers_per_command = 0;
+        impl_->prefill_command_trace = false;
+        if (const char* layers = std::getenv("WARPGRID_MG_PREFILL_LAYERS_PER_COMMAND")) {
+            const int limit = !std::strcmp(layers, "4") ? 4 : !std::strcmp(layers, "8") ? 8 :
+                              !std::strcmp(layers, "16") ? 16 : 0;
+            if (limit && max_slots == 1 && cfg.num_hidden_layers == 52 &&
+                impl_->opt_profile_effective == MgOptProfile::M3Ultra &&
+                mg_is_m3_ultra_gpu_name(impl_->gpu_name.c_str())) {
+                impl_->prefill_layers_per_command = limit;
+                const char* trace = std::getenv("WARPGRID_MG_PREFILL_COMMAND_TRACE");
+                impl_->prefill_command_trace = trace && !std::strcmp(trace, "1");
+            }
+            fprintf(stderr, "[mg-startup] prefill_layers_per_command=%d\n", impl_->prefill_layers_per_command);
+        }
         impl_->prefers_fixed_spec_k = prof_plan.prefers_fixed_spec_k;
         impl_->gqa_balanced_split_enabled = prof_plan.gqa_balanced_split_enabled;
         impl_->attn_t1_gqa_enabled = prof_plan.attn_t1_gqa_enabled;

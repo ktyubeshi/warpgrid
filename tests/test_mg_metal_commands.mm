@@ -177,6 +177,51 @@ void exercise(Route route, Fault fault) {
     set_fault(cmd, Fault::None);
 }
 
+void check_prefill_commands() {
+    for (int span : {0, 4, 8, 16}) {
+        MuseGlimmerModel model;
+        auto* cmd = [MgFakeSubmission new];
+        configure(model, cmd, true);
+        set_fault(cmd, Fault::None);
+        auto* p = MgTestAccess::impl(model);
+        const int count = span ? (52 + span - 1) / span : 1;
+        int next = 0, hooks = 0;
+        model.commit_dspark_context(1, 0);
+        CHECK(model.has_pending_dspark_commit());
+        model.set_inflight_hook([&]{
+            CHECK(next == 52 && cmd.commits == count && cmd.waits == count - 1);
+            ++hooks;
+        });
+        p->submit_forward_layers(52, span, 2048, 1046528,
+            [&](id<MTLComputeCommandEncoder> enc, int first, int end) {
+                CHECK(enc && !model.has_pending_dspark_commit() && hooks == 0);
+                CHECK(first == next && end == (span ? std::min(52, first + span) : 52));
+                CHECK(cmd.commits == cmd.waits);
+                next = end;
+            });
+        CHECK(next == 52 && hooks == 1 && !p->inflight_hook);
+        CHECK(cmd.commits == count && cmd.waits == count && p->wait_count == uint64_t(count));
+    }
+    for (int fail : {1, 4, 7}) {
+        MuseGlimmerModel model;
+        auto* cmd = [MgFakeSubmission new];
+        configure(model, cmd, true);
+        set_fault(cmd, Fault::None);
+        auto* p = MgTestAccess::impl(model);
+        int encodes = 0, hooks = 0;
+        model.set_inflight_hook([&]{ ++hooks; });
+        bool threw = false;
+        try {
+            p->submit_forward_layers(52, 8, 2048, 131072,
+                [&](id<MTLComputeCommandEncoder>, int, int) {
+                    if (++encodes == fail) set_fault(cmd, Fault::Failed);
+                });
+        } catch (const std::runtime_error&) { threw = true; }
+        CHECK(threw && encodes == fail && cmd.commits == fail && cmd.waits == fail);
+        CHECK(!p->inflight_hook && hooks == (fail == 7));
+    }
+}
+
 void check_context_bounds() {
     constexpr int N = 1 << 20;
     MgFakeSubmission* cmd = [MgFakeSubmission new];
@@ -312,6 +357,7 @@ public:
 int main() {
     @autoreleasepool {
         check_context_bounds();
+        check_prefill_commands();
         {
             MuseGlimmerModel model;
             auto* impl = MgTestAccess::impl(model);

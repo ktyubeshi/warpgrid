@@ -127,14 +127,59 @@ class Stream:
         return reply
 
 
+class Commands:
+    """Match each observed Metal command to a contiguous interval of layers."""
+    def __init__(self, limit):
+        self.limit = limit
+        self.loaded = []
+        self.events = []
+
+    def observe(self, line):
+        if line.startswith(b"[mg-startup] prefill_layers_per_command="):
+            self.loaded.append(line.strip())
+        if self.limit and line.startswith(b"[mg-prefill-cb]"):
+            match = re.fullmatch(rb"\[mg-prefill-cb\] pos=(\d+) rows=(\d+) first=(\d+) end=(\d+) "
+                                 rb"gpu_ms=(\d+\.\d{3})", line.strip())
+            self.events.append(match.groups() if match else None)
+
+    def verify_startup(self):
+        if self.limit and self.loaded != [f"[mg-startup] prefill_layers_per_command={self.limit}".encode()]:
+            raise ValueError("requested layer limit is unavailable")
+
+    def check(self, row):
+        if not self.limit:
+            return
+        self.verify_startup()
+        pos = row["cached"]
+        wanted = []
+        for n in row["prefill_rows"]:
+            if n >= 16:
+                wanted.extend((pos, n, i, min(52, i+self.limit)) for i in range(0, 52, self.limit))
+            pos += n
+        if pos != row["prompt_count"] or len(wanted) != len(self.events):
+            raise ValueError("unexpected prefill command count")
+        times = []
+        for expected, event in zip(wanted, self.events):
+            if event is None or tuple(map(int, event[:4])) != expected:
+                raise ValueError("missing, duplicate or out-of-order layers")
+            times.append(float(event[4]))
+        self.events.clear()
+        row["layer_commands"] = dict(count=len(times), limit=self.limit,
+                                     gpu_ms=sum(times), max_gpu_ms=max(times, default=None))
+
+
 class Progress:
     def __init__(self, args):
         self.cfg = dict(policy="fixed" if args.dflash2 else "plain", legacy=False,
                         requested_k=args.draft_k if args.dflash2 else None)
         self.lines = []
+        self.commands = Commands(args.layers_per_command)
 
     def configure(self, env):
         env["WARPGRID_MG_WIDTH_TRACE"] = "1"
+        if self.commands.limit:
+            env["WARPGRID_MG_PREFILL_LAYERS_PER_COMMAND"] = str(self.commands.limit)
+            env["WARPGRID_MG_PREFILL_COMMAND_TRACE"] = "1"
         if self.cfg["policy"] == "fixed":
             env["WARPGRID_MG_SPEC_POLICY"] = "fixed"
 
@@ -144,6 +189,7 @@ class Progress:
     def capture(self, lines):
         start = time.perf_counter()
         for line in lines:
+            self.commands.observe(line)
             if line.startswith((b"[mg-width]", b"[mg-round]", b"[warpgrid] MuseGlimmer DFlash2 loaded:")):
                 self.lines.append(line.decode("ascii").strip())
             if line.startswith(b"[mg-prefill]"):
@@ -190,6 +236,7 @@ def options(argv=None):
     p.add_argument("--cxx", default="c++")
     p.add_argument("--max-seq-len", type=int, default=135168)
     p.add_argument("--length", type=int, default=131072)
+    p.add_argument("--layers-per-command", type=int, choices=(0, 4, 8, 16), default=0)
     p.add_argument("--max-chunk", type=int, choices=(512, 1024, 2048), default=2048)
     p.add_argument("--tokens", type=int, default=128)
     p.add_argument("--seed", type=int, default=1760)
@@ -219,7 +266,7 @@ def run(args, emit):
                                                    edited_first=args.edited_first)
     changed = cache.common(cold.ids, edit.ids)
     emit(phase="plan", length=args.length, context=args.max_seq_len, positions=positions,
-         changed_at=changed, digest=cold.digest, edited_digest=edit.digest,
+         changed_at=changed, digest=cold.digest, edited_digest=edit.digest, layers_per_command=args.layers_per_command,
          seed=args.seed, chunk=args.max_chunk, max_tokens=args.tokens, edited_first=args.edited_first,
          k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
          target_config_sha256=server.sha(args.model / "config.json"),
@@ -231,6 +278,7 @@ def run(args, emit):
         observer = Progress(args)
         with probe(args, observer) as session:
             state = cache.http(session[0], args.timeout)
+            observer.commands.verify_startup()
             rp = state["runtime_profile"]
             cap, _, _ = observer.diagnostics()
             if (state["backend"] != "metal" or not rp["available"] or rp["ssd_cache_enabled"] or
@@ -246,6 +294,7 @@ def run(args, emit):
                     raise ValueError("unexpected logits geometry")
                 cache.read_logits(session, row)
                 cache.verify(row, turn, previous, geo)
+                observer.commands.check(row)
                 _, rounds, _ = observer.diagnostics()
                 widths = dict(prompt_tokens=row["prompt_count"], completion_tokens=row["generated"],
                               finish_reason=row["finish"])

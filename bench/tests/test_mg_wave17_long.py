@@ -104,3 +104,46 @@ class LongContext(unittest.TestCase):
         observer.lines[0] = observer.lines[0].replace("k=7", "k=3")
         with self.assertRaises(ValueError):
             observer.diagnostics()
+
+
+class LayerCommands(unittest.TestCase):
+    @staticmethod
+    def build(limit):
+        commands = long.Commands(limit)
+        commands.observe(f"[mg-startup] prefill_layers_per_command={limit}\n".encode())
+        for pos, rows in ((1024, 512), (1536, 16)):
+            for i in range(0, 52, limit):
+                commands.observe(f"[mg-prefill-cb] pos={pos} rows={rows} first={i} "
+                                 f"end={min(52, i+limit)} gpu_ms=12.345\n".encode())
+        return commands
+
+    def test_partition(self):
+        for limit in (4, 8, 16):
+            monitor = self.build(limit)
+            row = dict(cached=1024, prefill_rows=[512, 16, 1], prompt_count=1553)
+            monitor.check(row)
+            group = row["layer_commands"]
+            self.assertEqual(group["count"], 2*((52+limit-1)//limit))
+            self.assertAlmostEqual(group["gpu_ms"], group["count"]*12.345)
+            self.assertEqual(group["max_gpu_ms"], 12.345)
+            row.update(cached=1553, prefill_rows=[])
+            monitor.check(row)
+            self.assertEqual(row["layer_commands"]["count"], 0)
+            self.assertIsNone(row["layer_commands"]["max_gpu_ms"])
+
+    def test_missing_or_wrong_commands(self):
+        for mode in ("missing", "late", "startup", "badtime", "duplicate"):
+            monitor = self.build(8)
+            if mode == "startup":
+                monitor.loaded.clear()
+            elif mode == "badtime":
+                monitor.events.pop()
+                monitor.observe(b"[mg-prefill-cb] pos=1536 rows=16 first=48 end=52 gpu_ms=nan")
+            elif mode == "missing":
+                monitor.events.pop(0)
+            elif mode == "late":
+                monitor.events.reverse()
+            else:
+                monitor.events[0] = monitor.events[1]
+            with self.assertRaises(ValueError):
+                monitor.check(dict(cached=1024, prefill_rows=[512, 16], prompt_count=1552))
