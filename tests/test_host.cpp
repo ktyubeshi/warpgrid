@@ -17465,42 +17465,45 @@ int main(int argc, char** argv) {
         EXPECT_EQ(mg_tiled_prefill_hit(2559, 2048, 2560, 2560), 2048);
         EXPECT_EQ(mg_tiled_prefill_hit(2560, 2048, 2561, 2561), 2176);
         EXPECT_EQ(mg_tiled_prefill_hit(2175, 2048, 2561, 2561), 2048);
+        const MgTiledOptions with_short{.short_tiles=true};
+        const MgTiledOptions append_only{.append_tiles=true};
+        const MgTiledOptions with_append{.short_tiles=true, .append_tiles=true};
         // End edits can leave one, two or three 128-row panels. The
         // shorter route is only valid inside an original full 2048 call.
         for (int n : {128, 256, 384}) {
             const int hit = 4096 - n;
             for (int end : {4096, 4097}) {
-                EXPECT_EQ(mg_tiled_prefill_hit(hit + 127, 2048, end, end, true), hit);
+                EXPECT_EQ(mg_tiled_prefill_hit(hit + 127, 2048, end, end, with_short), hit);
                 EXPECT_TRUE(mg_short_tile_resume(2048, hit, hit, n, end));
-                EXPECT_TRUE(mg_tiled_complete_step(2048, hit, hit, n, end, true));
+                EXPECT_TRUE(mg_tiled_complete_step(2048, hit, hit, n, end, with_short));
                 EXPECT_TRUE(!mg_tiled_complete_step(2048, hit, hit, n, end));
                 EXPECT_TRUE(!mg_short_tile_resume(2048, hit, hit, n - 1, end));
                 EXPECT_TRUE(!mg_short_tile_resume(2048, hit - 128, hit, n, end));
                 EXPECT_TRUE(!mg_short_tile_resume(2048, hit, hit, n, 4095));
             }
         }
-        EXPECT_EQ(mg_tiled_prefill_hit(4094, 2048, 4095, 4095, true), 3584);
-        EXPECT_EQ(mg_tiled_prefill_hit(4095, 2048, 4096, 4097, true), 2048);
-        EXPECT_EQ(mg_tiled_prefill_hit(4095, 2048, 4097, 4096, true), 2048);
-        EXPECT_EQ(mg_tiled_prefill_hit(4096, 2048, 4096, 4096, true), 3968);
+        EXPECT_EQ(mg_tiled_prefill_hit(4094, 2048, 4095, 4095, with_short), 3584);
+        EXPECT_EQ(mg_tiled_prefill_hit(4095, 2048, 4096, 4097, with_short), 2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(4095, 2048, 4097, 4096, with_short), 2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(4096, 2048, 4096, 4096, with_short), 3968);
         // Appends can promote a full prompt, never a generated row.
         for (int base : {0, 2048, 10240}) {
             const int end = base + 2048;
             for (int extra : {1, 128, 2048, 4096}) {
-                EXPECT_EQ(mg_tiled_prefill_hit(end, base, end, end+extra, false, true), end);
-                EXPECT_EQ(mg_tiled_prefill_hit(end+9, base, end, end+extra, true, true), end);
-                EXPECT_EQ(mg_tiled_prefill_hit(end-1, base, end, end+extra, true, true), base);
-                EXPECT_EQ(mg_tiled_prefill_hit(end, base, end, end+extra, true), base);
+                EXPECT_EQ(mg_tiled_prefill_hit(end, base, end, end+extra, append_only), end);
+                EXPECT_EQ(mg_tiled_prefill_hit(end+9, base, end, end+extra, with_append), end);
+                EXPECT_EQ(mg_tiled_prefill_hit(end-1, base, end, end+extra, with_append), base);
+                EXPECT_EQ(mg_tiled_prefill_hit(end, base, end, end+extra, with_short), base);
             }
         }
-        EXPECT_EQ(mg_tiled_prefill_hit(1536, 0, 1536, 2048, true, true), 0);
-        EXPECT_EQ(mg_tiled_prefill_hit(4096, 2048, 0, 4097, true, true), 2048);
-        EXPECT_EQ(mg_tiled_prefill_hit(3988, 2048, 3968, 4080, true, true), 3584);
-        EXPECT_EQ(mg_tiled_prefill_hit(3968, 2048, 3968, 4096, true, true), 3968);
-        EXPECT_EQ(mg_tiled_prefill_hit(3968, 2048, 3968, 4096, false, true), 3584);
-        EXPECT_EQ(mg_tiled_prefill_hit(3968, 2048, 3968, 5000, true, true), 3968);
-        EXPECT_EQ(mg_tiled_prefill_hit(3967, 2048, 3968, 5000, true, true), 2048);
-        EXPECT_EQ(mg_tiled_prefill_hit(3968, 2048, 3968, 3920, true, true), 2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(1536, 0, 1536, 2048, with_append), 0);
+        EXPECT_EQ(mg_tiled_prefill_hit(4096, 2048, 0, 4097, with_append), 2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(3988, 2048, 3968, 4080, with_append), 3584);
+        EXPECT_EQ(mg_tiled_prefill_hit(3968, 2048, 3968, 4096, with_append), 3968);
+        EXPECT_EQ(mg_tiled_prefill_hit(3968, 2048, 3968, 4096, append_only), 3584);
+        EXPECT_EQ(mg_tiled_prefill_hit(3968, 2048, 3968, 5000, with_append), 3968);
+        EXPECT_EQ(mg_tiled_prefill_hit(3967, 2048, 3968, 5000, with_append), 2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(3968, 2048, 3968, 3920, with_append), 2048);
         EXPECT_EQ(mg_checked_prefill_hit(4096, true, [](int n) { return n == 2048; }, 2048), 2048);
         EXPECT_EQ(mg_checked_prefill_hit(4096, true, [](int n) { return n == 2048; }, 6144), 0);
         EXPECT_EQ(mg_checked_prefill_hit(4096, true, [](int) { return false; }, 2048), 0);
@@ -17508,7 +17511,7 @@ int main(int argc, char** argv) {
             for (int next : {previous+1, previous+127, 2048, 2049, 5000}) {
                 for (bool short_on : {false, true}) {
                     const int hit = mg_tiled_prefill_hit(2048+previous+1, 2048, 2048+previous,
-                                                         2048+next, short_on, true);
+                                                         2048+next, {.short_tiles=short_on, .append_tiles=true});
                     const int rows = std::min(next, 2048);
                     const int floor = rows == 2048 && short_on ? 128 : 385;
                     const int skip = previous < 512 ? 0 : std::min(previous, rows-floor)/128*128;
@@ -17516,9 +17519,29 @@ int main(int argc, char** argv) {
                     EXPECT_TRUE(skip <= previous && skip % 128 == 0);
                     if (skip) {
                         EXPECT_TRUE(rows-skip >= floor);
-                        EXPECT_TRUE(mg_tiled_complete_step(2048, hit, hit, rows-skip, 2048+next, short_on));
+                        EXPECT_TRUE(mg_tiled_complete_step(2048, hit, hit, rows-skip, 2048+next, {.short_tiles=short_on}));
                     }
                 }
+            }
+        }
+
+        const MgTiledOptions partial{.short_tiles=true, .append_tiles=true, .partial_tiles=true};
+        EXPECT_EQ(mg_tiled_prefill_hit(3072, 2048, 3072, 3224, partial), 3072);
+        EXPECT_EQ(mg_tiled_prefill_hit(3072, 2048, 3072, 3224, with_append), 2816);
+        EXPECT_EQ(mg_tiled_prefill_hit(3223, 2048, 3224, 3224, partial), 3072);
+        EXPECT_EQ(mg_tiled_prefill_hit(3071, 2048, 3072, 3224, partial), 2048);
+        EXPECT_TRUE(!mg_short_final_resume(0, 1024, 1024, 152, 1176));
+        EXPECT_TRUE(!mg_short_final_resume(2048, 3072, 3072, 152, 3225));
+        EXPECT_TRUE(!mg_short_final_resume(2048, 3072, 3072, 127, 3199));
+        EXPECT_TRUE(!mg_short_final_resume(2048, 3073, 3073, 151, 3224));
+        for (int cold = 513; cold < 2048; ++cold) {
+            for (int m = 128; m < 385; ++m) {
+                const int skip = cold - m;
+                if (skip % 128) continue;
+                const int pos = 2048 + skip;
+                EXPECT_TRUE(mg_short_final_resume(2048, pos, pos, m, 2048+cold));
+                EXPECT_TRUE(mg_tiled_complete_step(2048, pos, pos, m, 2048+cold, partial));
+                EXPECT_TRUE(!mg_tiled_complete_step(2048, pos, pos, m, 2048+cold, with_append));
             }
         }
 
@@ -17560,7 +17583,7 @@ int main(int argc, char** argv) {
 #if defined(WARPGRID_METAL) && !defined(_WIN32)
     static const auto check_replay_worker = [](const char* mode, bool tiles,
                                                bool request_short = false, bool short_supported = false,
-                                               bool request_append = false) {
+                                               bool request_append = false, bool request_partial = false) {
         struct ReplayModel : cov::ScriptedModel {
             bool spec_ngram = false;
             bool tile_support = false;
@@ -17568,10 +17591,19 @@ int main(int argc, char** argv) {
             bool short_support = false, in_scope = false;
             std::atomic<int> entered{0}, projected{0}, committed{0};
             bool supports_short_tiled_prefill_reuse() const { return short_support; }
+            bool supports_short_final_tiled_prefill_reuse() const { return short_support; }
             struct Guard {
                 ReplayModel* owner = nullptr;
                 ~Guard() { if (owner) owner->in_scope = false; }
             };
+            Guard short_final_tiled_prefill_scope(int base, int pos, int rows, int slot, int end) {
+                if (in_scope || !short_support || base != 2048 || pos != 2944 ||
+                    rows < 128 || rows >= 256 || slot || end != pos+rows)
+                    throw std::runtime_error("unexpected partial replay scope");
+                in_scope = true;
+                ++entered;
+                return Guard{this};
+            }
             Guard short_tiled_prefill_scope(int base, int pos, int rows, int slot) {
                 if (in_scope || !short_support || base != 2048 || rows != 128 || pos != 3968 || slot)
                     throw std::runtime_error("unexpected replay scope");
@@ -17653,6 +17685,11 @@ int main(int argc, char** argv) {
         const bool had_append = old_append != nullptr;
         const std::string saved_append = old_append ? old_append : "";
         ::setenv(append_key, request_append ? "1" : "0", 1);
+        const char* partial_key = "WARPGRID_MG_PARTIAL_TILED_PREFILL";
+        const char* old_partial = std::getenv(partial_key);
+        const bool had_partial = old_partial != nullptr;
+        const std::string saved_partial = old_partial ? old_partial : "";
+        ::setenv(partial_key, request_partial ? "1" : "0", 1);
         const int port = cov::start_server<ReplayModel>([&](int p) {
             return new ink::OpenAIServer<ReplayModel>(*m, *tok, "cov", p);
         });
@@ -17662,6 +17699,8 @@ int main(int argc, char** argv) {
         const std::string greedy = R"("max_tokens":1,"temperature":0)";
         // The worker reads the policy once, before processing its first request.
         auto calibrate = request(cov::chat_body("a", greedy));
+        if (had_partial) ::setenv(partial_key, saved_partial.c_str(), 1);
+        else ::unsetenv(partial_key);
         if (had_append) ::setenv(append_key, saved_append.c_str(), 1);
         else ::unsetenv(append_key);
         if (had_short) ::setenv(short_key, saved_short.c_str(), 1);
@@ -17746,11 +17785,16 @@ int main(int argc, char** argv) {
             run(json::dump(middle), header);
             middle["messages"].arr.push_back(json::parse(R"({"role":"assistant","content":"reply"})"));
             middle["messages"].arr.push_back(json::parse(R"({"role":"user","content":"more"})"));
-            middle["messages"].arr.back()["content"].str.assign(512, 'd');
+            const bool partial = request_partial && short_active;
+            middle["messages"].arr.back()["content"].str.assign(partial ? 1 : 512, 'd');
             const int size = (int)tok->encode_chat(middle).size();
-            EXPECT_TRUE(size >= 3072+385 && size < 4096);
-            run(json::dump(middle), 3072);
+            EXPECT_TRUE(size > 3072 && size < 4096);
+            const int before = m->entered;
+            run(json::dump(middle), partial ? 2944 : 3072);
             run(json::dump(middle), size);
+            EXPECT_EQ(m->entered.load(), before + int(partial));
+            EXPECT_EQ(m->committed.load(), m->entered.load());
+            EXPECT_EQ(m->projected.load(), m->entered.load());
             // Restore the preceding replay needed for the flush-failure check.
             run(body, header);
         }
@@ -17775,6 +17819,10 @@ int main(int argc, char** argv) {
         check_replay_worker("exact+tiled", true, false, true, true);
         check_replay_worker("exact+tiled", true, true, true, true);
         check_replay_worker("exact+tiled", true, true, false, true);
+    });
+    run_test("muse_glimmer_metal_greedy_replay_worker_partial", []() {
+        check_replay_worker("exact+tiled", true, true, true, true, true);
+        check_replay_worker("exact+tiled", true, false, true, true, true);
     });
 #endif
     run_test("muse_glimmer_metal_inplace_prefix_cache_contract", []() {

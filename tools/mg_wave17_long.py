@@ -173,31 +173,41 @@ class Commands:
 
 class ShortTiles:
     """Require independent target and deferred assistant evidence for each short replay."""
-    def __init__(self, enabled, draft):
+    def __init__(self, enabled, draft, partial=False):
         self.enabled, self.draft = enabled, draft
+        self.partial = partial
         self.startup, self.events = [], []
 
     def observe(self, line):
-        if line.startswith(b"[mg-startup] short_tiled_prefill="):
+        if line.startswith((b"[mg-startup] short_tiled_prefill=", b"[mg-startup] partial_tiled_prefill=")):
             self.startup.append(line.strip())
-        if line.startswith(b"[mg-short-tile"):
+        if line.startswith((b"[mg-short-tile", b"[mg-short-final")):
             self.events.append(line.strip())
 
     def check(self, row):
         startup = [b"[mg-startup] short_tiled_prefill=1 requested=1"] if self.enabled else []
+        if self.partial:
+            startup.append(b"[mg-startup] partial_tiled_prefill=1 requested=1")
         if self.startup != startup:
             raise ValueError("unexpected short tile startup or fallback")
         pos = row["cached"]
         rows = row["prefill_rows"][0] if row["prefill_rows"] else 0
         expected = []
-        short = rows in (128, 256, 384) and pos % 2048 and (pos+rows) % 2048 == 0
+        short = 0 < rows < 385 and pos % 2048 != 0
         if short:
-            if not self.enabled:
+            if not self.enabled or rows < 128 or pos % 128:
                 raise ValueError("unrequested short replay")
+            cold = pos % 2048 + rows
             need = "last_greedy" if pos+rows == row["prompt_count"] else "kv_only"
-            expected.append(f"[mg-short-tile] pos={pos} rows={rows} need={need}".encode())
+            if cold == 2048:
+                name, trace = "tile", f"pos={pos} rows={rows}"
+            elif self.partial and 513 <= cold < 2048 and pos >= 2048 and need == "last_greedy":
+                name, trace = "final", f"pos={pos} rows={rows} cold={cold}"
+            else:
+                raise ValueError("incompatible short prefill end")
+            expected.append(f"[mg-short-{name}] {trace} need={need}".encode())
             if self.draft:
-                expected.append(f"[mg-short-tile-df2] pos={pos} rows={rows}".encode())
+                expected.append(f"[mg-short-{name}-df2] {trace}".encode())
         if self.events != expected:
             raise ValueError("unexpected or missing short replay dispatch")
         self.events.clear()
@@ -213,7 +223,8 @@ class Progress:
         self.startup = []
         self.counts = dict.fromkeys(server.SPEC, 0)
         self.commands = Commands(args.layers_per_command)
-        self.tiles = ShortTiles(getattr(args, "short_tiles", False), bool(args.dflash2))
+        self.tiles = ShortTiles(getattr(args, "short_tiles", False), bool(args.dflash2),
+                                getattr(args, "partial_tiles", False))
         self.append_tiles = getattr(args, "append_tiles", False)
         self.append_startup = []
 
@@ -221,6 +232,8 @@ class Progress:
         env["WARPGRID_MG_WIDTH_TRACE"] = "1"
         if self.append_tiles:
             env["WARPGRID_MG_APPEND_TILED_PREFILL"] = "1"
+        if self.tiles.partial:
+            env["WARPGRID_MG_PARTIAL_TILED_PREFILL"] = "1"
         if self.tiles.enabled:
             env["WARPGRID_MG_SHORT_TILED_PREFILL"] = "1"
             env["WARPGRID_MG_TRACE_DISPATCH"] = "1"
@@ -314,7 +327,8 @@ def layout(args):
     ring = 2048 + cache.SLACK
     return vocab, cache.Geometry(2048, ring, 2048 if args.dflash2 else 0, ring if args.dflash2 else 0,
                                  args.max_chunk, tiled=args.inplace_reuse == "exact+tiled", exact=True,
-                                 short_tiles=args.short_tiles, append_tiles=getattr(args, "append_tiles", False))
+                                 short_tiles=args.short_tiles, append_tiles=getattr(args, "append_tiles", False),
+                                 partial_tiles=args.partial_tiles)
 
 
 def options(argv=None, *, session=False):
@@ -341,6 +355,8 @@ def options(argv=None, *, session=False):
                    default="exact+tiled" if session else "exact")
     p.add_argument("--short-tiles", action="store_true",
                    help="verify 128, 256 and 384-row resumes of an original full 2048-row projection")
+    p.add_argument("--partial-tiles", action="store_true",
+                   help="verify short resumes of eligible partial final chunks")
     if session:
         p.add_argument("--append-tiles", action="store_true",
                        help="admit eligible complete projection tiles from the previous final call")
@@ -356,6 +372,8 @@ def options(argv=None, *, session=False):
         p.error("tiled long-prompt edits require 2048-row chunks")
     if args.short_tiles and args.inplace_reuse != "exact+tiled":
         p.error("--short-tiles requires --inplace-reuse exact+tiled")
+    if args.partial_tiles and not args.short_tiles:
+        p.error("--partial-tiles requires --short-tiles")
     if session and args.append_tiles and args.inplace_reuse != "exact+tiled":
         p.error("--append-tiles requires --inplace-reuse exact+tiled")
     if session and (args.length % 16384 or args.length > 131072):
@@ -369,9 +387,9 @@ def options(argv=None, *, session=False):
 
 def expected_edit_hit(length, changed, geo):
     # Both requests have the same length. Never cross a chunk boundary on
-    # the first step. A short replay is valid only inside a full call.
+    # the first step. A partial initial call can use legacy attention.
     start = changed // geo.aligned_chunk * geo.aligned_chunk
-    if not geo.tiled:
+    if not geo.tiled or length < 2048:
         return start
     stop = min(length, start + 2048)
     return max(start, min(changed, stop - geo.tile_floor(stop-start)) // 128 * 128)
@@ -433,7 +451,7 @@ def run(args, emit):
     emit(phase="plan", length=args.length, context=args.max_seq_len, positions=positions,
          changed_at=changed, digest=cold.digest, edited_digest=edit.digest, layers_per_command=args.layers_per_command,
          seed=args.seed, chunk=args.max_chunk, max_tokens=args.tokens, edited_first=args.edited_first,
-         inplace_reuse=args.inplace_reuse, short_tiles=args.short_tiles,
+         inplace_reuse=args.inplace_reuse, short_tiles=args.short_tiles, partial_tiles=args.partial_tiles,
          expected_edit_hit=expected_edit_hit(args.length, changed, geo),
          k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
          target_config_sha256=server.sha(args.model / "config.json"),

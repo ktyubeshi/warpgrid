@@ -871,9 +871,11 @@ struct MuseGlimmerModel::Impl {
     };
     struct ShortTile {
         int pos = 0, rows = 0;
+        uint32_t cold_rows = 0;
         bool forwarded = false, committed = false;
-        void validate(int start, int count, int slot) const {
-            if (rows && (slot || pos != start || count != rows || forwarded))
+        void validate(int start, int count, int slot, bool kv_only = false) const {
+            if (rows && (slot || pos != start || count != rows || forwarded ||
+                         (kv_only && cold_rows != kMgReuseChunk)))
                 throw std::logic_error("mismatched MuseGlimmer short tile");
         }
     } short_tile;
@@ -883,7 +885,7 @@ struct MuseGlimmerModel::Impl {
         int start_pos = 0;
         int slot_id = 0;
         int aux_tok_offset = 0;
-        bool short_tile = false;  // Descriptor can outlive the public RAII scope.
+        uint32_t cold_rows = 0;  // Descriptor can outlive the public RAII scope.
     } pending_df2_commit;
     MgOptProfile opt_profile_req = MgOptProfile::Auto;
     MgOptProfile opt_profile_effective = MgOptProfile::Legacy;
@@ -2656,8 +2658,8 @@ struct MuseGlimmerModel::Impl {
                        LinearCaller caller = LinearCaller::Other,
                        id<MTLBuffer> resident_bf16 = nil,
                        DeferredSplitK* defer_out = nullptr,
-                       TimedStage* timer = nullptr, bool verify_rows = false, bool resumed = false) {
-        const uint32_t plan_rows = resumed ? kMgReuseChunk : M;
+                       TimedStage* timer = nullptr, bool verify_rows = false, uint32_t cold_rows = 0) {
+        const uint32_t plan_rows = cold_rows ? cold_rows : M;
         if (defer_out) *defer_out = {};
         const bool i4 = W.is_int4;
         const bool k_ok_q = !i4 || ((W.K & 255u) == 0u);
@@ -3015,8 +3017,8 @@ struct MuseGlimmerModel::Impl {
 
     void encode_qkvg(id<MTLComputeCommandEncoder> enc, uint32_t M,
                      const MetalLayerWeights& lw, uint32_t Qdim, uint32_t KVdim, uint32_t D,
-                     TimedStage* timer = nullptr, bool verify_rows = false, bool resumed = false) {
-        const uint32_t plan_rows = resumed ? kMgReuseChunk : M;
+                     TimedStage* timer = nullptr, bool verify_rows = false, uint32_t cold_rows = 0) {
+        const uint32_t plan_rows = cold_rows ? cold_rows : M;
         const bool i4 = lw.q_proj.is_int4;
         const bool same_fmt = (lw.k_proj.is_int4 == i4 && lw.v_proj.is_int4 == i4 && lw.gate_proj.is_int4 == i4);
         const bool k_ok_q = same_fmt && (!i4 || ((D & 255u) == 0u));
@@ -3324,8 +3326,8 @@ struct MuseGlimmerModel::Impl {
 
     void encode_gate_up(id<MTLComputeCommandEncoder> enc, uint32_t M,
                         const MetalLayerWeights& lw, uint32_t I, uint32_t D,
-                        TimedStage* timer = nullptr, bool resumed = false) {
-        const uint32_t plan_rows = resumed ? kMgReuseChunk : M;
+                        TimedStage* timer = nullptr, uint32_t cold_rows = 0) {
+        const uint32_t plan_rows = cold_rows ? cold_rows : M;
         const bool i4 = lw.mlp_gate_proj.is_int4;
         const bool k_ok_q = (lw.mlp_up_proj.is_int4 == i4) && (!i4 || ((D & 255u) == 0u));
         if (!k_ok_q) {
@@ -3909,14 +3911,14 @@ struct MuseGlimmerModel::Impl {
 
     void encode_single_slot_attn(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights& lw,
                                  const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
-                                 uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD, bool resumed = false) {
+                                 uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD, uint32_t cold_rows = 0) {
         const uint32_t sw = lw.is_sliding ? (uint32_t)cfg.sliding_window : 0u;
         // Resolve the cold split and kernel choice. QK, the grouped Q stride,
         // the absolute position and all data writes still cover only T rows.
-        const uint32_t original = resumed ? kMgReuseChunk : T;
+        const uint32_t original = cold_rows ? cold_rows : T;
         const auto plan = make_attn_plan(lw, cfg, original, start_pos - (original - T),
                                          Hq, Hkv, HD, gqa_attn_mode);
-        if (resumed && !mg_tiled_attention(plan))
+        if (cold_rows && !mg_tiled_attention(plan))
             throw std::logic_error("short tile requires unsplit DevQ64");
         const uint32_t sp = plan.splits_actual;
         const uint32_t G = (Hkv > 0u && Hq >= Hkv && (Hq % Hkv) == 0u) ? (Hq / Hkv) : 1u;
@@ -4337,7 +4339,7 @@ struct MuseGlimmerModel::Impl {
     void encode_last_layer_kv_stop(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights& lw,
                                    const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                    uint32_t slot_id, uint32_t Hq, uint32_t Hkv, uint32_t HD,
-                                   uint32_t Qdim, uint32_t KVdim, uint32_t D, bool resumed = false) {
+                                   uint32_t Qdim, uint32_t KVdim, uint32_t D, uint32_t cold_rows = 0) {
         MgQkRopeParams qkp{
             T, start_pos, Hq, Hkv, HD, lw.kv_cap, slot_id, lw.slot_stride,
             lw.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor
@@ -4345,8 +4347,8 @@ struct MuseGlimmerModel::Impl {
         const bool use_kv_proj = (kv_only_prefill_mode >= 3 && p_k_kv_write != nil &&
                                   (Qdim & 63u) == 0u && (KVdim & 63u) == 0u);
         if (use_kv_proj) {
-            encode_linear(enc, T, d_norm, lw.k_proj, d_k, LinearCaller::Other, nil, nullptr, nullptr, false, resumed);
-            encode_linear(enc, T, d_norm, lw.v_proj, d_v, LinearCaller::Other, nil, nullptr, nullptr, false, resumed);
+            encode_linear(enc, T, d_norm, lw.k_proj, d_k, LinearCaller::Other, nil, nullptr, nullptr, false, cold_rows);
+            encode_linear(enc, T, d_norm, lw.v_proj, d_v, LinearCaller::Other, nil, nullptr, nullptr, false, cold_rows);
             [enc setComputePipelineState:p_k_kv_write];
             [enc setBuffer:d_k offset:0 atIndex:0];
             [enc setBuffer:d_v offset:0 atIndex:1];
@@ -4359,7 +4361,7 @@ struct MuseGlimmerModel::Impl {
                 last_layer_kv_proj_chunks++;
             }
         } else {
-            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, false, resumed);
+            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, false, cold_rows);
             [enc setComputePipelineState:p_qk];
             [enc setBuffer:d_q offset:0 atIndex:0];
             [enc setBuffer:d_k offset:0 atIndex:1];
@@ -4560,8 +4562,12 @@ struct MuseGlimmerModel::Impl {
         if (!df2_loaded || !b_aux_taps || pc.count <= 0)
             throw std::runtime_error("Metal DF2 commit missing taps or rows");
         const uint32_t T = (uint32_t)pc.count;
-        if (pc.short_tile && trace_dispatch)
-            fprintf(stderr, "[mg-short-tile-df2] pos=%d rows=%u\n", pc.start_pos, T);
+        if (pc.cold_rows && trace_dispatch) {
+            if (pc.cold_rows == kMgReuseChunk)
+                fprintf(stderr, "[mg-short-tile-df2] pos=%d rows=%u\n", pc.start_pos, T);
+            else
+                fprintf(stderr, "[mg-short-final-df2] pos=%d rows=%u cold=%u\n", pc.start_pos, T, pc.cold_rows);
+        }
         const uint32_t D = (uint32_t)df2_hidden;
         const uint32_t n_taps = (uint32_t)df2_target_layer_ids.size();
         const uint32_t kv_dim = (uint32_t)(df2_kv_heads * df2_head_dim);
@@ -4576,7 +4582,7 @@ struct MuseGlimmerModel::Impl {
         [enc setBytes:&cp length:sizeof(cp) atIndex:2];
         [enc dispatchThreads:MTLSizeMake(n_taps * D, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        encode_linear(enc, T, df2_ctx_cat, df2_fc, df2_ctx_fc, LinearCaller::Df2Ctx, nil, nullptr, nullptr, false, pc.short_tile);
+        encode_linear(enc, T, df2_ctx_cat, df2_fc, df2_ctx_fc, LinearCaller::Df2Ctx, nil, nullptr, nullptr, false, pc.cold_rows);
 
         Df2RmsParams rp{T, D, df2_eps};
         [enc setComputePipelineState:p_df2_rmsnorm];
@@ -4594,8 +4600,8 @@ struct MuseGlimmerModel::Impl {
             if (!try_encode_df2_qkv_or_kv(enc, T, df2_ctx_norm,
                                           w_none, dlw.k_proj, dlw.v_proj,
                                           nil, df2_ctx_k, df2_ctx_v, D)) {
-                encode_linear(enc, T, df2_ctx_norm, dlw.k_proj, df2_ctx_k, LinearCaller::Df2Ctx, nil, nullptr, nullptr, false, pc.short_tile);
-                encode_linear(enc, T, df2_ctx_norm, dlw.v_proj, df2_ctx_v, LinearCaller::Df2Ctx, nil, nullptr, nullptr, false, pc.short_tile);
+                encode_linear(enc, T, df2_ctx_norm, dlw.k_proj, df2_ctx_k, LinearCaller::Df2Ctx, nil, nullptr, nullptr, false, pc.cold_rows);
+                encode_linear(enc, T, df2_ctx_norm, dlw.v_proj, df2_ctx_v, LinearCaller::Df2Ctx, nil, nullptr, nullptr, false, pc.cold_rows);
             }
 
             if (use_fused_k_ring) {
@@ -4959,7 +4965,7 @@ struct MuseGlimmerModel::Impl {
                                         const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                         uint32_t slot_id, MgOutputNeed need,
                                         uint32_t aux_row_offset = 0u,
-                                        int first_layer = 0, int layer_end = -1, bool resumed = false) {
+                                        int first_layer = 0, int layer_end = -1, uint32_t cold_rows = 0) {
         if (layer_end < 0) layer_end = cfg.num_hidden_layers;
         const bool all_logits = (need == MgOutputNeed::AllLogits || need == MgOutputNeed::AllGreedy);
         const bool want_output = (need != MgOutputNeed::KvOnly);
@@ -4999,20 +5005,20 @@ struct MuseGlimmerModel::Impl {
             const auto& lw = layers[(size_t)l];
             if (l + 1 == cfg.num_hidden_layers && !want_output &&
                 kv_only_prefill_mode >= 2 && !final_layer_tapped_by_df2(cfg)) {
-                encode_last_layer_kv_stop(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, Qdim, KVdim, D, resumed);
+                encode_last_layer_kv_stop(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, Qdim, KVdim, D, cold_rows);
                 break;
             }
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "norm", d_norm, D);
 #endif
-            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, all_logits, resumed);
+            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, all_logits, cold_rows);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "q", d_q, Qdim);
             parity_capture(enc, l, "k", d_k, KVdim);
             parity_capture(enc, l, "v", d_v, KVdim);
             parity_capture(enc, l, "gate", d_gate, Qdim);
 #endif
-            encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, resumed);
+            encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, cold_rows);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "attention", d_attn_out, Qdim);
 #ifdef WARPGRID_MG_O_REPLAY
@@ -5020,7 +5026,7 @@ struct MuseGlimmerModel::Impl {
 #endif
 #endif
             DeferredSplitK def_o;
-            encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o, nullptr, all_logits, resumed);
+            encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o, nullptr, all_logits, cold_rows);
 #ifdef WARPGRID_MG_O_REPLAY
             if (def_o.deferred) throw std::runtime_error("O observation requires materialized BF16");
             parity_capture(enc, l, "o", d_sub_out, D);
@@ -5033,13 +5039,13 @@ struct MuseGlimmerModel::Impl {
             parity_capture(enc, l, "post_attention", d_hidden, D);
             parity_capture(enc, l, "mlp_input", d_norm, D);
 #endif
-            encode_gate_up(enc, T, lw, I, D, nullptr, resumed);
+            encode_gate_up(enc, T, lw, I, D, nullptr, cold_rows);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "swiglu", d_mlp_act, I);
 #endif
             DeferredSplitK def_d;
             encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out,
-                          LinearCaller::TargetMlpDn, lw.mlp_down_bf16, &def_d, nullptr, all_logits, resumed);
+                          LinearCaller::TargetMlpDn, lw.mlp_down_bf16, &def_d, nullptr, all_logits, cold_rows);
 
             int tap_matches = 0;
             size_t single_tap_off = 0u;
@@ -5169,9 +5175,9 @@ struct MuseGlimmerModel::Impl {
         const uint32_t KVdim = Hkv * HD;
         const uint32_t V = (uint32_t)cfg.vocab_size;
 
-        const bool resumed = short_tile.rows != 0;
-        if (resumed) {
-            short_tile.validate(int(start_pos), int(T), int(slot_id));
+        const uint32_t cold_rows = short_tile.cold_rows;
+        if (cold_rows) {
+            short_tile.validate(int(start_pos), int(T), int(slot_id), !want_output);
             if (all_logits || do_prof || aux_row_offset)
                 throw std::logic_error("invalid MuseGlimmer short tile route");
         }
@@ -5180,13 +5186,18 @@ struct MuseGlimmerModel::Impl {
             submit_forward_layers(cfg.num_hidden_layers, limit, T, start_pos,
                 [&](id<MTLComputeCommandEncoder> enc, int first, int end) {
                     encode_forward_single_slot_enc(enc, cfg, T, start_pos, slot_id, need, aux_row_offset,
-                                                   first, end, resumed);
+                                                   first, end, cold_rows);
                 });
-            if (resumed) {
+            if (cold_rows) {
                 short_tile.forwarded = true;
-                if (trace_dispatch)
-                    fprintf(stderr, "[mg-short-tile] pos=%u rows=%u need=%s\n",
-                            start_pos, T, mg_output_need_name(need));
+                if (trace_dispatch) {
+                    if (cold_rows == kMgReuseChunk)
+                        fprintf(stderr, "[mg-short-tile] pos=%u rows=%u need=%s\n",
+                                start_pos, T, mg_output_need_name(need));
+                    else
+                        fprintf(stderr, "[mg-short-final] pos=%u rows=%u cold=%u need=%s\n",
+                                start_pos, T, cold_rows, mg_output_need_name(need));
+                }
             }
             return;
         }
@@ -7158,6 +7169,20 @@ bool MuseGlimmerModel::supports_short_tiled_prefill_reuse() const {
     return true;
 }
 
+bool MuseGlimmerModel::supports_short_final_tiled_prefill_reuse() const {
+    if (max_seq_len < kMgReuseChunk + kMgReuseMinRows + kMgReuseTile ||
+        !supports_short_tiled_prefill_reuse()) return false;
+    const auto& p = *impl_;
+    // The existing full-chunk scope needs only 128-row PSOs. A reused final
+    // call can also end with a separate 32- or 64-row projection panel.
+    const auto ready = [](id<MTLComputePipelineState> ps, NSUInteger threads) {
+        return ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= threads;
+    };
+    return ready(p.p_bf16_gemm32_sg4, 128) && ready(p.p_bf16_gemm64_sg8, 256) &&
+           ready(p.p_bf16_qkvg32_sg4, 128) && ready(p.p_bf16_qkvg64_sg8, 256) &&
+           ready(p.p_bf16_swiglu_ep32_sg4, 128) && ready(p.p_bf16_swiglu_ep64_sg8, 256);
+}
+
 void MuseGlimmerModel::ShortTiledPrefillScope::release() noexcept {
     if (model_) model_->impl_->short_tile = {};
     model_ = nullptr;
@@ -7184,7 +7209,23 @@ MuseGlimmerModel::short_tiled_prefill_scope(int base, int pos, int rows, int slo
         throw std::invalid_argument("invalid MuseGlimmer short tile");
     if (!supports_short_tiled_prefill_reuse())
         throw std::logic_error("unsupported MuseGlimmer short tile");
-    impl_->short_tile = {pos,rows};
+    impl_->short_tile = {pos,rows,kMgReuseChunk};
+    return ShortTiledPrefillScope(this);
+}
+
+MuseGlimmerModel::ShortTiledPrefillScope
+MuseGlimmerModel::short_final_tiled_prefill_scope(int base, int pos, int rows, int slot, int prompt_end) {
+    if (impl_->short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
+    // A later chunk starts at or beyond the DevQ64 threshold. Skipping
+    // complete tiles keeps both the MPP tail and the last query group.
+    if (slot || base < kMgReuseChunk || base % kMgReuseChunk ||
+        pos <= base || pos % kMgReuseTile || rows < kMgReuseTile || rows >= kMgReuseMinRows ||
+        prompt_end <= pos || prompt_end > max_seq_len || prompt_end - pos != rows ||
+        prompt_end - base < kMgReuseMinRows + kMgReuseTile || prompt_end - base >= kMgReuseChunk)
+        throw std::invalid_argument("invalid MuseGlimmer short final tile");
+    if (!supports_short_final_tiled_prefill_reuse())
+        throw std::logic_error("unsupported MuseGlimmer short final tile");
+    impl_->short_tile = {pos,rows,uint32_t(prompt_end - base)};
     return ShortTiledPrefillScope(this);
 }
 
@@ -7579,7 +7620,7 @@ static void mg_check_target_batch(const MuseGlimmerModel& m, int B, int L,
 }
 
 void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
-    impl_->short_tile.validate(start_pos, T, slot_id);
+    impl_->short_tile.validate(start_pos, T, slot_id, true);
     if (T == 0) return;
     mg_check_target_span(*this, slot_id, start_pos, T);
     if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
@@ -7846,7 +7887,7 @@ void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_
     }
     if (tile.rows && (count != tile.rows || start_pos != tile.pos || aux_tok_offset))
         throw std::logic_error("truncated MuseGlimmer short DF2 commit");
-    Impl::PendingDf2Commit pc{true, count, start_pos, slot_id, aux_tok_offset, tile.rows != 0};
+    Impl::PendingDf2Commit pc{true, count, start_pos, slot_id, aux_tok_offset, tile.cold_rows};
     if (tile.rows) tile.committed = true;
     if (impl_->df2_fusion_enabled && impl_->p_df2_k_rope_store_ring_kv != nil) {
         impl_->pending_df2_commit = pc;

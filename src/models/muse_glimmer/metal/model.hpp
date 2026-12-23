@@ -210,6 +210,11 @@ public:
     };
     bool supports_short_tiled_prefill_reuse() const;
     [[nodiscard]] ShortTiledPrefillScope short_tiled_prefill_scope(int base, int pos, int rows, int slot);
+    // A separate opt-in path for a final prefill shorter than a full chunk.
+    // The caller proves the retained prefix and supplies the exclusive prompt end.
+    bool supports_short_final_tiled_prefill_reuse() const;
+    [[nodiscard]] ShortTiledPrefillScope short_final_tiled_prefill_scope(
+        int base, int pos, int rows, int slot, int prompt_end);
     bool supports_aligned_snapshots() const {
         return mg_snapshot_reuse_supported(max_slots, num_snapshots, max_batch_tokens,
                                            prefill_mega_chunk_size(), has_vision(), ssd_cache_enabled(),

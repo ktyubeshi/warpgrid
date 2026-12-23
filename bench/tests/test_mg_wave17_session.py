@@ -120,3 +120,20 @@ class Session(unittest.TestCase):
         for old, new in ((0, 2048), (2048, 2048), (2048, 1800)):
             with self.assertRaises(ValueError):
                 geo.append_hit(old, new)
+
+    def test_short_partial_append(self):
+        geo = cache.Geometry(2048, 10240, 2048, 10240, 2048, tiled=True, exact=True,
+                             short_tiles=True, append_tiles=True, partial_tiles=True)
+        self.assertEqual(geo.append_hit(3072, 3224), 3072)
+        self.assertEqual(geo.append_hit(3072, 3073), 2944)
+        self.assertEqual(geo.append_hit(3072, 3200), 3072)
+        self.assertEqual(geo.append_hit(2560, 2561), 2432)
+        self.assertEqual(geo.append_hit(1024, 1176), 0)
+        self.assertEqual(session.long.expected_edit_hit(1176, 1175, geo), 0)
+        self.assertEqual(geo.append_hit(2559, 2800), 2048)
+        self.assertEqual(replace(geo, partial_tiles=False).append_hit(3072, 3224), 2816)
+        self.assertEqual(replace(geo, short_tiles=False).append_hit(3072, 3224), 2816)
+        for n in range(513, 2048):
+            hit = session.long.expected_edit_hit(2048+n, 2048+n-1, geo)
+            cache.verify_tile(geo, 1, 2048+n, 2048+n, 2048+n-1, hit)
+            self.assertTrue(128 <= 2048+n-hit <= 255)

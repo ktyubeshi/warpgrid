@@ -196,6 +196,27 @@ class LongContext(unittest.TestCase):
 
 
 class ShortTiles(unittest.TestCase):
+    def test_partial_end_matches_both_traces(self):
+        for m in (128, 129, 152, 160, 161, 192, 193, 255, 256, 257, 383, 384):
+            row = dict(cached=3072, prefill_rows=[m], prompt_count=3072+m)
+            def build(change=0):
+                check = long.ShortTiles(True, True, partial=True)
+                check.observe(b"[mg-startup] short_tiled_prefill=1 requested=1")
+                check.observe(b"[mg-startup] partial_tiled_prefill=1 requested=1")
+                check.observe(f"[mg-short-final] pos=3072 rows={m} cold={1024+m} need=last_greedy".encode())
+                check.observe(f"[mg-short-final-df2] pos=3072 rows={m} cold={1024+m+change}".encode())
+                return check
+            build().check(row)
+            self.assertEqual(row["short_tile_rows"], m)
+            with self.assertRaisesRegex(ValueError, "missing"):
+                build(1).check(row)
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                build().check(dict(row, prompt_count=3072+m+1, prefill_rows=[m, 1]))
+            with self.assertRaises(ValueError):
+                build().check(dict(row, cached=1024, prompt_count=1024+m))
+            with self.assertRaises(ValueError):
+                self.monitor().check(row)
+
     @staticmethod
     def monitor(events=(), enabled=True, draft=True):
         m = long.ShortTiles(enabled, draft)

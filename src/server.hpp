@@ -285,6 +285,16 @@ class OpenAIServer : public HttpServerBase {
         }();
         if (append_mode && !std::strcmp(append_mode, "1"))
             fprintf(stderr, "[mg-startup] append_tiled_prefill=%d requested=1\n", int(append_tiles));
+        const char* partial_mode = request_tiles ? std::getenv("WARPGRID_MG_PARTIAL_TILED_PREFILL") : nullptr;
+        const bool partial_tiles = [&] {
+            if constexpr (requires(ModelT& m) { m.supports_short_final_tiled_prefill_reuse();
+                                               m.short_final_tiled_prefill_scope(0, 0, 0, 0, 0); })
+                return short_tiles && partial_mode && !std::strcmp(partial_mode, "1") &&
+                       model_.supports_short_final_tiled_prefill_reuse();
+            return false;
+        }();
+        if (partial_mode && !std::strcmp(partial_mode, "1"))
+            fprintf(stderr, "[mg-startup] partial_tiled_prefill=%d requested=1\n", int(partial_tiles));
         if (request_tiles || request_exact) {
             const char* effective = replay_enabled ? (tiled_prefill ? "exact+tiled" : "exact")
                                                    : (tiled_prefill ? "tiled" : "aligned");
@@ -292,8 +302,9 @@ class OpenAIServer : public HttpServerBase {
         }
 #else
         constexpr bool mg_metal = false, align_prefill = false, tiled_prefill = false, replay_enabled = false;
-        constexpr bool short_tiles = false, append_tiles = false;
+        constexpr bool short_tiles = false, append_tiles = false, partial_tiles = false;
 #endif
+        const MgTiledOptions tile_options{short_tiles, append_tiles, partial_tiles};
         std::vector<int> slot_chunk_end(align_prefill ? max_slots : 0, 0);
         std::vector<int> slot_prompt_end(tiled_prefill ? max_slots : 0, 0);
         std::vector<MgGreedyReplay> greedy_replay(replay_enabled ? max_slots : 0);
@@ -338,7 +349,7 @@ class OpenAIServer : public HttpServerBase {
             if (!align_prefill) return raw;
             const int aligned = mg_aligned_prefill_hit(raw, slot_chunk_end[sid], model_.max_batch_tokens);
             return tiled_prefill && text
-                ? mg_tiled_prefill_hit(raw, aligned, slot_prompt_end[sid], plen, short_tiles, append_tiles) : aligned;
+                ? mg_tiled_prefill_hit(raw, aligned, slot_prompt_end[sid], plen, tile_options) : aligned;
         };
         auto inplace_hit_for = [&](int sid, const RequestState& r) {
             const auto& keys = r.cache_keys;
@@ -1238,6 +1249,11 @@ class OpenAIServer : public HttpServerBase {
                         if (short_tiles && !replay && p == r->cached_tokens && p % kMgReuseChunk &&
                             n < kMgReuseMinRows) {
                             const int base = slot_chunk_end[r->slot_id];
+                            if constexpr (requires { model_.short_final_tiled_prefill_scope(0, 0, 0, 0, 0); }) {
+                                if (partial_tiles && !encoder_only && last &&
+                                    mg_short_final_resume(base, r->cached_tokens, p, n, plen))
+                                    return model_.short_final_tiled_prefill_scope(base, p, n, r->slot_id, plen);
+                            }
                             if (encoder_only || !mg_short_tile_resume(base, r->cached_tokens, p, n, plen))
                                 throw std::runtime_error("invalid short prefill partition");
                             return model_.short_tiled_prefill_scope(base, p, n, r->slot_id);
@@ -1289,7 +1305,7 @@ class OpenAIServer : public HttpServerBase {
                     continue;
                 }
                 const bool tile_complete = tiled_prefill && !replay && r->images.empty() && !encoder_only &&
-                    mg_tiled_complete_step(slot_chunk_end[r->slot_id], r->cached_tokens, p, n, plen, short_tiles);
+                    mg_tiled_complete_step(slot_chunk_end[r->slot_id], r->cached_tokens, p, n, plen, tile_options);
                 if constexpr (requires { model_.last_prefill_logits(); model_.cfg.vocab_size; }) {
                     if (replay_enabled && !replay && last && !encoder_only && MgGreedyReplay::eligible(*r) &&
                         (tiled_prefill ? tile_complete : p == slot_chunk_end[r->slot_id]) &&

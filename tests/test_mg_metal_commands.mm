@@ -36,12 +36,16 @@
 @property NSUInteger groupsX;
 @property NSUInteger threadsX;
 @property (nonatomic, weak) id<MTLComputePipelineState> lastPipeline;
+@property (nonatomic, weak) id<MTLComputePipelineState> watched;
+@property NSUInteger watchedGroupsY;
+@property NSUInteger watchedThreads;
+@property NSUInteger maxThreads;
 @end
 
 @implementation MgFakeSubmission
 - (NSUInteger)length { return 1ull << 30; }
 - (NSUInteger)threadExecutionWidth { return 32; }
-- (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return self.maxThreads ? self.maxThreads : 1024; }
 - (id<MTLCommandBuffer>)commandBuffer { return self.noBuffer ? nil : (id<MTLCommandBuffer>)self; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     return self.noEncoder ? nil : (id<MTLComputeCommandEncoder>)self;
@@ -60,6 +64,10 @@
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)off atIndex:(NSUInteger)i {}
 - (void)setBytes:(const void*)data length:(NSUInteger)len atIndex:(NSUInteger)i {}
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {
+    if (self.watched && self.lastPipeline == self.watched) {
+        self.watchedGroupsY += groups.height;
+        self.watchedThreads = threads.width;
+    }
     self.groupsX = groups.width;
     self.threadsX = threads.width;
 }
@@ -301,6 +309,84 @@ void check_short_tiled_prefill() {
     set_fault(cmd,Fault::None);
     p->df2_loaded=false;
     CHECK(supported());
+
+    // Partial final calls have an explicit endpoint and never accept KV-only.
+    CHECK(model.supports_short_final_tiled_prefill_reuse());
+    auto watch=(id<MTLComputePipelineState>)[MgFakeSubmission new];
+    cmd.watched=watch;
+    p->p_bf16_qkvg32_sg4=watch;
+    ((MgFakeSubmission*)watch).maxThreads=64;
+    CHECK(supported() && !model.supports_short_final_tiled_prefill_reuse());
+    ((MgFakeSubmission*)watch).maxThreads=1024;
+    CHECK(model.supports_short_final_tiled_prefill_reuse());
+    for (auto [base,pos,rows,slot,end] : std::vector<std::array<int,5>>{
+            {0,1024,152,0,1176},{2049,3072,152,0,3224},{2048,3073,152,0,3225},
+            {2048,3072,152,1,3224},{2048,3072,152,0,3223},{2048,3072,152,0,3225},
+            {2048,3072,127,0,3199},{2048,3072,385,0,3457},{2048,2432,128,0,2560},
+            {2048,3968,128,0,4096},{2048,3968,129,0,4097},{16384,17408,128,0,17536},
+            {2048,INT32_MAX,128,0,INT32_MIN}}) {
+        reject([&]{ (void)model.short_final_tiled_prefill_scope(base,pos,rows,slot,end); });
+    }
+    reject([&]{ (void)model.short_tiled_prefill_scope(2048,3072,152,0); });
+
+    // Count actual y groups for all adaptive QKVG, GEMM and SwiGLU panels.
+    // An assistant adds FC and two context projections to the 52*5 calls.
+    auto run_final=[&](int base,int skip,int rows,bool logits,bool df2) {
+        const int pos=base+skip, end=pos+rows;
+        p->df2_loaded=df2;
+        p->df2_fusion_enabled=!logits;
+        reset();
+        const int rem=rows%128;
+        const int panel=!rem || rem>64 ? 128 : rem>32 ? 64 : 32;
+        p->p_bf16_gemm32_sg4=p->p_bf16_qkvg32_sg4=p->p_bf16_swiglu_ep32_sg4=panel==32?watch:s;
+        p->p_bf16_gemm64_sg8=p->p_bf16_qkvg64_sg8=p->p_bf16_swiglu_ep64_sg8=panel==64?watch:s;
+        p->p_bf16_gemm128_sg8=p->p_bf16_qkvg128_sg8=p->p_bf16_swiglu_ep128_sg8=panel==128?watch:s;
+        cmd.watchedGroupsY=cmd.watchedThreads=0;
+        {
+            auto hold=model.short_final_tiled_prefill_scope(base,pos,rows,0,end);
+            reject([&]{ (void)model.short_tiled_prefill_scope(0,1920,128,0); });
+            reject([&]{ model.forward_kv_only(ids.data(),rows,pos); });
+            CHECK(p->short_tile.cold_rows==unsigned(end-base));
+            if (logits) {
+                std::vector<float> out;
+                model.forward_logits(ids.data(),rows,pos,out);
+                CHECK(out.size()==128);
+            } else (void)model.forward_and_greedy(ids.data(),rows,pos);
+            CHECK(p->qkvg_deq_sg8_calls==52 && p->gate_up_deq_sg8_calls==52);
+            CHECK(p->attn_gqa_devq64_calls==52 && !p->attn_gqa_splitkv_calls);
+            CHECK(!p->last_layer_kv_stop_chunks && p->target_lm_head_calls==1);
+            if (df2) {
+                model.commit_dspark_context(rows,pos);
+                CHECK(model.has_pending_dspark_commit()==!logits);
+                if (!logits) CHECK(p->pending_df2_commit.cold_rows==unsigned(end-base));
+            }
+        }
+        CHECK(!p->short_tile.rows && !p->short_tile.cold_rows);
+        model.flush_pending_dspark_commit();
+        const unsigned calls=df2?263:260;
+        const unsigned groups=(panel==128 ? rows/128 : 0)+(rem!=0);
+        CHECK(cmd.watchedGroupsY==calls*groups);
+        CHECK(cmd.watchedThreads==(panel==32?128:256));
+        CHECK(p->dequant_ffn_calls==156 && p->dequant_other_calls==(df2?55u:52u));
+        reset();
+        (void)model.forward_and_greedy(ids.data(),rows,pos);
+        CHECK(!p->qkvg_deq_sg8_calls && !p->gate_up_deq_sg8_calls);
+        CHECK(p->qkvg_mpp32_calls+p->qkvg_mpp64_calls==52);
+        if (rows<=256) CHECK(p->attn_gqa_splitkv_calls==52);
+    };
+    for (int rows:{128,129,152,160,161,192,193,255,256,257,288,289,320,321,383,384}) {
+        run_final(2048,1024,rows,false,true);
+        run_final(2048,1024,rows,true,true);
+    }
+    run_final(2048,384,129,false,false);    // 513-row cold lower bound
+    run_final(14336,1792,255,true,false);   // 2047-row cold upper bound
+    set_fault(cmd,Fault::Failed);
+    threw=false;
+    try {
+        auto hold=model.short_final_tiled_prefill_scope(2048,3072,152,0,3224);
+        (void)model.forward_and_greedy(ids.data(),152,3072);
+    } catch (const std::runtime_error&) { threw=true; }
+    CHECK(threw && !p->short_tile.cold_rows && !model.has_pending_dspark_commit());
 }
 
 void exercise(Route route, Fault fault) {

@@ -39,36 +39,46 @@ inline bool mg_tiled_reuse_supported(const MuseGlimmerConfig& cfg, const MgTiled
            cfg.sliding_window == kMgReuseChunk && cfg.sliding_window_size == kMgReuseChunk;
 }
 
+struct MgTiledOptions {
+    bool short_tiles = false;
+    bool append_tiles = false;
+    bool partial_tiles = false;
+
+    int minimum_rows(int base, int rows) const {
+        if (!short_tiles) return kMgReuseMinRows;
+        if (rows == kMgReuseChunk) return kMgReuseTile;
+        return partial_tiles && base >= kMgReuseChunk && rows >= kMgReuseMinRows + kMgReuseTile
+            ? kMgReuseTile : kMgReuseMinRows;
+    }
+};
+
 // A strict conversation append can keep complete original 128-row panels
 // from a completed final call. Never enter generated rows, the old tail
 // panel, or the short-attention region of the first partial chunk.
-inline int mg_append_prefill_hit(int aligned, int before, int after, bool short_tiles) {
+inline int mg_append_prefill_hit(int aligned, int before, int after, MgTiledOptions options) {
     if (before < 4 * kMgReuseTile || before > kMgReuseChunk || after <= before ||
         (aligned == 0 && before < kMgReuseChunk)) return aligned;
     if (before == kMgReuseChunk) return aligned + before;
     const int rows = std::min(after, kMgReuseChunk);
-    const int floor = short_tiles && rows == kMgReuseChunk ? kMgReuseTile : kMgReuseMinRows;
-    const int skip = std::min(before, rows-floor);
+    const int skip = std::min(before, rows - options.minimum_rows(aligned, rows));
     return aligned + skip / kMgReuseTile * kMgReuseTile;
 }
 
 // The ordinary tiled path requires identical original call boundaries.
 // Appends additionally require a proven full prompt match and explicit opt-in.
 inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt, int prompt,
-                                bool short_tiles = false, bool append_tiles = false) {
+                                MgTiledOptions options = {}) {
     if (aligned < 0 || aligned % kMgReuseChunk || candidate <= aligned ||
         previous_prompt <= aligned || prompt <= aligned) return aligned;
     const int before = previous_prompt - aligned;
     const int after = prompt - aligned;
-    if (append_tiles && candidate >= previous_prompt && after > before)
-        return mg_append_prefill_hit(aligned, before, after, short_tiles);
+    if (options.append_tiles && candidate >= previous_prompt && after > before)
+        return mg_append_prefill_hit(aligned, before, after, options);
     if ((before <= kMgReuseChunk || after <= kMgReuseChunk) && before != after) return aligned;
     const int rows = std::min(kMgReuseChunk, after);
     // Short first prompts may use legacy attention even above the MPP threshold.
     if (aligned + rows < kMgReuseChunk || rows < kMgReuseMinRows + kMgReuseTile) return aligned;
-    // Only a complete 2048-row source and destination have the checked
-    // large-call override. Other final shapes keep the ordinary 385-row floor.
-    const int floor = short_tiles && rows == kMgReuseChunk ? kMgReuseTile : kMgReuseMinRows;
+    const int floor = options.minimum_rows(aligned, rows);
     const int skip = std::min(candidate - aligned, rows - floor);
     return aligned + (skip / kMgReuseTile) * kMgReuseTile;
 }
@@ -103,12 +113,21 @@ inline bool mg_short_tile_resume(int base, int hit, int pos, int rows, int promp
            pos - base == kMgReuseChunk - rows && prompt >= pos && prompt - pos >= rows;
 }
 
+inline bool mg_short_final_resume(int base, int hit, int pos, int rows, int prompt) {
+    return base >= kMgReuseChunk && base % kMgReuseChunk == 0 &&
+           hit == pos && pos > base && pos % kMgReuseTile == 0 &&
+           rows >= kMgReuseTile && rows < kMgReuseMinRows &&
+           prompt > pos && prompt - pos == rows &&
+           prompt - base >= kMgReuseMinRows + kMgReuseTile && prompt - base < kMgReuseChunk;
+}
+
 inline bool mg_tiled_complete_step(int base, int hit, int pos, int rows, int prompt,
-                                   bool short_tiles = false) {
+                                   MgTiledOptions options = {}) {
     if (base < 0 || base % kMgReuseChunk || pos < base || pos >= prompt ||
         pos - base >= kMgReuseChunk || pos % kMgReuseTile) return false;
     if (pos != base && (pos != hit || rows < kMgReuseMinRows))
-        return short_tiles && mg_short_tile_resume(base, hit, pos, rows, prompt);
+        return options.short_tiles && (mg_short_tile_resume(base, hit, pos, rows, prompt) ||
+               (options.partial_tiles && mg_short_final_resume(base, hit, pos, rows, prompt)));
     return rows == std::min(prompt - pos, mg_tiled_prefill_limit(pos));
 }
 

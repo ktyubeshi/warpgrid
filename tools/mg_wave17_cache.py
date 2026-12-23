@@ -389,9 +389,11 @@ class Geometry:
     exact: bool = False
     short_tiles: bool = False
     append_tiles: bool = False
+    partial_tiles: bool = False
 
     def tile_floor(self, rows):
-        return 128 if self.short_tiles and rows == 2048 else 385
+        small_end = self.partial_tiles and 513 <= rows < 2048
+        return 128 if self.short_tiles and (rows == 2048 or small_end) else 385
 
     def append_hit(self, previous, current):
         """Find the latest safe boundary without using the generated continuation."""
@@ -785,6 +787,8 @@ def main(argv=None):
         del flags["short_tiles"]
     if not geo.append_tiles:
         del flags["append_tiles"]
+    if not geo.partial_tiles:
+        del flags["partial_tiles"]
     if args.split_cold or args.numeric_logits:
         flags.update(split_cold=args.split_cold, numeric_logits=args.numeric_logits,
                      requested_prefill_cut=args.prefill_cut)
