@@ -2429,7 +2429,13 @@ kernel void mg_nvfp4_gate_up_swiglu_sg8_sglocal(
     }
 }
 
+#if defined(MG_W16_RESIDUAL)
+kernel void mg_w16_qkvg_residual(
+#elif defined(MG_W16_FP32)
+kernel void mg_w16_qkvg_fp32(
+#else
 kernel void mg_nvfp4_qkvg_sg8(
+#endif
     device const bfloat* x           [[buffer(0)]],
     device const uchar* wq_fp4       [[buffer(1)]],
     device const uchar* wq_sc        [[buffer(2)]],
@@ -2486,8 +2492,21 @@ kernel void mg_nvfp4_qkvg_sg8(
     uint k_start = uint(min(ulong(p.K), ulong(s) * ulong(t_per) * 64ul));
     uint k_end   = uint(min(ulong(p.K), ulong(s + 1u) * ulong(t_per) * 64ul));
 
-    threadgroup bfloat smX[8 * 68];
-    threadgroup bfloat smW[32 * 68];
+    // Wave 16 builds separate diagnostic libraries. Normal builds retain
+    // the original BF16 tile and single matrix product.
+#if defined(MG_W16_FP32)
+    using Tile = float;
+    using Tile4 = float4;
+#else
+    using Tile = bfloat;
+    using Tile4 = bfloat4;
+#endif
+    threadgroup Tile smX[8 * 68];
+    threadgroup Tile smW[32 * 68];
+#if defined(MG_W16_RESIDUAL)
+    threadgroup bfloat smR[32 * 68];
+    simdgroup_matrix<float, 8, 8> correction = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#endif
     threadgroup float smOut[4 * 64];
     simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
@@ -2503,33 +2522,52 @@ kernel void mg_nvfp4_qkvg_sg8(
 
     for (uint k0 = k_start; k0 < k_end; k0 += 64u) {
         uint xk = k0 + xc;
-        threadgroup bfloat4* dx = reinterpret_cast<threadgroup bfloat4*>(smX + xr * 68u + xc);
+        threadgroup Tile4* dx = reinterpret_cast<threadgroup Tile4*>(smX + xr * 68u + xc);
         if (xr < p.M && xk < k_end) {
-            dx[0] = reinterpret_cast<device const bfloat4*>(x + ulong(xr) * ulong(p.K) + ulong(xk))[0];
+            dx[0] = Tile4(reinterpret_cast<device const bfloat4*>(x + ulong(xr) * ulong(p.K) + ulong(xk))[0]);
         } else {
-            dx[0] = bfloat4(0.0bf);
+            dx[0] = Tile4(Tile(0.0f));
         }
         uint wk = k0 + wc;
-        threadgroup bfloat4* dw = reinterpret_cast<threadgroup bfloat4*>(smW + wr * 68u + wc);
+        threadgroup Tile4* dw = reinterpret_cast<threadgroup Tile4*>(smW + wr * 68u + wc);
+#if defined(MG_W16_RESIDUAL)
+        threadgroup bfloat4* dr = reinterpret_cast<threadgroup bfloat4*>(smR + wr * 68u + wc);
+#endif
         if (gn_load < N && wk < k_end) {
             float4 f0, f1, f2, f3;
             mg_load_unpack16_sg8_layout(w_fp4, w_sc, n0, wr, p.K, wk, gscale, w_stride, 0u,
                                         cur_g256, sc_c, bias_c, f0, f1, f2, f3);
-            dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
+            Tile4 h0 = Tile4(f0), h1 = Tile4(f1), h2 = Tile4(f2), h3 = Tile4(f3);
+            dw[0] = h0; dw[1] = h1; dw[2] = h2; dw[3] = h3;
+#if defined(MG_W16_RESIDUAL)
+            dr[0] = bfloat4(f0 - float4(h0)); dr[1] = bfloat4(f1 - float4(h1));
+            dr[2] = bfloat4(f2 - float4(h2)); dr[3] = bfloat4(f3 - float4(h3));
+#endif
         } else {
-            dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
+#if defined(MG_W16_RESIDUAL)
+            dr[0] = dr[1] = dr[2] = dr[3] = bfloat4(0.0bf);
+#endif
+            dw[0] = Tile4(Tile(0.0f)); dw[1] = Tile4(Tile(0.0f)); dw[2] = Tile4(Tile(0.0f)); dw[3] = Tile4(Tile(0.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint kk = 0u; kk < 64u; kk += 8u) {
-            simdgroup_matrix<bfloat, 8, 8> ma, mb;
+            simdgroup_matrix<Tile, 8, 8> ma, mb;
             simdgroup_load(ma, smX + kk, 68u);
             simdgroup_load(mb, smW + sg_c * 68u + kk, 68u, ulong2(0), true);
             simdgroup_multiply_accumulate(acc, ma, mb, acc);
+#if defined(MG_W16_RESIDUAL)
+            simdgroup_load(mb, smR + sg_c * 68u + kk, 68u, ulong2(0), true);
+            simdgroup_multiply_accumulate(correction, ma, mb, correction);
+#endif
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+#if defined(MG_W16_RESIDUAL)
+    acc.thread_elements()[0] += correction.thread_elements()[0];
+    acc.thread_elements()[1] += correction.thread_elements()[1];
+#endif
     threadgroup float* sgOut = smOut + sg_id * 64u;
     simdgroup_store(acc, sgOut, 8u);
     simdgroup_barrier(mem_flags::mem_threadgroup);

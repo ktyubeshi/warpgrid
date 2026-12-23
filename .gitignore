@@ -40,3 +40,6 @@ assets/demo-x/
 assets/qwen4-4way-demo.mov
 __pycache__/
 tools/mg_wave15
+tools/mg_wave16
+tools/mg_wave16_*.metallib
+tools/mg_wave16_*.metallib.air

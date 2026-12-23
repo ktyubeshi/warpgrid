@@ -35,6 +35,7 @@ static void parity_capture(id<MTLComputeCommandEncoder> enc, int layer, const ch
 
 #define WARPGRID_MG_PARITY_PROBE
 #include "models/muse_glimmer/metal/model.mm"
+#include "mg_wave16_pso.hpp"
 
 static void compare(int layer, const std::string& stage, size_t n, auto ref, auto wide) {
     double norm = 0, err = 0, peak = 0;
@@ -95,7 +96,7 @@ static void explain(const auto& w, const Snapshot& norm, const Snapshot& a, cons
               << full_wide << ',' << bf_ref << ',' << bf_wide << '\n';
 }
 
-static void probe(const char* path, const char* assistant) {
+static void probe(const char* path, const char* assistant, const char* fp32) {
     ink::MuseGlimmerModel model;
     int prompt, pos, width, row;
     if (!(std::cin >> prompt >> pos >> width >> row) || row < 0 || row >= width || prompt < 1 || prompt > pos ||
@@ -122,9 +123,18 @@ static void probe(const char* path, const char* assistant) {
         for (int i = prompt; i < start; ++i) model.forward_and_greedy(&tokens[i], 1, i);
         int m = pass ? width : 1;
         std::memcpy(impl->d_tokens.contents, tokens.data()+start, m*sizeof(int32_t));
+        if (pass && fp32) {
+            if (width < 4 || impl->prepack_eff != ink::MgPrepackMode::Off ||
+                !impl->layers[0].q_proj.is_int4 || !impl->int4_psos.p_qkvg_sg8)
+                throw std::runtime_error("expected INT4 SG8 verification without prepacking");
+            impl->int4_psos.p_qkvg_sg8 = mg_wave16_pso(impl, fp32, "mg_w16_qkvg_fp32");
+        }
+        const auto before = impl->light_qkvg_sg8_calls;
         capture = &rows[pass];
         impl->run_forward_single_slot(model.cfg, m, start, 0, ink::MgOutputNeed::AllLogits, false);
         capture = nullptr;
+        if (pass && fp32 && impl->light_qkvg_sg8_calls-before != size_t(model.cfg.num_hidden_layers))
+            throw std::runtime_error("FP32 QKVG dispatch count mismatch");
         auto* data = static_cast<const float*>(impl->d_logits_f32.contents) + capture_row * model.cfg.vocab_size;
         logits[pass].assign(data, data+model.cfg.vocab_size);
     }
@@ -161,8 +171,8 @@ static void probe(const char* path, const char* assistant) {
 int main(int argc, char** argv) {
     @autoreleasepool {
         try {
-            if (argc != 3) throw std::runtime_error("usage: mg_wave15 MODEL ASSISTANT < input");
-            probe(argv[1], argv[2]);
+            if (argc != 3 && argc != 4) throw std::runtime_error("usage: mg_wave15 MODEL ASSISTANT [FP32_LIB] < input");
+            probe(argv[1], argv[2], argc == 4 ? argv[3] : nullptr);
         } catch (const std::exception& e) {
             std::cerr << e.what() << '\n';
             return 1;
