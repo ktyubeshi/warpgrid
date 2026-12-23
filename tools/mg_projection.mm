@@ -47,8 +47,31 @@ static void parity_capture(id<MTLComputeCommandEncoder> enc, int layer, const ch
 struct Variant {
     std::string name;
     Pipeline pso;
-    int mode;  // 0 = serial, -2 = Multi-M, -1 or positive = SG8 split policy
+    int mode;  // 0 = serial/explicit tile, -2 = Multi-M, -1 or positive = SG8 split policy
+    uint32_t rows = 0, cols = 0;
 };
+
+static std::vector<Variant> exact;
+
+static void load_exact(id<MTLDevice> dev, const char* path) {
+    NSError* error = nil;
+    NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+    auto lib = [dev newLibraryWithURL:url error:&error];
+    if (!lib) throw std::runtime_error(error ? error.localizedDescription.UTF8String : "missing metallib");
+    for (uint32_t rows : {2u, 4u, 8u}) {
+        for (uint32_t cols : {1u, 2u}) {
+            if (rows == 2 && cols == 1) continue;
+            auto name = "m" + std::to_string(rows) + "n" + std::to_string(cols);
+            auto symbol = "mg_exact_int4_" + name;
+            auto fn = [lib newFunctionWithName:[NSString stringWithUTF8String:symbol.c_str()]];
+            if (!fn) throw std::runtime_error("missing " + symbol);
+            auto pso = [dev newComputePipelineStateWithFunction:fn error:&error];
+            if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128)
+                throw std::runtime_error(error ? error.localizedDescription.UTF8String : "invalid tile PSO");
+            exact.push_back({name, pso, 0, rows, cols});
+        }
+    }
+}
 
 static constexpr uint16_t marker = 0x7fc1;
 static constexpr size_t guard = 128;
@@ -67,12 +90,13 @@ static void measure(auto* p, const char* op, const ink::MetalNvfp4Weight& w, con
             if (s != p->choose_sg8_splits((w.N + 31u) / 32u, w.K))
                 variants.push_back({"fp32_" + std::to_string(s), fp32, s});
     }
+    variants.insert(variants.end(), exact.begin(), exact.end());
     size_t n = size_t(m) * w.N;
     Buffer dst = p->alloc_shared((n + guard)*2);
     auto out = static_cast<uint16_t*>(dst.contents);
     std::vector<uint16_t> ref;
     auto run = [&](Variant& v, int repeats) {
-        p->int4_psos.p_linear_sg8 = v.pso;
+        p->int4_psos.p_linear_sg8 = v.rows ? stock : v.pso;
         p->linear_multi_m_max = v.mode == -2 ? 8 : 3;
         p->sg8_mode = v.mode > 0 ? v.mode : -1;
         auto before = p->light_linear_sg8_calls;
@@ -83,11 +107,18 @@ static void measure(auto* p, const char* op, const ink::MetalNvfp4Weight& w, con
                 p->encode_linear(enc, m, x.data, w, dst);
                 continue;
             }
-            ink::MgNvfp4GemvParams gp{1, w.N, w.K, w.gscale};
-            [enc setComputePipelineState:p->int4_psos.p_gemv1];
+            ink::MgNvfp4GemvParams gp{v.rows ? uint32_t(m) : 1u, w.N, w.K, w.gscale};
+            [enc setComputePipelineState:(v.rows ? v.pso : p->int4_psos.p_gemv1)];
             [enc setBuffer:w.fp4 offset:0 atIndex:1];
             [enc setBuffer:w.sc offset:0 atIndex:2];
             [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+            if (v.rows) {
+                [enc setBuffer:x.data offset:0 atIndex:0];
+                [enc setBuffer:dst offset:0 atIndex:3];
+                auto grid = MTLSizeMake((w.N + 4*v.cols - 1)/(4*v.cols), (m + v.rows - 1)/v.rows, 1);
+                [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                continue;
+            }
             for (int i = 0; i < m; ++i) {
                 [enc setBuffer:x.data offset:i * w.K * 2ull atIndex:0];
                 [enc setBuffer:dst offset:i * w.N * 2ull atIndex:3];
@@ -110,7 +141,7 @@ static void measure(auto* p, const char* op, const ink::MetalNvfp4Weight& w, con
     for (auto& v : variants) {
         std::fill_n(out, n+guard, marker);
         run(v, 1);
-        if (v.mode == 0) ref.assign(out, out+n);
+        if (v.mode == 0 && !v.rows) ref.assign(out, out+n);
         size_t changed = 0, selected_changed = 0;
         double norm = 0, err = 0, peak = 0;
         for (size_t i = 0; i < n; ++i) {
@@ -126,12 +157,12 @@ static void measure(auto* p, const char* op, const ink::MetalNvfp4Weight& w, con
         std::cout << target_layer << ',' << op << ',' << m << ',' << w.N << ',' << w.K << ','
                   << v.name << ',' << splits << ',' << changed << ',' << selected_changed << ','
                   << peak << ',' << std::sqrt(err / std::max(norm, 1e-30)) << '\n';
-        if (v.mode == -2 && changed) throw std::runtime_error("unexpected Multi-M mismatch");
+        if ((v.rows || v.mode == -2) && changed) throw std::runtime_error("mismatch in " + v.name);
     }
     if (samples) {
         for (int i = -2; i < samples; ++i) {
             for (int j = 0, k = int(variants.size()); j < k; ++j) @autoreleasepool {
-                auto& v = variants[(i + 2 + (i%2 ? k-1-j : j)) % k];
+                auto& v = variants[((i+2)/2 + (i%2 ? k-1-j : j)) % k];
                 double us = run(v, 16);
                 if (!(us > 0)) throw std::runtime_error("invalid timing");
                 if (i >= 0) std::cerr << "gpu_us," << target_layer << ',' << op << ',' << m << ','
@@ -144,7 +175,7 @@ static void measure(auto* p, const char* op, const ink::MetalNvfp4Weight& w, con
     p->linear_multi_m_max = 3;
 }
 
-static void replay(const char* path, const char* lib, int samples) {
+static void replay(const char* path, const char* lib, int samples, const char* tiles) {
     ink::MuseGlimmerModel model;
     int prompt, pos, m, selected;
     if (!(std::cin >> prompt >> pos >> m >> selected) || prompt < 1 || pos < prompt ||
@@ -178,6 +209,7 @@ static void replay(const char* path, const char* lib, int samples) {
         model.forward_and_greedy(&tokens[i], 1, i);
     }
     row = -1;
+    if (tiles) load_exact(p->dev, tiles);
     auto fp32 = mg_wave16_pso(p, lib, "mg_w17_linear_fp32");
     std::cout << "layer,op,m,n,k,variant,splits,changed,selected_changed,max_abs,relative_l2\n";
     measure(p, "o", layer.o_proj, inputs[0], m, selected, fp32, samples);
@@ -189,9 +221,10 @@ static void replay(const char* path, const char* lib, int samples) {
 int main(int argc, char** argv) {
     @autoreleasepool {
         try {
-            if (argc != 5) throw std::runtime_error("usage: mg_projection MODEL FP32.metallib LAYER SAMPLES < replay");
+            if (argc < 5 || argc > 6)
+                throw std::runtime_error("usage: mg_projection MODEL FP32.metallib LAYER SAMPLES [EXACT.metallib] < replay");
             target_layer = std::stoi(argv[3]);
-            replay(argv[1], argv[2], std::stoi(argv[4]));
+            replay(argv[1], argv[2], std::stoi(argv[4]), argc == 6 ? argv[5] : nullptr);
         } catch (const std::exception& e) {
             std::cerr << e.what() << '\n';
             return 1;
