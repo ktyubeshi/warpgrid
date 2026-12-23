@@ -54,6 +54,10 @@ inline int mg_cancel_layers(bool stream, const char* keepalive, const char* laye
            !std::strcmp(layers, "16") ? 16 : 0;
 }
 
+inline int mg_cancel_last(int layers, const char* opt) {
+    return opt && !std::strcmp(opt, "1") ? layers : 0;
+}
+
 // A failed stream write can race a worker failure. Wait for the worker
 // (or shutdown) before capturing its result for telemetry.
 inline RequestErrorInfo cancel_disconnected_request(RequestChannel& req,
@@ -190,6 +194,7 @@ class OpenAIServer : public HttpServerBase {
     struct RequestState : public RequestChannel {
         uint64_t req_id = 0;
         int cancel_layers = 0;
+        int cancel_last_layers = 0;
         std::vector<int32_t> prompt_ids;
         std::vector<int64_t> cache_keys;
         std::vector<PreprocessedImage> images;
@@ -1400,6 +1405,15 @@ class OpenAIServer : public HttpServerBase {
                     } else {
                         (void)model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                     }
+                } else if constexpr (requires { model_.forward_and_greedy_checked(r->prompt_ids.data(), n, p,
+                                                                                    r->slot_id, first_tok, 0, &r->cancelled); }) {
+                    const int limit = short_tiles && !encoder_only && r->images.empty() && !r->grammar_active()
+                        ? r->cancel_last_layers : 0;
+                    if (!model_.forward_and_greedy_checked(r->prompt_ids.data() + p, n, p, r->slot_id,
+                                                           first_tok, limit, &r->cancelled)) {
+                        finish_active_at(idx, "", 500, "server_error", "cancelled", false);
+                        continue;
+                    }
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
@@ -2571,9 +2585,11 @@ class OpenAIServer : public HttpServerBase {
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
 #ifdef WARPGRID_METAL
-        if (stream && tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer)
+        if (stream && tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
             st->cancel_layers = mg_cancel_layers(stream, std::getenv("WARPGRID_MG_PREFILL_KEEPALIVE"),
                                                 std::getenv("WARPGRID_MG_PREFILL_CANCEL_LAYERS"));
+            st->cancel_last_layers = mg_cancel_last(st->cancel_layers, std::getenv("WARPGRID_MG_PREFILL_CANCEL_LAST"));
+        }
 #endif
         st->max_tokens = clamped_max_tokens;
         const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);

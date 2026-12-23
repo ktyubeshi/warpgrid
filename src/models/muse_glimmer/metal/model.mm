@@ -8234,9 +8234,24 @@ bool MuseGlimmerModel::forward_kv_only_checked(const int32_t* h_tokens, int T, i
 }
 
 int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    int32_t first = 0;
+    (void)forward_and_greedy_checked(h_tokens, T, start_pos, slot_id, first, 0, nullptr);
+    return first;
+}
+
+bool MuseGlimmerModel::forward_and_greedy_checked(const int32_t* h_tokens, int T, int start_pos, int slot_id,
+                                                  int32_t& first, int cancel_layers,
+                                                  const std::atomic<bool>* cancelled) {
     impl_->require_tree_idle();
     impl_->short_tile.validate(start_pos, T, slot_id);
-    if (T == 0) return 0;
+    if (T == 0) { first = 0; return true; }
+    // Only whole, aligned final calls using ordinary prefill projections.
+    // A reused tail, a forced panel or an inner multi-chunk loop stays untouched.
+    if (cancel_layers && (!cancelled || (cancel_layers != 4 && cancel_layers != 8 && cancel_layers != 16) ||
+        slot_id || T < kMgReuseMinRows || T > kMgReuseChunk || start_pos % kMgReuseChunk ||
+        impl_->short_tile.rows || profile_stages || impl_->inflight_hook || impl_->prefill_layers_per_command ||
+        impl_->resident_bf16_mode != MgResidentBf16Mode::Off || !supports_short_tiled_prefill_reuse()))
+        cancel_layers = 0;
     mg_check_target_span(*this, slot_id, start_pos, T);
     if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
     if (slot_id >= 0 && slot_id < max_slots) {
@@ -8268,8 +8283,10 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
         std::memcpy(impl_->d_tokens.contents, h_tokens + offset, (size_t)n * sizeof(int32_t));
         const MgOutputNeed need = (!is_last && impl_->kv_only_prefill_mode >= 1)
             ? MgOutputNeed::KvOnly : MgOutputNeed::LastGreedy;
-        impl_->run_forward_single_slot(cfg, (uint32_t)n, (uint32_t)pos, (uint32_t)slot_id,
-                                       need, profile_stages);
+        if (!impl_->run_forward_single_slot(cfg, (uint32_t)n, (uint32_t)pos, (uint32_t)slot_id,
+                                            need, profile_stages, 0u, cancel_layers,
+                                            cancel_layers ? cancelled : nullptr))
+            return false;
         if (impl_->df2_loaded && !is_last && slot_id >= 0 && slot_id < max_slots) {
             commit_dspark_context(n, pos, slot_id, 0);
             impl_->df2_precommitted_len[(size_t)slot_id] += n;
@@ -8280,7 +8297,8 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
     if (slot_id >= 0 && slot_id < max_slots) {
         impl_->slot_prefilled_pos[(size_t)slot_id] = pos;
     }
-    return reinterpret_cast<const int32_t*>(impl_->d_out_ids.contents)[0];
+    first = reinterpret_cast<const int32_t*>(impl_->d_out_ids.contents)[0];
+    return true;
 }
 
 void MuseGlimmerModel::forward_logits(

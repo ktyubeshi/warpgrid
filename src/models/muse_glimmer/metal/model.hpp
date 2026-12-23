@@ -255,6 +255,9 @@ public:
     bool forward_kv_only_checked(const int32_t* tokens, int rows, int pos, int slot,
                                  int cancel_layers, const std::atomic<bool>* cancelled);
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
+    // On cancellation leave first untouched. The caller must invalidate the partial slot.
+    bool forward_and_greedy_checked(const int32_t* tokens, int rows, int pos, int slot, int32_t& first,
+                                    int cancel_layers, const std::atomic<bool>* cancelled);
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
 
     void forward_batch_decode_greedy(

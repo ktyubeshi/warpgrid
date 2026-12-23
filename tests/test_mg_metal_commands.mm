@@ -911,6 +911,43 @@ void exercise(Route route, Fault fault) {
     set_fault(cmd, Fault::None);
 }
 
+void check_final_prefill_commands() {
+    const auto run = [](int rows, int pos, int limit, bool stop, bool grouped, bool fail = false) {
+        MuseGlimmerModel model;
+        auto* cmd = [MgFakeSubmission new];
+        configure(model, cmd, true);
+        set_fault(cmd, fail ? Fault::Failed : Fault::None);
+        configure_tiled_int4(model, cmd);
+        auto* p = MgTestAccess::impl(model);
+        p->slot_prefilled_pos[0] = pos;
+        std::vector<int32_t> tokens(rows, 42);
+        std::atomic<bool> cancelled{stop};
+        int32_t first = -9;
+        bool ok = false, threw = false;
+        try {
+            ok = model.forward_and_greedy_checked(tokens.data(), rows, pos, 0, first, limit, &cancelled);
+        } catch (const std::runtime_error&) { threw = true; }
+        const bool complete = !(fail || (grouped && stop));
+        CHECK(threw == fail && ok == complete);
+        CHECK(first == (complete ? 42 : -9));
+        CHECK(p->slot_prefilled_pos[0] == pos + (complete ? rows : 0));
+        CHECK(!model.has_pending_dspark_commit());
+        CHECK(cmd.commits == (grouped && complete ? (52 + limit - 1) / limit : 1));
+        CHECK(cmd.waits == cmd.commits);
+        set_fault(cmd, Fault::None);
+    };
+    for (int span : {4, 8, 16}) {
+        run(385, 2048, span, false, true);
+        run(1280, 4096, span, true, true);
+        run(2048, 0, span, false, true);
+    }
+    run(1280, 4096, 4, true, true, true);
+    run(384, 2048, 4, true, false);
+    run(1280, 4097, 4, true, false);
+    run(1280, 4096, 0, true, false);
+    run(1280, 4096, 5, true, false);
+}
+
 void check_prefill_commands() {
     for (int span : {0, 4, 8, 16}) {
         MuseGlimmerModel model;
@@ -1226,6 +1263,7 @@ int main() {
         check_native_nvfp4_tiles();
         check_context_bounds();
         check_prefill_commands();
+        check_final_prefill_commands();
         {
             MuseGlimmerModel model;
             auto* impl = MgTestAccess::impl(model);

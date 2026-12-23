@@ -1815,6 +1815,11 @@ static void test_sse_keepalive_and_disconnect() {
     EXPECT_EQ(ink::mg_cancel_layers(true, "0", "4"), 0);
     EXPECT_EQ(ink::mg_cancel_layers(true, "1", nullptr), 0);
     EXPECT_EQ(ink::mg_cancel_layers(true, "1", "4x"), 0);
+    EXPECT_EQ(ink::mg_cancel_last(4, "1"), 4);
+    EXPECT_EQ(ink::mg_cancel_last(0, "1"), 0);
+    EXPECT_EQ(ink::mg_cancel_last(8, nullptr), 0);
+    EXPECT_EQ(ink::mg_cancel_last(16, "0"), 0);
+    EXPECT_EQ(ink::mg_cancel_last(4, "1x"), 0);
     EXPECT_EQ(ink::mg_initial_keepalive_ms(5000, true, "1"), 250);
     EXPECT_EQ(ink::mg_initial_keepalive_ms(200, true, "1"), 200);
     EXPECT_EQ(ink::mg_initial_keepalive_ms(5000, false, "1"), 5000);

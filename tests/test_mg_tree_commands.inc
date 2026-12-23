@@ -589,6 +589,7 @@ void tree_reentry_guards() {
             rejects([&]{ m.rollback_conv_states_batch(&n, &sid, 1); });
             rejects([&]{ m.forward_kv_only(&token, 1, pos); });
             rejects([&]{ (void)m.forward_and_greedy(&token, 1, pos); });
+            rejects([&]{ (void)m.forward_and_greedy_checked(&token, 0, pos, 0, out[0], 0, nullptr); });
             rejects([&]{ m.forward_logits(&token, 1, pos, logits); });
             rejects([&]{ m.forward_batch_decode_greedy(&token, &sid, &pos, 1, out); });
             rejects([&]{ m.forward_batch_decode_logits(&token, &sid, &pos, 1, logits); });
