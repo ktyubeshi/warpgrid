@@ -28852,7 +28852,7 @@ int main(int argc, char** argv) {
             auto p = parse_mg_mlp_panels(s);
             EXPECT_TRUE(p.valid && p.mode == int(Mode::Off));
         }
-        for (auto s : {"1", "on", "NARROW", "joined ", "all", "128x32", " auto"}) {
+        for (auto s : {"1", "on", "NARROW", "joined ", "all", "128x32", " auto", "Broad", "broad "}) {
             auto p = parse_mg_mlp_panels(s);
             EXPECT_TRUE(!p.valid && p.mode == int(Mode::Off));
         }
@@ -28862,6 +28862,7 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!mg_mlp_panels_supported(cfg, ultra, false, true, 1));
         EXPECT_TRUE(!mg_mlp_panels_supported(cfg, ultra, true, false, 1));
         EXPECT_TRUE(!mg_mlp_panels_supported(cfg, ultra, true, true, 2));
+        EXPECT_TRUE(!mg_mlp_panels_supported(cfg, ultra, true, true, 0));
         for (auto p : {MgOptProfile::Legacy, MgOptProfile::M3UltraFast, MgOptProfile::Auto})
             EXPECT_TRUE(!mg_mlp_panels_supported(cfg, p, true, true, 1));
         for (auto field : {&MuseGlimmerConfig::num_hidden_layers, &MuseGlimmerConfig::hidden_size,
@@ -28870,7 +28871,10 @@ int main(int argc, char** argv) {
             --(wrong.*field);
             EXPECT_TRUE(!mg_mlp_panels_supported(wrong, ultra, true, true, 1));
         }
-        for (auto mode : {Mode::Off, Mode::Auto, Mode::Joined, Mode::Narrow}) {
+        auto broad = parse_mg_mlp_panels("broad");
+        EXPECT_TRUE(broad.valid && broad.mode == int(Mode::Broad));
+        EXPECT_TRUE(!mg_mlp_panel_grid(Mode::Broad, static_cast<Op>(99), true, 512, 19968, 6656).x);
+        for (auto mode : {Mode::Off, Mode::Auto, Mode::Joined, Mode::Narrow, Mode::Broad}) {
             auto parsed = parse_mg_mlp_panels(mg_mlp_panels_name(mode));
             EXPECT_TRUE(parsed.valid && parsed.mode == int(mode));
             for (auto op : {Op::Gate, Op::Up, Op::Down}) {
@@ -28881,12 +28885,20 @@ int main(int argc, char** argv) {
                                         ((m >= 449 && m <= 511) || (m >= 577 && m <= 639));
                     const bool narrow = (mode == Mode::Auto || mode == Mode::Narrow) &&
                                         (m == 512 || m == 768 || m == 1024);
+                    const bool extended = mode == Mode::Broad && m >= 449 && m <= 1152;
+                    const uint32_t rem = m % 128;
+                    const bool separate = extended && rem >= 1 && rem <= 64;
                     const auto g = mg_mlp_panel_grid(mode, op, true, m, n, k);
-                    EXPECT_TRUE((g.x != 0) == (joined || narrow) && g.joined == joined);
+                    EXPECT_TRUE((g.x != 0) == (joined || narrow || extended));
+                    EXPECT_TRUE(g.joined == (joined || (extended && rem >= 65)));
+                    EXPECT_TRUE(g.tail_rows == (separate ? rem : 0u));
                     if (g.x) {
-                        const bool small = narrow || op == Op::Down;
+                        const bool small = extended || narrow || op == Op::Down;
                         EXPECT_TRUE(g.x * (small ? 32u : 64u) == n);
-                        EXPECT_TRUE(g.y == (m + 127) / 128 && g.threads == (small ? 128u : 256u));
+                        EXPECT_TRUE(g.threads == (small ? 128u : 256u));
+                        EXPECT_TRUE(g.y == (separate ? m / 128 : (m + 127) / 128));
+                        EXPECT_TRUE(g.joined ? g.y * 128 > m && g.y * 128 - m < 64
+                                             : g.y * 128 + g.tail_rows == m);
                     }
                     EXPECT_TRUE(!mg_mlp_panel_grid(mode, op, false, m, n, k).x);
                     EXPECT_TRUE(!mg_mlp_panel_grid(mode, op, true, m, n-1, k).x);

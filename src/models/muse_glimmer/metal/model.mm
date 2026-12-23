@@ -801,6 +801,7 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> panel_gemm = nil, panel_up = nil;
     uint64_t mlp_panel_gate_calls = 0, mlp_panel_up_calls = 0;
     uint64_t mlp_panel_down_calls = 0, mlp_panel_joined_calls = 0;
+    uint64_t mlp_panel_tail_calls = 0;
     id<MTLComputePipelineState> w10_gemm = nil;
     id<MTLComputePipelineState> w10_up = nil;
     bool w9_sg4 = false;
@@ -1122,7 +1123,7 @@ struct MuseGlimmerModel::Impl {
         w9_direct_calls = 0;
         w10_calls = 0;
         mlp_panel_gate_calls = mlp_panel_up_calls = 0;
-        mlp_panel_down_calls = mlp_panel_joined_calls = 0;
+        mlp_panel_down_calls = mlp_panel_joined_calls = mlp_panel_tail_calls = 0;
         w9_sg4_calls = 0;
         w9_flat_calls = 0;
         light_qkvg_fused_reduce_calls = 0;
@@ -2423,15 +2424,29 @@ struct MuseGlimmerModel::Impl {
         auto pso = grid.threads == 128 ? (up ? panel_up : panel_gemm)
                                       : (up ? p_bf16_swiglu_ep128_sg8 : p_bf16_gemm128_sg8);
         if (!pso || (up && !gate)) return false;
-        MgBf16GemmParams gp{m, n, k, 0u};
-        [enc setComputePipelineState:pso];
-        [enc setBuffer:x offset:0 atIndex:0];
-        [enc setBuffer:w offset:0 atIndex:1];
-        if (up) [enc setBuffer:gate offset:0 atIndex:2];
-        [enc setBuffer:y offset:0 atIndex:(up ? 3 : 2)];
-        [enc setBytes:&gp length:sizeof(gp) atIndex:(up ? 4 : 3)];
-        [enc dispatchThreadgroups:MTLSizeMake(grid.x, grid.y, 1)
-            threadsPerThreadgroup:MTLSizeMake(grid.threads, 1, 1)];
+        id<MTLComputePipelineState> tail = nil;
+        if (grid.tail_rows) {
+            tail = grid.tail_rows <= 32u ? (up ? p_bf16_swiglu_ep32_sg4 : p_bf16_gemm32_sg4)
+                                         : (up ? p_bf16_swiglu_ep64_sg8 : p_bf16_gemm64_sg8);
+            if (!tail) return false;  // Fall back before encoding either grid.
+        }
+        auto launch = [&](id<MTLComputePipelineState> pipeline, uint32_t offset,
+                          uint32_t gx, uint32_t gy, uint32_t threads) {
+            MgBf16GemmParams gp{m, n, k, offset};
+            [enc setComputePipelineState:pipeline];
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:w offset:0 atIndex:1];
+            if (up) [enc setBuffer:gate offset:0 atIndex:2];
+            [enc setBuffer:y offset:0 atIndex:(up ? 3 : 2)];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:(up ? 4 : 3)];
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+                threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        };
+        launch(pso, 0u, grid.x, grid.y, grid.threads);
+        if (tail) {
+            launch(tail, m - grid.tail_rows, n / 64u, 1u, grid.tail_rows <= 32u ? 128u : 256u);
+            ++mlp_panel_tail_calls;
+        }
         if (op == MgMlpPanelOp::Gate) ++mlp_panel_gate_calls;
         else if (up) ++mlp_panel_up_calls;
         else ++mlp_panel_down_calls;
@@ -4229,6 +4244,7 @@ struct MuseGlimmerModel::Impl {
         d.mlp_panel_up_calls = mlp_panel_up_calls;
         d.mlp_panel_down_calls = mlp_panel_down_calls;
         d.mlp_panel_joined_calls = mlp_panel_joined_calls;
+        d.mlp_panel_tail_calls = mlp_panel_tail_calls;
         d.w9_sg4 = w9_sg4;
         d.w9_sg4_calls = w9_sg4_calls;
         d.w9_direct = w9_direct;

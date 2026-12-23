@@ -1596,7 +1596,7 @@ inline MgEnvParseResult parse_mg_opt_profile_env(const char* ev) {
 
 // Optional M3 Ultra target-MLP grids. Keep the normal adaptive BF16 path
 // for every shape and width outside the paired short-prefill measurements.
-enum class MgMlpPanels : uint8_t { Off, Narrow, Joined, Auto };
+enum class MgMlpPanels : uint8_t { Off, Narrow, Joined, Auto, Broad };
 enum class MgMlpPanelOp : uint8_t { Gate, Up, Down };
 
 inline MgEnvParseResult parse_mg_mlp_panels(const char* raw) {
@@ -1605,6 +1605,7 @@ inline MgEnvParseResult parse_mg_mlp_panels(const char* raw) {
     if (!std::strcmp(raw, "narrow")) return {int(MgMlpPanels::Narrow), true};
     if (!std::strcmp(raw, "joined")) return {int(MgMlpPanels::Joined), true};
     if (!std::strcmp(raw, "auto")) return {int(MgMlpPanels::Auto), true};
+    if (!std::strcmp(raw, "broad")) return {int(MgMlpPanels::Broad), true};
     return {int(MgMlpPanels::Off), false};
 }
 
@@ -1613,6 +1614,7 @@ inline const char* mg_mlp_panels_name(MgMlpPanels mode) {
         case MgMlpPanels::Narrow: return "narrow";
         case MgMlpPanels::Joined: return "joined";
         case MgMlpPanels::Auto: return "auto";
+        case MgMlpPanels::Broad: return "broad";
         default: return "off";
     }
 }
@@ -1626,6 +1628,7 @@ inline bool mg_mlp_panels_supported(const MuseGlimmerConfig& cfg, MgOptProfile p
 struct MgMlpPanelGrid {
     uint32_t x = 0, y = 0, threads = 0;
     bool joined = false;
+    uint32_t tail_rows = 0;  // A separate stock 32- or 64-row grid.
 };
 
 inline MgMlpPanelGrid mg_mlp_panel_grid(MgMlpPanels mode, MgMlpPanelOp op, bool int4,
@@ -1634,6 +1637,13 @@ inline MgMlpPanelGrid mg_mlp_panel_grid(MgMlpPanels mode, MgMlpPanelOp op, bool 
     const bool down = op == MgMlpPanelOp::Down;
     if (!down && op != MgMlpPanelOp::Gate && op != MgMlpPanelOp::Up) return {};
     if (down ? (n != 6656 || k != 19968) : (n != 19968 || k != 6656)) return {};
+    if (mode == MgMlpPanels::Broad) {
+        if (m < 449u || m > 1152u) return {};
+        const uint32_t rem = m % 128u;
+        // Keep small tails separate. A padded 128-row grid loses at M=513 and 544.
+        const bool join = rem > 64u;
+        return {n / 32u, m / 128u + (join ? 1u : 0u), 128u, join, join ? 0u : rem};
+    }
     // At 65..127 rows the stock remainder already uses a 128-row tile.
     // A single launch lets the last partial row tile share the full grid.
     const bool joined = (mode == MgMlpPanels::Joined || mode == MgMlpPanels::Auto) &&

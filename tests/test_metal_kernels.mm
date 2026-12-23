@@ -19496,7 +19496,8 @@ int main(int argc, char** argv) {
             EXPECT_TRUE(rejected.int4_three_row_heads == "off");
             EXPECT_TRUE(rejected.mlp_panels == "off");
             EXPECT_TRUE(!rejected.mlp_panel_gate_calls && !rejected.mlp_panel_up_calls &&
-                        !rejected.mlp_panel_down_calls && !rejected.mlp_panel_joined_calls);
+                        !rejected.mlp_panel_down_calls && !rejected.mlp_panel_joined_calls &&
+                        !rejected.mlp_panel_tail_calls);
             EXPECT_TRUE(!rejected.light_int4_three_row_qkvg_calls && !rejected.light_int4_three_row_lm_calls);
         });
 #ifdef WARPGRID_METAL_PRECOMPILED
@@ -19508,10 +19509,13 @@ int main(int argc, char** argv) {
             auto g32 = g_ctx.pso("mg_bf16_gemm_mpp128x32_sg4");
             auto u64 = g_ctx.pso("mg_bf16_gemm_swiglu_epilogue_mpp128x64_sg8");
             auto u32 = g_ctx.pso("mg_bf16_gemm_swiglu_epilogue_mpp128x32_sg4");
-            EXPECT_TRUE(g64 && g32 && u64 && u32);
+            auto gt32 = g_ctx.pso("mg_bf16_gemm_mpp32x64_sg4");
+            auto gt64 = g_ctx.pso("mg_bf16_gemm_mpp64x64_sg8");
+            auto ut32 = g_ctx.pso("mg_bf16_gemm_swiglu_epilogue_mpp32x64_sg4");
+            auto ut64 = g_ctx.pso("mg_bf16_gemm_swiglu_epilogue_mpp64x64_sg8");
+            EXPECT_TRUE(g64 && g32 && u64 && u32 && gt32 && gt64 && ut32 && ut64);
             // Keep production K lengths and a small set of output channels.
-            // Test the new PSOs and the joined last tile against the stock
-            // two-dispatch schedule, including both boundaries of each bin.
+            // Cover 0/1, 32/33, 64/65 and 127-row remainders against the adaptive path.
             constexpr uint32_t N = 128, guard = 256;
             uint32_t seed = 0x38be412u;
             auto data = [&](size_t size) {
@@ -19528,20 +19532,28 @@ int main(int argc, char** argv) {
                 const uint32_t K = op == Op::Down ? 19968u : 6656u;
                 const uint32_t target_n = op == Op::Down ? 6656u : 19968u;
                 auto w = data(N*K);
-                auto x = data(1024u*K);
-                auto gate = data(1024u*N);
-                for (uint32_t M : {449u, 464u, 511u, 512u, 577u, 610u, 639u, 768u, 1024u}) @autoreleasepool {
-                    auto grid = ink::mg_mlp_panel_grid(ink::MgMlpPanels::Auto, op, true, M, target_n, K);
+                auto x = data(1152u*K);
+                auto gate = data(1152u*N);
+                using Mode = ink::MgMlpPanels;
+                const uint32_t original[] = {449, 464, 511, 512, 577, 610, 639, 768, 1024};
+                const uint32_t extended[] = {449, 511, 512, 513, 544, 545, 576, 577, 640, 641, 896,
+                                             1023, 1024, 1025, 1056, 1057, 1088, 1089, 1151, 1152};
+                auto compare = [&](Mode mode, uint32_t M) {
+                    auto grid = ink::mg_mlp_panel_grid(mode, op, true, M, target_n, K);
                     EXPECT_TRUE(grid.x && grid.y);
                     const size_t bytes = 2ull * M * N;
                     auto ref = g_ctx.buf(bytes+2*guard), got = g_ctx.buf(bytes+2*guard);
                     for (auto b : {ref, got}) std::memset(b.contents, 0xff, b.length);
                     auto cb = [g_ctx.q commandBuffer];
                     auto enc = [cb computeCommandEncoder];
-                    auto launch = [&](id<MTLBuffer> dst, uint32_t start, uint32_t gy, uint32_t threads) {
-                        const bool small = threads == 128;
+                    auto launch = [&](id<MTLBuffer> dst, uint32_t start, uint32_t gy,
+                                      bool small, uint32_t tail) {
+                        auto pso = up ? (small ? u32 : u64) : (small ? g32 : g64);
+                        if (tail && tail <= 32) pso = up ? ut32 : gt32;
+                        else if (tail && tail <= 64) pso = up ? ut64 : gt64;
+                        const uint32_t threads = (small || (tail && tail <= 32)) ? 128u : 256u;
                         Params p{M, N, K, start};
-                        [enc setComputePipelineState:(up ? (small ? u32 : u64) : (small ? g32 : g64))];
+                        [enc setComputePipelineState:pso];
                         [enc setBuffer:x offset:0 atIndex:0];
                         [enc setBuffer:w offset:0 atIndex:1];
                         if (up) [enc setBuffer:gate offset:0 atIndex:2];
@@ -19550,9 +19562,11 @@ int main(int argc, char** argv) {
                         [enc dispatchThreadgroups:MTLSizeMake(N/(small ? 32u : 64u), gy, 1)
                             threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
                     };
-                    launch(ref, 0, M/128u, 256);
-                    if (M%128u) launch(ref, M-M%128u, 1, 256);
-                    launch(got, 0, grid.y, grid.threads);
+                    const uint32_t rem = M % 128u;
+                    launch(ref, 0, M/128u, false, 0);
+                    if (rem) launch(ref, M-rem, 1, false, rem);
+                    launch(got, 0, grid.y, grid.threads == 128, 0);
+                    if (grid.tail_rows) launch(got, M-grid.tail_rows, 1, false, grid.tail_rows);
                     [enc endEncoding];
                     EXPECT_TRUE(g_ctx.run_cb(cb));
                     for (auto b : {ref, got}) {
@@ -19564,7 +19578,9 @@ int main(int argc, char** argv) {
                             EXPECT_TRUE(std::isfinite(bf16_to_f32(y[i])));
                     }
                     EXPECT_TRUE(std::memcmp(ref.contents, got.contents, bytes+2*guard) == 0);
-                }
+                };
+                for (uint32_t m : original) @autoreleasepool { compare(Mode::Auto, m); }
+                for (uint32_t m : extended) @autoreleasepool { compare(Mode::Broad, m); }
             }
         });
 #endif

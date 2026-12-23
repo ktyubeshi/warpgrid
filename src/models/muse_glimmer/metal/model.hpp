@@ -66,6 +66,7 @@ public:
         std::string mlp_panels = "off";
         uint64_t mlp_panel_gate_calls = 0, mlp_panel_up_calls = 0;
         uint64_t mlp_panel_down_calls = 0, mlp_panel_joined_calls = 0;
+        uint64_t mlp_panel_tail_calls = 0;
         bool w9_sg4 = false;
         uint64_t w9_sg4_calls = 0;
         bool w9_direct = false;

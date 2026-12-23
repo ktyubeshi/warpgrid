@@ -3354,6 +3354,7 @@ int main(int argc, char** argv) {
                    << ",\"mlp_panel_up_calls\":" << d.mlp_panel_up_calls
                    << ",\"mlp_panel_down_calls\":" << d.mlp_panel_down_calls
                    << ",\"mlp_panel_joined_calls\":" << d.mlp_panel_joined_calls
+                   << ",\"mlp_panel_tail_calls\":" << d.mlp_panel_tail_calls
                    << ",\"w9_sg4_calls\":" << d.w9_sg4_calls
                    << ",\"w9_direct_calls\":" << d.w9_direct_calls
                    << ",\"light_target_verify_calls\":" << d.light_target_verify_calls
