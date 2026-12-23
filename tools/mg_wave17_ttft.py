@@ -5,9 +5,9 @@
       --samples 30 --warmup 2 --blocks 1 --out RESULTS
 
 One process per variant per block, one prime, discarded in-process warmups,
-then repeated requests. --cache miss uses one snapshot and a separate
-one-token control between observations. For Wave 26, --miss-strategy aligned
-uses in-place chunk-aligned reuse with a prompt at most one chunk long.
+then repeated requests. Warm runs default to auto snapshots. For misses
+use prompts no longer than a chunk and Wave 26 aligned reuse, or select
+--miss-strategy evict for the original one-snapshot eviction control.
 Each latency is measured to the first visible SSE content or tool delta.
 Resident requests share a process and are never independent bootstrap pairs.
 """
@@ -30,6 +30,24 @@ else:
 
 PARITY = ("prompt_tokens", "completion_tokens", "finish_reason", "content_sha256")
 IDS = ("prompt_sha256", "output_sha256")
+
+
+def prompt(case):
+    if case in ("edit_cpp", "edit_js"):
+        if __package__:
+            from .mg_parity_screen import VALIDATION
+        else:
+            from mg_parity_screen import VALIDATION
+        return VALIDATION[case]
+    return srv.synthetic(case)
+
+
+def schedule(names, blocks):
+    # Alternate AB/BA exactly. Rotate larger groups in balanced reversed pairs.
+    for run in srv.plan(names, [None], blocks, 0):
+        b, i = run["pair_id"], run["order"]
+        name = names[i ^ (b % 2)] if len(names) == 2 else run["variant"]
+        yield dict(variant=name, block=b, order=i)
 
 
 def evict(args, proc, port, before):
@@ -65,6 +83,9 @@ def resident(args, cfg, text):
                 state = evict(args, proc, port, state)
             rows, delta, state = srv.batch(proc, args, port, state, text)
             row, = rows
+            rp = state.get("runtime_profile", {})
+            if rp.get("available"):
+                row["runtime_profile"] = {k: rp[k] for k in ("kv_total_mib", "prefix_snapshots")}
             require(row["req"] == (2*i+1 if control else i+1), "missing or out-of-order request")
             batches.append((row, delta))
             if i == 0 and args.cache == "miss" and args.miss_strategy == "aligned":
@@ -116,7 +137,8 @@ def summarize(rows, args, cfg):
                 sources=dict(sources), width_verified=verified, history_requested=history,
                 history_observed=(sources["history"] > 0 if not cfg["legacy"] else None),
                 ids_observed=bool(samples) and all(r["id_matches_prime"] is not None for r in samples),
-                median_ms=median(ttft) if ok else None, p95_ms=percentile(ttft, .95) if ok else None,
+                median_ms=median(ttft) if ok else None,
+                p95_ms=percentile(ttft, .95) if ok and len(ttft) >= 30 else None,
                 max_ms=max(ttft) if ok else None, p95_has_30_requests=ok and len(ttft) >= 30)
 
 
@@ -139,9 +161,12 @@ def collect(args):
                 require(not cfg["legacy"] and env.setdefault(srv.PREFIX + "INPLACE_REUSE", "aligned") == "aligned",
                         "aligned misses need the Wave 26 guard")
         elif not cfg["legacy"]:
-            env.setdefault(srv.PREFIX + "PREFIX_SNAPS", "off")
-    text = srv.synthetic(args.case)
-    manifest = dict(case=args.case, prompt_text_sha256=srv.digest(text), model_id=srv.fingerprint(args.model),
+            mode = "off" if srv.PREFIX + "INPLACE_REUSE" in env else "auto"
+            env.setdefault(srv.PREFIX + "PREFIX_SNAPS", mode)
+    text = prompt(args.case)
+    manifest = dict(case=args.case, runner_sha256=srv.sha(Path(__file__)),
+                    allow_cache_change=args.allow_cache_change, schedule=list(schedule(list(configs), args.blocks)),
+                    prompt_text_sha256=srv.digest(text), model_id=srv.fingerprint(args.model),
                     assistant_id=assistant_id, quant_format=args.quant_format, tokens=args.tokens, context=args.context,
                     chunk=args.chunk, concurrency=1, cache=args.cache, temperature=0, reasoning_effort="low",
                     miss_strategy=args.miss_strategy if args.cache == "miss" else None,
@@ -153,9 +178,9 @@ def collect(args):
     records = {k: [] for k in configs}
     errors = 0
     with (args.out / "resident.jsonl").open("x") as stream:
-        for run in srv.plan(list(configs), [args.case], args.blocks, 0):
+        for run in manifest["schedule"]:
             name = run["variant"]
-            info = dict(variant=name, block=run["pair_id"], order=run["order"], thermal=srv.thermal())
+            info = dict(run, thermal=srv.thermal())
             print(f"{name}  block {info['block']+1}/{args.blocks}", flush=True)
             try:
                 rows = resident(args, configs[name], text)
@@ -178,7 +203,8 @@ def collect(args):
                             if all_valid and all(s["ids_observed"] for s in stats.values()) else None))
     (args.out / "summary.json").write_text(json.dumps(report, indent=2, allow_nan=False))
     print(json.dumps(report))
-    return 2 if errors else int(not all_valid or not report["same_response"] or not report["same_cached_tokens"]
+    return 2 if errors else int(not all_valid or not report["same_response"]
+                                or (not args.allow_cache_change and not report["same_cached_tokens"])
                                 or report["same_ids"] is False or any(s["history_requested"] and
                                 not s["history_observed"] for s in stats.values()))
 
@@ -191,15 +217,19 @@ def main(argv=None):
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("--binary-for", action="append", default=[])
     parser.add_argument("--require-token-ids", action="store_true")
+    parser.add_argument("--allow-cache-change", action="store_true",
+                        help="permit different stable hit lengths across warm cache policies")
     parser.add_argument("--cache", choices=("warm", "miss"), default="warm")
-    parser.add_argument("--miss-strategy", choices=("evict", "aligned"), default="evict")
-    parser.add_argument("--case", choices=("short", "ja", "story", *srv.LINES), default="copy")
+    parser.add_argument("--miss-strategy", choices=("evict", "aligned"), default="aligned")
+    parser.add_argument("--case", choices=("short", "ja", "story", "edit_cpp", "edit_js", *srv.LINES), default="copy")
     parser.add_argument("--quant-format", choices=("int4", "nvfp4"), default="int4")
     for key, default in (("tokens", 64), ("samples", 30), ("blocks", 1), ("warmup", 2),
                          ("context", 4096), ("chunk", 2048), ("timeout", 240)):
         parser.add_argument("--" + key, type=int, default=default, help=f"default {default}")
     args = parser.parse_args(argv)
     args.concurrency = 1
+    if args.allow_cache_change and args.cache != "warm":
+        parser.error("--allow-cache-change is only for warm cache policy comparisons")
     if min(args.tokens, args.samples, args.blocks, args.chunk, args.timeout) < 1 or args.warmup < 0 \
             or args.context <= args.tokens:
         parser.error("invalid counts")

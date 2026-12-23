@@ -91,12 +91,12 @@ def valid_warm_hit(row, env, chunk):
     mode = env.get("WARPGRID_MG_INPLACE_REUSE")
     if mode == "exact":
         return hit == prompt
-    if mode == "aligned":
-        return hit < prompt and hit % chunk == 0
+    if mode in (None, "aligned"):
+        return hit == (prompt - 1) // chunk * chunk
     if mode == "tiled":
         return hit < prompt and (hit % chunk == 0 or
                                  (chunk == 2048 and hit % 128 == 0 and prompt - hit >= 385))
-    return hit == prompt - 1
+    return mode == "lcp" and hit == prompt - 1
 
 
 def ratio(top, bottom):
