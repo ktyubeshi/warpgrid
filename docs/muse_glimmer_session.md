@@ -128,3 +128,22 @@ later corrections. A single `reference` recomputes the **last** prompt
 in a fresh process after all the edits. It is excluded from the time
 for interactive turns. Logit and ID equality there does not by itself
 prove equality at earlier turns.
+
+## Continued edit checks on the M3 Ultra
+
+A Wave 39 run at `f9c6fba` first carried out the eleven-request 16K
+session. All prior input, generated ID and first-logit digests and stops
+matched the original Wave 36 control. The next request added a file and
+a correction with 566 tokens. It reused the completed 16,384 rows.
+The remaining 31 corrections each added 57 tokens. They recomputed 5,882
+in total. The median time to visible text for these 31 was 1.220 s.
+All 32 functions matched the expected line after trimming whitespace.
+
+The last 18,717-token input reused 18,432 rows. Its 39 generated IDs and
+all 202,048 first logits matched a fresh process. Time to visible text
+was 1.178 s in the ongoing session and 40.353 s from scratch. The context
+allocation was 1,006 MiB of KV. Peak child RSS was 30.30 GiB and swap
+usage was zero before and after. This is a single diagnostic session,
+with a host build overlapping part of the test. Results from independent
+process pairs on the ordinary server are more suitable for performance
+decisions.

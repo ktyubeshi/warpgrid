@@ -105,3 +105,26 @@ exact formatting and requires one line, the expected signature, operand
 and operator, and a normal stop. It never executes the reply. A separate
 process recomputes the final prompt. The first load, later turns and
 fresh reference have different histories and should be reported separately.
+
+### Device results with the server
+
+The Wave 39 build at `f9c6fba` passed 428 Python tests, 441 host checks,
+the mock Metal command test and 103 Metal tests. Four host checks for
+third-party GGUF files skipped their internal assertions because the
+fixtures were absent. Four targeted kernels also passed with each of
+Metal debug and shader validation enabled.
+
+The workload above grew from 3,089 to 4,856 tokens. All 32 responses in
+each build contained the requested function. Prompt digests, generated
+IDs, first logits, both response channels and stops matched across
+builds. Each final request also matched its own fresh process.
+
+| Probe | Total prefill rows | Repeated rows | Median to text after turn 1 (s) | Sum of 32 HTTP times (s) |
+|---|---:|---:|---:|---:|
+| Wave 36 | 37,008 | 32,152 | 3.265 | 99.72 |
+| Wave 38 | 15,376 | 10,520 | 1.558 | 54.46 |
+| Wave 39 | 10,000 | 5,144 | 1.055 | 43.12 |
+
+These are individual diagnostic sessions. The measurements cover a
+specific editing pattern, with no independent process pairs for timing.
+See [continued edits](muse_glimmer_session.md) for the 16K case.

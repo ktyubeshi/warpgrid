@@ -75,3 +75,23 @@ The regular test target on this build passed 414 Python tests, 440
 host tests and 103 Metal tests, plus the mock Metal submissions.
 Four host fixtures that refer to unavailable third-party GGUF files
 skipped their internal checks.
+
+### End-to-end timing in ordinary server builds
+
+Two opposite-order process groups used the same 16K session. All 66
+responses agreed on prompt, visible and reasoning digests, output count
+and stop. The timed servers emitted width counters but no token ID or
+logit probe. The server launch and prompt preparation are excluded below.
+Times are medians across the two groups in seconds. The first column
+sums HTTP completion times for 11 requests. The others measure time
+to first visible text. All three ran fixed K=7 with snapshots off,
+one slot and the same 1,006 MiB KV allocation.
+
+| Build | 11 requests | Add 512 | Late correction | Repeat |
+|---|---:|---:|---:|---:|
+| C `4fe3b94` | 84.408 | 4.273 | 5.423 | 5.408 |
+| Wave 36 `32845e1` | 74.430 | 4.276 | 2.223 | 0.805 |
+| Wave 38 `6c5209d` | 55.858 | 1.645 | 1.308 | 0.805 |
+
+This is a pilot. Two pairs cannot establish tail latency or qualify
+a change to the default policy.
