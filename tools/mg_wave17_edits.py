@@ -7,8 +7,18 @@ A plan uses the canonical replies. A measured session keeps actual visible repli
 in memory. No generated code is compiled, evaluated or written to the log.
 Use --grow-to 16384 or --grow-to 131072 with room for the edits to exercise
 the same workload after a conversation in the same server slot.
+--reference FILE compares every request to a completed independent run and skips
+the cold process. A different probe binary requires --reference-sha256 SHA256
+of FILE. A digest checks file integrity. These logs cannot attest weight files.
+
+--fresh-each keeps the actual pre-template requests and first FP32 logits in
+memory. After the warm process exits, it sends each request to its own new
+probe. The numerical comparison covers the entire vocabulary for the first
+next-token prediction only. Generated IDs and both response channels are
+compared by digest for the whole reply. Dynamic weights, fixed K7, no history.
 """
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 import random
@@ -17,9 +27,11 @@ import resource
 import sys
 
 if __package__:
+    from .mg_wave17_edit_reference import ArchivedReference
     from . import mg_wave17_session as session
     from . import mg_wave17_cache as cache, mg_wave17_long as long, mg_wave17_server as server
 else:
+    from mg_wave17_edit_reference import ArchivedReference
     import mg_wave17_session as session
     import mg_wave17_cache as cache, mg_wave17_long as long, mg_wave17_server as server
 
@@ -77,9 +89,18 @@ def exchange(args, encode, visit, *, prefix=None):
     return turn, fix
 
 
+MATCH = ("ids_match", "logits_match", "argmax_match", "response_match")
+
+
+def _without_argmax(row):
+    # The first argmax is a token ID. Publish only its comparison in this mode.
+    return dict(row, logits={k: v for k, v in row["logits"].items() if k != "argmax"})
+
+
 def run(args, emit):
     vocab, geo = long.layout(args)
-    emit(phase="plan", planned_only=args.plan, grow_to=args.length, steps=args.steps, lines=args.lines, seed=args.seed,
+    run_plan = dict(
+         phase="plan", planned_only=args.plan, grow_to=args.length, steps=args.steps, lines=args.lines, seed=args.seed,
          tokens=args.tokens, k=args.draft_k if args.dflash2 else None, context=args.max_seq_len,
          chunk=args.max_chunk, layers_per_command=args.layers_per_command, inplace_reuse=args.inplace_reuse,
          short_tiles=args.short_tiles, append_tiles=args.append_tiles, partial_tiles=args.partial_tiles,
@@ -91,12 +112,39 @@ def run(args, emit):
          draft_config_sha256=server.sha(args.dflash2 / "config.json") if args.dflash2 else None,
          tokenizer_sha256=server.sha(args.model / "tokenizer.json"))
 
+    fresh_each = getattr(args, "fresh_each", False)
+    pending = []
+    start = None
+    if fresh_each:
+        run_plan.update(fresh_each=True, first_logits_vocab=vocab)
+
+    try:
+        archived = ArchivedReference(args, run_plan, vocab, geo) if getattr(args, "reference", None) else None
+    except (KeyError, TypeError, AttributeError, IndexError, OverflowError):
+        raise ValueError("missing or malformed archived evidence") from None
+    if archived:
+        run_plan.update(reference_sha256=archived.digest, reference_binary_sha256=archived.source, new_cold_run=False)
+    emit(**run_plan)
+
+    def measured(**row):
+        nonlocal start
+        if archived:
+            archived.check(row)
+        if fresh_each:
+            if row["phase"] == "server":
+                if start is not None or row["configured_k"] != args.draft_k:
+                    raise ValueError("unexpected warm server or K")
+                start = row
+            elif row["phase"] == "edit":
+                row = _without_argmax(row)
+        emit(**row)
+
     def grow(send=None):
         if not args.length:
             return None
 
         def record(phase, **row):
-            emit(phase="history_" + phase, **row)
+            measured(phase="history_" + phase, **row)
 
         if send is None:
             def preview(phase, step, turn, answer):
@@ -120,12 +168,59 @@ def run(args, emit):
         return fix.answer
 
     def request(dispatch, turn, fix):
+        if fresh_each:
+            digest = server.digest(turn.body)
         row, values, content = dispatch(turn, None)
+        if fresh_each:
+            if (row["prompt_sha256"] != turn.digest or row["prompt_count"] != len(turn.ids)
+                    or row["content_sha256"] != hashlib.sha256(content.encode()).hexdigest()
+                    or digest != server.digest(turn.body) or row["id_range_valid"] is not True
+                    or values is None or len(values) != vocab or row["logits"]["count"] != vocab
+                    or row["logits"]["finite"] != 1 or not 0 <= row["logits"]["argmax"] < vocab):
+                raise ValueError("incomplete edit evidence or changed request")
+            row["request_sha256"] = digest
         if not (row["visible_ms"] is not None and math.isfinite(row["elapsed_ms"])
                 and 0 < row["visible_ms"] <= row["elapsed_ms"]):
             raise ValueError("missing visible reply or invalid stream timing")
         row.update(fix.score(content))
         return row, values, content
+
+    def replay_each():
+        if len(pending) != args.steps or start is None:
+            raise ValueError("incomplete warm session")
+        results = []
+        valid = True
+        for step, (turn, fix, warm, values) in enumerate(pending, 1):
+            started = False
+
+            def startup(phase, **state):
+                nonlocal started
+                if started or phase != "fresh_server" or dict(phase="server", **state) != start:
+                    raise ValueError("fresh probe differs from warm probe")
+                started = True
+                emit(phase=phase, step=step, **state)
+
+            if server.digest(turn.body) != warm["request_sha256"]:
+                raise ValueError("saved edit changed before fresh replay")
+            with long.measured(args, startup, vocab, geo, label="fresh_server") as replay:
+                if not started:
+                    raise ValueError("missing fresh probe startup")
+                cold, cold_values, _ = request(replay, turn, fix)
+            empty = dict(req=1, slot=0, source="none", reason="cold", lcp=0, hit=0,
+                         committed=0, hwm=0, ds_start=-1, ds_end=0)
+            if (cold["req"] != 1 or cold["slot"] or cold["cache"] != empty or cold["lcp"]
+                    or cold["source"] != "none" or cold["reason"] != "cold"
+                    or cold["prefill_cut"] or cold["recomputed"] != len(turn.ids)):
+                raise ValueError("fresh replay did not start from empty state")
+            same = cache.compare(warm, cold, values, cold_values)
+            if same["relative_l2"] is None or not all(math.isfinite(same[k]) for k in ("max_abs", "relative_l2")):
+                raise ValueError("undefined logits error")
+            valid = valid and cold["code_correct"] and cold["one_line"] and cold["finish"] == "stop"
+            emit(phase="fresh", step=step, comparison=same, **_without_argmax(cold))
+            results.append(same)
+        return dict(fresh_checked=len(results),
+                    **{k: all(r[k] is True for r in results) for k in MATCH},
+                    **{k: max(r[k] for r in results) for k in ("max_abs", "relative_l2")}), valid
 
     correct = exact = one_line = stopped = 0
     last = last_values = None
@@ -135,10 +230,14 @@ def run(args, emit):
         last, last_values, content = request(send, turn, fix)
         n = len(turn.ids)
         hit = geo.append_hit(lcp, n) if lcp else 0
-        emit(phase="edit", step=step, growth=n-lcp, shared_recomputed=lcp-last["cached"],
-             expected_hit=hit, **last)
+        measured(phase="edit", step=step, growth=n-lcp, shared_recomputed=lcp-last["cached"],
+                 expected_hit=hit, **last)
         if last["lcp"] != lcp or last["cached"] != hit:
             raise ValueError("unexpected prefix or reuse boundary")
+        if fresh_each:
+            if last["req"] != step:
+                raise ValueError("unexpected warm request order")
+            pending.append((turn, fix, last, last_values))
         correct += last["code_correct"]
         exact += last["code_exact"]
         one_line += last["one_line"]
@@ -151,20 +250,37 @@ def run(args, emit):
             return
         with server.exclusive():
             server.check_idle()
-            with long.measured(args, emit, vocab, geo, growing=True) as send:
+            with long.measured(args, measured, vocab, geo, growing=True) as dispatch:
+                def send(turn, expected):
+                    if archived:
+                        archived.before(turn)
+                    return dispatch(turn, expected)
+
                 final, fix = exchange(args, encode, edit, prefix=grow(send))
-            with long.measured(args, emit, vocab, geo, label="reference_server") as replay:
-                ref, ref_values, _ = request(replay, final, fix)
-                emit(phase="reference", **ref)
-    same = cache.compare(last, ref, last_values, ref_values)
+            if fresh_each:
+                same, reference_valid = replay_each()
+            elif archived:
+                if archived.events:
+                    raise ValueError("incomplete archived comparison")
+                ref, last_values, ref_values = archived.cold, None, None
+            else:
+                with long.measured(args, emit, vocab, geo, label="reference_server") as replay:
+                    ref, ref_values, _ = request(replay, final, fix)
+                    emit(phase="reference", **ref)
+    if fresh_each:
+        answer_ok = reference_valid
+    else:
+        same = cache.compare(last, ref, last_values, ref_values)
+        reference_valid = ref["code_correct"]
+        answer_ok = reference_valid and ref["one_line"] and ref["finish"] == "stop"
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     emit(phase="summary", checked=args.steps, correct=correct, exact=exact, one_line=one_line,
          max_child_rss_bytes=usage.ru_maxrss if sys.platform == "darwin" else None,
-         stopped=stopped, reference_valid=ref["code_correct"], **same)
-    if not all(same[k] is True for k in ("ids_match", "logits_match", "argmax_match", "response_match")):
-        raise ValueError("final edit differs from fresh replay")
-    if (correct != args.steps or one_line != args.steps or stopped != args.steps or
-            not ref["code_correct"] or not ref["one_line"] or ref["finish"] != "stop"):
+         stopped=stopped, reference_valid=reference_valid, **same,
+         **({"archived_requests": archived.count, "new_cold_run": False} if archived else {}))
+    if not all(same[k] is True for k in MATCH) or (fresh_each and (same["max_abs"] or same["relative_l2"])):
+        raise ValueError("edit differs from fresh replay" if fresh_each else "final edit differs from fresh replay")
+    if correct != args.steps or one_line != args.steps or stopped != args.steps or not answer_ok:
         raise ValueError("incorrect code, line count or stop reason")
 
 
