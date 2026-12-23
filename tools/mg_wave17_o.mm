@@ -1,0 +1,641 @@
+// Standalone teacher-forced O and residual diagnostic. Never link model.o here.
+#import <Metal/Metal.h>
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+using Buffer = id<MTLBuffer>;
+using Pipeline = id<MTLComputePipelineState>;
+using Encoder = id<MTLComputeCommandEncoder>;
+
+static void require(bool ok, const char* why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+enum Stage : unsigned { Attn, Skip, O, Post, Norm, Count };
+static constexpr const char* names[] = {"attention", "residual_in", "o", "post_attention", "mlp_input"};
+struct Route {
+    Pipeline pso = nil;
+    unsigned splits = 0, calls = 0;
+    void record(Pipeline pipe, unsigned n) {
+        require(pipe && n && (!calls || (pso == pipe && splits == n)), "missing or inconsistent projection route");
+        pso = pipe;
+        splits = n;
+        ++calls;
+    }
+};
+struct Snapshot {
+    Buffer data = nil;
+    unsigned cols = 0, rows = 0;
+    const uint16_t* row(unsigned i) const {
+        require(i < rows, "missing row");
+        return static_cast<const uint16_t*>(data.contents) + size_t(i) * cols;
+    }
+};
+struct Attention { const char* kernel; unsigned splits; };
+struct Layer {
+    std::array<Snapshot, Count> stages;
+    std::vector<Attention> attn;
+    Route o;
+};
+struct Frame {
+    std::vector<Layer> layers;
+    std::vector<float> logits;
+    Route lm;
+    double gpu_us = 0;
+};
+
+static Pipeline copy_bf16;
+static Frame* frame;
+static Layer* current_layer;
+static Route* projection;
+static unsigned offset_row, block_rows;
+static std::function<void(std::string_view)> o_switch;
+static Pipeline expected_o;
+static unsigned observed;
+
+static void copy(Encoder enc, Buffer src, Buffer dst, unsigned count, size_t offset = 0) {
+    require(src && dst && copy_bf16 && count && count % 4 == 0 && src.length >= count * 2ull &&
+            dst.length >= offset + count * 2ull, "invalid BF16 copy");
+    [enc setComputePipelineState:copy_bf16];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:dst offset:offset atIndex:1];
+    [enc setBytes:&count length:sizeof(count) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake((count + 1023) / 1024, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void parity_capture(Encoder enc, int layer, const char* stage, Buffer src, unsigned cols) {
+    if (!frame || layer < 0) return;
+    Layer& l = frame->layers.at(layer);
+    std::string_view name(stage);
+    if (name == "norm") {
+        current_layer = l.stages[O].data ? &l : nullptr;
+        projection = current_layer ? &l.o : nullptr;
+    }
+    if (o_switch) o_switch(name);
+    if (!current_layer) return;
+    for (unsigned i = 0; i < Count; ++i) {
+        if (name != names[i]) continue;
+        auto& x = l.stages[i];
+        require(x.cols == cols && x.rows == offset_row, "unexpected capture shape or order");
+        copy(enc, src, x.data, block_rows * cols, offset_row * 2ull * cols);
+        x.rows += block_rows;
+        break;
+    }
+}
+
+// Called next to the actual bindings, including after optional PSO substitution.
+static void mg_o_dispatch(Pipeline pso, unsigned splits) {
+    if (expected_o) {
+        require(pso == expected_o, "O override inactive in full replay");
+        ++observed;
+    }
+    if (projection) projection->record(pso, splits);
+}
+static void mg_o_lm(Pipeline pso) {
+    if (frame) frame->lm.record(pso, 1);
+}
+static void mg_o_attention(unsigned rows, const char* kernel, unsigned splits) {
+    if (current_layer) current_layer->attn.insert(current_layer->attn.end(), rows, {kernel, splits});
+}
+
+#define WARPGRID_MG_PARITY_PROBE
+#define WARPGRID_MG_O_REPLAY
+#include "models/muse_glimmer/metal/model.mm"
+#include "mg_wave16_pso.hpp"
+
+using Model = ink::MuseGlimmerModel;
+using Impl = std::remove_pointer_t<decltype(ink::MgTestAccess::impl(std::declval<Model&>()))>;
+static Pipeline fp32, add_bf16;
+static bool failed;
+
+struct Input {
+    unsigned prompt, pos, m, selected;
+    std::vector<int32_t> tokens;
+    std::vector<unsigned> layers;
+};
+
+static unsigned number(std::string_view s) {
+    unsigned n = 0;
+    auto [end, ec] = std::from_chars(s.data(), s.data()+s.size(), n);
+    require(!s.empty() && ec == std::errc{} && end == s.data()+s.size(), "invalid integer argument");
+    return n;
+}
+
+static void load_input(Input& in, Model& model, std::string_view layers) {
+    const auto& cfg = model.cfg;
+    require((std::cin >> in.prompt >> in.pos >> in.m >> in.selected) && in.prompt > 0 &&
+            in.prompt <= in.pos && in.m >= 1 && (in.m <= 8 || in.m == 16) &&
+            in.selected < in.m && in.pos <= 65536 - in.m, "invalid replay header");
+    in.tokens.resize(in.pos + in.m);
+    for (auto& t : in.tokens)
+        require((std::cin >> t) && t >= 0 && t < cfg.vocab_size, "invalid replay token");
+    std::string extra;
+    require(!(std::cin >> extra), "unexpected extra input");
+    unsigned count = cfg.num_hidden_layers;
+    if (layers == "all") {
+        for (unsigned i = 0; i < count; ++i) in.layers.push_back(i);
+    } else {
+        while (true) {
+            auto comma = layers.find(',');
+            auto l = number(layers.substr(0, comma));
+            require(l < count && std::find(in.layers.begin(), in.layers.end(), l) == in.layers.end(),
+                    "invalid or duplicate layer");
+            in.layers.push_back(l);
+            if (comma == std::string_view::npos) break;
+            layers.remove_prefix(comma+1);
+        }
+    }
+}
+
+static void allocate(Impl* p, Layer& l, unsigned m, unsigned k, unsigned d, bool full) {
+    for (unsigned i = full ? Attn : O; i < Count; ++i) {
+        auto& x = l.stages[i];
+        x.cols = i == Attn ? k : d;
+        x.data = p->alloc_shared(2ull * m * x.cols);
+        std::fill_n(static_cast<uint16_t*>(x.data.contents), m * x.cols, uint16_t(0x7fc1));
+    }
+}
+
+static double submit(Impl* p, auto encode) {
+    @autoreleasepool {
+        auto cb = [p->queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        require(enc != nil, "cannot create command encoder");
+        encode(enc);
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        require(cb.status == MTLCommandBufferStatusCompleted, "Metal command failed");
+        const double us = (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+        require(us > 0 && std::isfinite(us), "invalid GPU time");
+        return us;
+    }
+}
+
+static const char* o_name(Impl* p, const Route& r, unsigned m) {
+    auto& b = p->int4_psos;
+    require(r.pso && r.calls, "unobserved O dispatch");
+    if (r.pso == fp32) return "mg_w17_linear_fp32";
+    if (r.pso == b.p_gemv1) return "mg_nvfp4_gemv_t1";
+    if (r.pso == b.p_three_row) return "mg_exact_int4_m3n2x8";
+    if (m <= 8 && r.pso == b.p_gemvm[m]) return "mg_nvfp4_gemv_multi_m";
+    if (r.pso == b.p_linear_sg8) return "mg_nvfp4_linear_sg8";
+    if (r.pso == b.p_linear_v2_sg16) return "mg_nvfp4_linear_v2_sg16";
+    throw std::runtime_error("unexpected O pipeline");
+}
+
+static const char* lm_name(Impl* p, const Route& r, unsigned m) {
+    auto& b = p->int4_psos;
+    require(r.pso && r.calls, "unobserved LM dispatch");
+    if (r.pso == b.p_lm1) return "mg_nvfp4_lm_head_softcap_t1";
+    if (r.pso == b.p_three_lm) return "mg_exact_int4_lm_m3n2x8";
+    if (m <= 8 && r.pso == b.p_lmm[m]) return "mg_nvfp4_lm_head_softcap_multi_m";
+    if (r.pso == b.p_lm_sg8) return "mg_nvfp4_lm_head_sg8";
+    if (r.pso == b.p_lm_bn64_sg8) return "mg_nvfp4_lm_head_bn64_sg8";
+    if (r.pso == b.p_lm_v2_sg16) return "mg_nvfp4_lm_head_v2_sg16";
+    if (r.pso == b.p_lm_mpp32) return "mg_nvfp4_lm_head_mpp32";
+    throw std::runtime_error("unexpected LM pipeline");
+}
+
+static Frame run_full(Model& model, Impl* p, const Input& in, unsigned block, bool fp32_o = false) {
+    Frame out;
+    unsigned v = model.cfg.vocab_size;
+    out.layers.resize(model.cfg.num_hidden_layers);
+    out.logits.resize(size_t(in.m) * v);
+    for (auto l : in.layers) {
+        const auto& w = p->layers[l].o_proj;
+        allocate(p, out.layers[l], in.m, w.K, w.N, true);
+    }
+    model.reset_cache();
+    model.forward_and_greedy(in.tokens.data(), in.prompt, 0);
+    for (unsigned i = in.prompt; i < in.pos; ++i)
+        model.forward_and_greedy(&in.tokens[i], 1, i);
+    const auto stock = p->int4_psos.p_linear_sg8;
+    if (fp32_o) {
+        require(block >= 4 && block <= 8 && fp32 && stock && stock != fp32, "invalid FP32 override");
+        expected_o = fp32;
+        observed = 0;
+        o_switch = [p, stock](std::string_view name) {
+            if (name == "attention") p->int4_psos.p_linear_sg8 = fp32;
+            if (name == "o") p->int4_psos.p_linear_sg8 = stock;
+        };
+    }
+    frame = &out;
+    block_rows = block;
+    for (offset_row = 0; offset_row < in.m; offset_row += block) {
+        std::memcpy(p->d_tokens.contents, &in.tokens[in.pos + offset_row], block * sizeof(int32_t));
+        out.gpu_us += submit(p, [&](Encoder enc) {
+            p->encode_forward_single_slot_enc(enc, model.cfg, block, in.pos + offset_row, 0,
+                                              ink::MgOutputNeed::AllLogits);
+        });
+        std::memcpy(&out.logits[size_t(offset_row)*v], p->d_logits_f32.contents, size_t(block)*v*sizeof(float));
+    }
+    frame = nullptr;
+    current_layer = nullptr;
+    if (fp32_o) {
+        expected_o = nil;
+        o_switch = {};
+        require(p->int4_psos.p_linear_sg8 == stock && observed == out.layers.size(),
+                "incomplete O replacement or restoration");
+    }
+    projection = nullptr;
+    require(out.lm.calls == in.m / block, "unexpected LM dispatch count");
+    lm_name(p, out.lm, in.m);
+    if (block == 16) require(out.lm.pso == p->int4_psos.p_lm_v2_sg16, "expected SG16 LM");
+    for (auto l : in.layers) {
+        auto& layer = out.layers[l];
+        require(layer.o.calls == in.m / block && layer.attn.size() == in.m, "missing layer dispatch");
+        o_name(p, layer.o, in.m);
+        if (block == 16) require(layer.o.pso == p->int4_psos.p_linear_v2_sg16, "expected SG16 O");
+        for (auto& x : layer.stages) require(x.rows == in.m, "incomplete activation capture");
+    }
+    return out;
+}
+
+enum class Method { Serial, Stock, Separate, RoundAdd, FuseReduce, Multi, OneSplit, FP32 };
+struct Trial {
+    Method method;
+    const char* name;
+    Layer outputs;
+    std::vector<double> timings;
+    bool deferred = false;
+    Trial(Method m, const char* n) : method(m), name(n) {}
+    double median() {
+        std::sort(timings.begin(), timings.end());
+        size_t i = timings.size() / 2;
+        return (timings[i] + timings[(timings.size()-1)/2]) / 2;
+    }
+};
+
+static void serial_o(Impl* p, Encoder enc, const ink::MetalNvfp4Weight& w, Buffer x, unsigned m) {
+    auto pso = p->int4_psos.p_gemv1;
+    ink::MgNvfp4GemvParams gp{1u, w.N, w.K, w.gscale};
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:w.fp4 offset:0 atIndex:1];
+    [enc setBuffer:w.sc offset:0 atIndex:2];
+    [enc setBytes:&gp length:sizeof(gp) atIndex:4];
+    for (unsigned r = 0; r < m; ++r) {
+        mg_o_dispatch(pso, 1u);
+        [enc setBuffer:x offset:r * 2ull * w.K atIndex:0];
+        [enc setBuffer:p->d_sub_out offset:r * 2ull * w.N atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((w.N + 7u) / 8u, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+static void rms(Impl* p, Encoder enc, unsigned m, unsigned d, float eps, Buffer src, Buffer weight) {
+    ink::MgRmsNormParams rp{m, d, eps, 1u, 1u};
+    [enc setComputePipelineState:p->p_rms];
+    [enc setBuffer:src offset:0 atIndex:0];
+    [enc setBuffer:weight offset:0 atIndex:1];
+    [enc setBuffer:p->d_norm offset:0 atIndex:2];
+    [enc setBytes:&rp length:sizeof(rp) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(m, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static void isolate(Model& model, Impl* p, const Input& in, unsigned l, const Layer& frozen,
+                    Trial& trial, bool capture) {
+    const auto& cfg = model.cfg;
+    const auto& lw = p->layers[l];
+    const auto& w = lw.o_proj;
+    const unsigned m = in.m, d = w.N;
+    const auto method = trial.method;
+    const auto stock = p->int4_psos.p_linear_sg8;
+    if (method == Method::FP32) p->int4_psos.p_linear_sg8 = fp32;
+    if (method == Method::Multi) p->linear_multi_m_max = 8;
+    if (method == Method::OneSplit) p->sg8_mode = 1;
+    p->splitk_norm_fusion_enabled = method == Method::FuseReduce;
+
+    Route dispatch;
+    projection = &dispatch;
+    Impl::DeferredSplitK def{};
+    const double us = submit(p, [&](Encoder enc) {
+        copy(enc, frozen.stages[Skip].data, p->d_hidden, m * d);
+        auto x = frozen.stages[Attn].data;
+        if (method == Method::Serial) serial_o(p, enc, w, x, m);
+        else p->encode_linear(enc, m, x, w, p->d_sub_out, Impl::LinearCaller::TargetOProj,
+                              lw.o_proj_bf16, &def);
+        if (method == Method::RoundAdd) {
+            // Intentionally round the normalized branch to BF16 before the add.
+            // Only consume the residual write from the existing add kernel.
+            // Its uncentered norm is discarded. Recompute from the saved BF16.
+            rms(p, enc, m, d, cfg.post_norm_eps, p->d_sub_out, lw.post_attention_layernorm);
+            ink::Df2RmsParams rp{m, d, cfg.rms_norm_eps};
+            [enc setComputePipelineState:add_bf16];
+            [enc setBuffer:p->d_norm offset:0 atIndex:0];
+            [enc setBuffer:p->d_hidden offset:0 atIndex:1];
+            [enc setBuffer:lw.pre_feedforward_layernorm offset:0 atIndex:2];
+            [enc setBuffer:p->d_mlp_act offset:0 atIndex:3];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(m, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else {
+            p->encode_post_norm_epilogue(enc, cfg, m, d, def, lw.post_attention_layernorm,
+                                         method != Method::Separate, 1u, lw.pre_feedforward_layernorm,
+                                         false, 0u);
+        }
+        if (method == Method::Separate || method == Method::RoundAdd)
+            rms(p, enc, m, d, cfg.rms_norm_eps, p->d_hidden, lw.pre_feedforward_layernorm);
+    });
+    projection = nullptr;
+    p->splitk_norm_fusion_enabled = false;
+    p->int4_psos.p_linear_sg8 = stock;
+    p->linear_multi_m_max = 3;
+    p->sg8_mode = -1;
+    require(dispatch.calls == (method == Method::Serial ? m : 1), "missing isolated dispatch");
+    require(def.deferred == (method == Method::FuseReduce), "unexpected split reduction route");
+    if (method == Method::FP32) require(dispatch.pso == fp32, "FP32 substitute inactive");
+    if (method == Method::Multi) require(m <= 8 && dispatch.pso == p->int4_psos.p_gemvm[m], "Multi-M inactive");
+    if (method == Method::OneSplit) require(dispatch.pso == stock && dispatch.splits == 1, "split override inactive");
+    if (capture) {
+        auto& out = trial.outputs;
+        out.o = dispatch;
+        trial.deferred = def.deferred;
+        allocate(p, out, m, w.K, d, false);
+        // Fused reduction does not materialize O. Never read stale d_sub_out.
+        submit(p, [&](Encoder enc) {
+            for (unsigned i = def.deferred ? Post : O; i < Count; ++i) {
+                auto& s = out.stages[i];
+                copy(enc, i == O ? p->d_sub_out : i == Post ? p->d_hidden : p->d_norm, s.data, m*d);
+                s.rows = m;
+            }
+        });
+    } else {
+        const auto& r = trial.outputs.o;
+        require(dispatch.pso == r.pso && dispatch.splits == r.splits, "dispatch changed between samples");
+        trial.timings.push_back(us);
+    }
+}
+
+static std::vector<Trial> run_trials(Model& model, Impl* p, const Input& in, unsigned l,
+                                     const Layer& frozen, const Route& stock, unsigned samples) {
+    std::vector<Trial> trials{
+        {Method::Serial, "serial"}, {Method::Stock, "stock"},
+        {Method::Separate, "separate_norm"}, {Method::RoundAdd, "separate_add_bf16"}
+    };
+    if (stock.splits > 1 && p->p_splitk_post_pre)
+        trials.emplace_back(Method::FuseReduce, "fused_reduce");
+    if (in.m >= 4 && in.m <= 8) {
+        require(stock.pso == p->int4_psos.p_linear_sg8, "expected stock SG8");
+        trials.emplace_back(Method::Multi, "multi");
+        if (stock.splits > 1) trials.emplace_back(Method::OneSplit, "sg8_one_split");
+        trials.emplace_back(Method::FP32, "sg8_fp32");
+    }
+    for (auto& t : trials) {
+        isolate(model, p, in, l, frozen, t, true);
+        const auto& r = t.outputs.o;
+        if (t.method != Method::Serial && t.method != Method::Multi &&
+            t.method != Method::OneSplit && t.method != Method::FP32)
+            require(r.pso == stock.pso && r.splits == stock.splits, "isolated O differs from bound full pipeline");
+        if (t.method == Method::FP32) require(r.splits == stock.splits, "FP32 split count changed");
+    }
+    for (unsigned i = 0; i < samples; ++i) {
+        for (size_t j = 0, n = trials.size(); j < n; ++j) {
+            size_t k = (i/2 + (i%2 ? n-1-j : j)) % n;
+            isolate(model, p, in, l, frozen, trials[k], false);
+        }
+    }
+    return trials;
+}
+
+struct Stats {
+    unsigned changed = 0, bad_ref = 0, bad_test = 0;
+    double peak = 0, l2 = 0, ref_l2 = 0;
+    double error() const { return ref_l2 == 0 ? l2 : l2 / ref_l2; }
+};
+
+static float value(float x) { return x; }
+static float value(uint16_t x) { return ink::mg_bf16_bits_to_f32(x); }
+
+template<class T>
+static Stats compare(const T* a, const T* b, unsigned count) {
+    Stats s;
+    for (unsigned i = 0; i < count; ++i) {
+        double x = value(a[i]), y = value(b[i]);
+        s.changed += std::memcmp(a+i, b+i, sizeof(T)) != 0;
+        s.bad_ref += !std::isfinite(x);
+        s.bad_test += !std::isfinite(y);
+        if (!std::isfinite(x) || !std::isfinite(y)) continue;
+        double d = x-y;
+        s.peak = std::max(s.peak, std::abs(d));
+        s.l2 += d*d;
+        s.ref_l2 += x*x;
+    }
+    s.l2 = std::sqrt(s.l2);
+    s.ref_l2 = std::sqrt(s.ref_l2);
+    if (s.bad_ref || s.bad_test) s.l2 = s.ref_l2 = s.peak = NAN;
+    return s;
+}
+
+struct Top {
+    unsigned arg = 0;
+    double first = -INFINITY, second = -INFINITY;
+    double gap() const { return first-second; }
+};
+
+static Top top_two(const float* x, unsigned count) {
+    Top t;
+    for (unsigned i = 0; i < count; ++i) {
+        if (x[i] > t.first) {
+            t.second = t.first;
+            t.first = x[i];
+            t.arg = i;
+        } else if (x[i] > t.second) {
+            t.second = x[i];
+        }
+    }
+    return t;
+}
+
+static void header() {
+    std::cout << std::setprecision(10)
+        << "m,start,selected,row,is_selected,input_pos,prediction_pos,generated_1,layer,stage,reference,variant,"
+           "attention,kv_splits,o_pso,o_splits,o_calls,o_weight,o_accumulator,epilogue,lm_pso,"
+           "elements,changed,first_changed,max_abs,abs_l2,ref_l2,l2_error,l2_mode,nonfinite_ref,nonfinite_test,"
+           "gpu_us,samples,top1_ref,top2_ref,gap_ref,top1_test,top2_test,gap_test,flip,first_flip\n";
+}
+
+static void prefix(const Input& in, unsigned row, int l, const char* stage,
+                   const char* reference, const char* variant) {
+    const unsigned pos = in.pos + row;
+    std::cout << in.m << ',' << in.pos << ',' << in.selected << ',' << row << ',' << (row == in.selected)
+              << ',' << pos << ',' << pos+1 << ',' << pos+2-in.prompt << ',' << l << ',' << stage
+              << ',' << reference << ',' << variant << ',';
+}
+
+static void emit(const Stats& s, unsigned n, bool& changed, double us, unsigned samples) {
+    bool invalid = s.bad_ref || s.bad_test;
+    failed |= invalid;
+    std::cout << n << ',' << s.changed << ',' << (s.changed && !changed) << ',' << s.peak << ',' << s.l2
+              << ',' << s.ref_l2 << ',' << s.error() << ','
+              << (invalid ? "invalid" : s.ref_l2 == 0 ? "absolute" : "relative")
+              << ',' << s.bad_ref << ',' << s.bad_test << ',' << us << ',' << samples;
+    changed |= s.changed != 0;
+}
+
+static void logits(Impl* p, const Input& in, const Frame& ref, const Frame& test, unsigned v,
+                   const char* reference, const char* variant) {
+    bool changed = false, flipped = false;
+    for (unsigned i = 0; i < in.m; ++i) {
+        const float* x = &ref.logits[size_t(i)*v];
+        const float* y = &test.logits[size_t(i)*v];
+        auto s = compare(x, y, v);
+        prefix(in, i, -1, "logits", reference, variant);
+        std::cout << ",,,,,,,," << lm_name(p, test.lm, in.m) << ',';
+        emit(s, v, changed, test.gpu_us, 1);
+        if (s.bad_ref || s.bad_test) {
+            std::cout << ",,,,,,,,\n";
+            continue;
+        }
+        auto a = top_two(x, v), b = top_two(y, v);
+        bool flip = a.arg != b.arg;
+        std::cout << ',' << a.first << ',' << a.second << ',' << a.gap()
+                  << ',' << b.first << ',' << b.second << ',' << b.gap()
+                  << ',' << flip << ',' << (flip && !flipped) << '\n';
+        flipped |= flip;
+    }
+}
+
+static void stages(Impl* p, const Input& in, unsigned l, const Layer& ref, const Layer& test,
+                   const char* reference, const char* variant, const char* epilogue, unsigned start,
+                   double us, unsigned samples, const Frame* full = nullptr, bool exact = false) {
+    const auto& bank = p->int4_psos;
+    bool bf16 = test.o.pso == bank.p_linear_sg8 || test.o.pso == bank.p_linear_v2_sg16;
+    for (unsigned i = start; i < Count; ++i) {
+        bool changed = false;
+        const auto& x = ref.stages[i];
+        const auto& y = test.stages[i];
+        require(x.cols == y.cols && x.rows == in.m && y.rows == in.m, "inconsistent replay dimensions");
+        for (unsigned r = 0; r < in.m; ++r) {
+            auto s = compare(x.row(r), y.row(r), x.cols);
+            prefix(in, r, l, names[i], reference, variant);
+            if (full) std::cout << test.attn.at(r).kernel << ',' << test.attn.at(r).splits;
+            else std::cout << ',';
+            std::cout << ',' << o_name(p, test.o, in.m) << ',' << test.o.splits << ',' << test.o.calls
+                      << ',' << (bf16 ? "bf16" : "fp32") << ",fp32," << epilogue << ','
+                      << (full ? lm_name(p, full->lm, in.m) : "") << ',';
+            emit(s, x.cols, changed, us, samples);
+            std::cout << ",,,,,,,,\n";
+            if (exact && s.changed) failed = true;
+        }
+    }
+}
+
+static const char* epilogue(Method method) {
+    switch (method) {
+        case Method::Separate: return "post_res+rms";
+        case Method::RoundAdd: return "rms+add_bf16+rms";
+        case Method::FuseReduce: return "splitk_post_pre";
+        default: return "post_pre";
+    }
+}
+
+static void replay(const char* path, const char* lib, std::string_view layers, unsigned samples, bool full_fp32) {
+    require(samples >= 1 && samples <= 1000, "samples must be 1..1000");
+    Model model;
+    model.load(path, 65536, 2048, 1);
+    auto* p = ink::MgTestAccess::impl(model);
+    Input in{};
+    load_input(in, model, layers);
+    require(!full_fp32 || (in.m >= 4 && in.m <= 8), "FP32 O is available only for SG8 M=4..8");
+    const unsigned v = model.cfg.vocab_size;
+    require(p->opt_profile_effective == ink::MgOptProfile::M3Ultra &&
+            p->prepack_eff == ink::MgPrepackMode::Off && p->linear_multi_m_max == 3 &&
+            p->sg8_mode == -1 && p->verify_v2_min_m == 9 && !p->attn_t1_gqa_enabled &&
+            !p->splitk_norm_fusion_enabled && p->lm_head.is_int4 && v >= 2 &&
+            p->d_logits_f32.length >= size_t(in.m)*v*sizeof(float),
+            "requires stock INT4 m3_ultra profile with materialized logits and no prepack");
+    require(in.m != 16 || p->attn_split_kv_mode != ink::kMgDecodeSplits,
+            "decode-aligned replay is unsupported at M=16");
+    for (auto l : in.layers) {
+        const auto& w = p->layers[l].o_proj;
+        require(w.is_int4 && w.K == 4096 && w.N == 6656 && w.fp4 && w.sc &&
+                p->d_mlp_act.length >= 2ull * w.N * in.m, "expected packed INT4 O [6656,4096]");
+    }
+    if (in.m == 16) require(p->int4_psos.p_linear_v2_sg16 && p->int4_psos.p_lm_v2_sg16,
+                            "required M=16 SG16 PSO unavailable");
+    copy_bf16 = p->p_copy_bf16;
+    add_bf16 = p->make_pso("mg_df2_add_rmsnorm");
+    if (in.m >= 4 && in.m <= 8) fp32 = mg_wave16_pso(p, lib, "mg_w17_linear_fp32");
+
+    auto serial = run_full(model, p, in, 1);
+    auto wide = run_full(model, p, in, in.m);
+    std::optional<Frame> alt;
+    if (full_fp32) alt.emplace(run_full(model, p, in, in.m, true));
+    header();
+    logits(p, in, serial, wide, v, "full_t1", "full_stock");
+    if (alt) {
+        logits(p, in, serial, *alt, v, "full_t1", "full_fp32_o");
+        logits(p, in, wide, *alt, v, "full_stock", "full_fp32_o");
+    }
+    for (auto l : in.layers) @autoreleasepool {
+        auto& frozen = serial.layers[l];
+        auto& observed = wide.layers[l];
+        stages(p, in, l, frozen, frozen, "full_t1", "full_t1", "post_pre", Attn, serial.gpu_us, 1, &serial);
+        stages(p, in, l, frozen, observed, "full_t1", "full_stock", "post_pre", Attn, wide.gpu_us, 1, &wide);
+        if (alt) {
+            auto& other = alt->layers[l];
+            require(other.o.splits == observed.o.splits && other.o.pso == fp32, "invalid FP32 comparison");
+            stages(p, in, l, frozen, other, "full_t1", "full_fp32_o", "post_pre", Attn, alt->gpu_us, 1, &*alt);
+            stages(p, in, l, observed, other, "full_stock", "full_fp32_o", "post_pre", Attn, alt->gpu_us, 1, &*alt);
+        }
+        auto trials = run_trials(model, p, in, l, frozen, observed.o, samples);
+        const auto& stock = trials.at(1).outputs;
+        for (auto& t : trials) {
+            unsigned first = t.deferred ? Post : O;
+            stages(p, in, l, frozen, t.outputs, "full_t1", t.name, epilogue(t.method), first,
+                   t.median(), samples, nullptr, t.method == Method::Serial);
+            if (t.method != Method::Stock && t.method != Method::Serial)
+                stages(p, in, l, stock, t.outputs, "stock", t.name, epilogue(t.method), first,
+                       t.median(), samples);
+        }
+        std::cout.flush();
+    }
+    require(!failed, "nonfinite values or serial replay failed to reproduce captured tensors");
+}
+
+static void self_test() {
+    const float a[] = {0, 0}, b[] = {-0.0f, 3}, c[] = {4, 3}, d[] = {NAN, INFINITY};
+    auto z = compare(a, b, 2), f = compare(c, b, 2), bad = compare(c, d, 2);
+    require(z.changed == 2 && z.ref_l2 == 0 && z.error() == 3 && z.peak == 3, "zero-reference L2");
+    require(f.changed == 1 && f.error() == 0.8 && f.ref_l2 == 5, "relative L2");
+    require(bad.bad_test == 2 && !bad.bad_ref && std::isnan(bad.error()), "nonfinite accounting");
+    require(top_two(a, 2).arg == 0 && top_two(c, 2).gap() == 1 && top_two(b, 2).arg == 1, "top-two ranking");
+    const uint16_t x[] = {0x3f80, 0x4000}, y[] = {0x4000, 0x4000};
+    auto s = compare(x, y, 2);
+    require(s.changed == 1 && s.peak == 1 && s.ref_l2 == std::sqrt(5.), "BF16 conversion");
+    std::cout << "Wave 17 CPU metric checks passed\n";
+}
+
+int main(int argc, char** argv) {
+    try {
+        if (argc == 2 && std::string_view(argv[1]) == "--self-test") {
+            self_test();
+            return 0;
+        }
+        bool full_fp32 = argc > 1 && std::string_view(argv[argc-1]) == "--full-fp32-o";
+        if (full_fp32) --argc;
+        require(argc == 4 || argc == 5,
+                "usage: mg_wave17_o MODEL FP32.metallib LAYER[,LAYER...]|all [SAMPLES] [--full-fp32-o] < replay");
+        @autoreleasepool {
+            replay(argv[1], argv[2], argv[3], argc == 5 ? number(argv[4]) : 3, full_fp32);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

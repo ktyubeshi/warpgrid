@@ -2576,6 +2576,9 @@ struct MuseGlimmerModel::Impl {
         if (M == 1u) {
             record_pso_dispatch(l_gemv1, caller);
             if (trace_dispatch) record_linear_trace(caller, LinearPath::Gemv1, M);
+#ifdef WARPGRID_MG_O_REPLAY
+            if (caller == LinearCaller::TargetOProj) mg_o_dispatch(l_gemv1, 1u);
+#endif
             [enc setComputePipelineState:l_gemv1];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
@@ -2600,6 +2603,9 @@ struct MuseGlimmerModel::Impl {
             }
             record_pso_dispatch(l_gemvm, caller);
             if (trace_dispatch) record_linear_trace(caller, LinearPath::MultiM, M);
+#ifdef WARPGRID_MG_O_REPLAY
+            if (caller == LinearCaller::TargetOProj) mg_o_dispatch(l_gemvm, 1u);
+#endif
             [enc setComputePipelineState:l_gemvm];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:W.fp4 offset:0 atIndex:1];
@@ -2645,6 +2651,9 @@ struct MuseGlimmerModel::Impl {
                 record_linear_trace(caller, lp, M);
             }
             MgSg8LinearParams sp{M, W.N, W.K, W.gscale, splits, st};
+#ifdef WARPGRID_MG_O_REPLAY
+            if (caller == LinearCaller::TargetOProj) mg_o_dispatch(pso, splits);
+#endif
             [enc setComputePipelineState:pso];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:w_buf offset:0 atIndex:1];
@@ -2695,6 +2704,9 @@ struct MuseGlimmerModel::Impl {
                 record_linear_trace(caller, splits > 1u ? LinearPath::Sg8SplitK : LinearPath::Sg8, M);
             }
             MgSg8LinearParams sp{M, W.N, W.K, W.gscale, splits, st};
+#ifdef WARPGRID_MG_O_REPLAY
+            if (caller == LinearCaller::TargetOProj) mg_o_dispatch((use_pk ? pk_pso : l_linear_sg8), splits);
+#endif
             [enc setComputePipelineState:(use_pk ? pk_pso : l_linear_sg8)];
             [enc setBuffer:A offset:0 atIndex:0];
             [enc setBuffer:w_buf offset:0 atIndex:1];
@@ -3426,6 +3438,9 @@ struct MuseGlimmerModel::Impl {
             record_pso_dispatch(l_lm_bn64_sg8, LinearCaller::Other);
             if (trace_dispatch) lm_head_bn64_sg8_calls++;
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
+#ifdef WARPGRID_MG_O_REPLAY
+            mg_o_lm(l_lm_bn64_sg8);
+#endif
             [enc setComputePipelineState:l_lm_bn64_sg8];
             [enc setBuffer:x_buf offset:0 atIndex:0];
             [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
@@ -3449,6 +3464,9 @@ struct MuseGlimmerModel::Impl {
                     else lm_head_v2_sg8_calls++;
                 }
                 MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
+#ifdef WARPGRID_MG_O_REPLAY
+                mg_o_lm(pso);
+#endif
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:x_buf offset:0 atIndex:0];
                 [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
@@ -3465,6 +3483,9 @@ struct MuseGlimmerModel::Impl {
             record_pso_dispatch(l_lm_sg8, LinearCaller::Other);
             if (trace_dispatch) lm_head_sg8_calls++;
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
+#ifdef WARPGRID_MG_O_REPLAY
+            mg_o_lm(l_lm_sg8);
+#endif
             [enc setComputePipelineState:l_lm_sg8];
             [enc setBuffer:x_buf offset:0 atIndex:0];
             [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
@@ -3478,6 +3499,9 @@ struct MuseGlimmerModel::Impl {
         if (n_logits > multi_m_lim && n_logits >= 4u) {
             record_pso_dispatch(l_lm_mpp32, LinearCaller::Other);
             MgLmHeadParams lp{n_logits, V, D, lm_head.gscale, om, sc};
+#ifdef WARPGRID_MG_O_REPLAY
+            mg_o_lm(l_lm_mpp32);
+#endif
             [enc setComputePipelineState:l_lm_mpp32];
             [enc setBuffer:x_buf offset:0 atIndex:0];
             [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
@@ -3500,6 +3524,9 @@ struct MuseGlimmerModel::Impl {
                 ++light_int4_three_row_lm_calls;
             }
             MgLmHeadParams lp{bm, V, D, lm_head.gscale, om, sc};
+#ifdef WARPGRID_MG_O_REPLAY
+            mg_o_lm(lm_pso);
+#endif
             [enc setComputePipelineState:lm_pso];
             [enc setBuffer:x_buf offset:(size_t)off * (size_t)D * 2u atIndex:0];
             [enc setBuffer:lm_head.fp4 offset:0 atIndex:1];
@@ -3726,6 +3753,9 @@ struct MuseGlimmerModel::Impl {
             ? *precomputed_plan
             : make_attn_plan(lw, cfg, T, start_pos, Hq, Hkv, HD, 0);
         const uint32_t splits = plan.splits_actual;
+#ifdef WARPGRID_MG_O_REPLAY
+        mg_o_attention(T, mg_attn_kernel_name(plan.kernel), plan.splits_actual);
+#endif
         record_attn_plan_trace(plan);
         if (splits > 1u && plan.uses_reduce) {
             MgAttnSplitKvParams spkp{
@@ -3798,6 +3828,9 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&qkp length:sizeof(qkp) atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
+#ifdef WARPGRID_MG_O_REPLAY
+            mg_o_attention(T, mg_attn_kernel_name(plan.kernel), plan.splits_actual);
+#endif
             record_attn_plan_trace(plan);
             const uint32_t mt = use_devq ? 64u : 32u;
             const uint32_t bt = mt / G;
@@ -3844,6 +3877,9 @@ struct MuseGlimmerModel::Impl {
         [enc dispatchThreadgroups:MTLSizeMake(Hq + Hkv, T, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         if (plan.kernel == MgAttnKernel::LegacyPrefill) {
+#ifdef WARPGRID_MG_O_REPLAY
+            mg_o_attention(T, mg_attn_kernel_name(plan.kernel), plan.splits_actual);
+#endif
             record_attn_plan_trace(plan);
             MgAttnParams attnp{
                 T, start_pos, Hq, Hkv, HD, lw.kv_cap, sw, slot_id, lw.slot_stride
@@ -4842,9 +4878,16 @@ struct MuseGlimmerModel::Impl {
                     encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
 #ifdef WARPGRID_MG_PARITY_PROBE
                     parity_capture(enc, l, "attention", d_attn_out, Qdim);
+#ifdef WARPGRID_MG_O_REPLAY
+                    parity_capture(enc, l, "residual_in", d_hidden, D);
+#endif
 #endif
                     DeferredSplitK def_o;
                     encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o);
+#ifdef WARPGRID_MG_O_REPLAY
+                    if (def_o.deferred) throw std::runtime_error("O observation requires materialized BF16");
+                    parity_capture(enc, l, "o", d_sub_out, D);
+#endif
                     encode_post_norm_epilogue(enc, cfg, T, D, def_o,
                                               lw.post_attention_layernorm, true, 1u,
                                               lw.pre_feedforward_layernorm, false, 0u);

@@ -114,6 +114,9 @@ tools/mg_projection_fp32.metallib: src/models/muse_glimmer/metal/kernels.metal
 tools/mg_projection: tools/mg_projection.mm tools/mg_wave16_pso.hpp src/models/muse_glimmer/metal/model.mm $(COMMON_HDRS) $(METAL_EMBED_HDR) tools/mg_projection_fp32.metallib
 	$(CXX) $(OBJCXXFLAGS) $< -o $@ $(LDFLAGS)
 
+tools/mg_wave17_o: tools/mg_wave17_o.mm tools/mg_wave16_pso.hpp src/models/muse_glimmer/metal/model.mm $(COMMON_HDRS) $(METAL_EMBED_HDR) tools/mg_projection_fp32.metallib
+	$(CXX) $(OBJCXXFLAGS) $< -o $@ $(LDFLAGS)
+
 tools/mg_wave16: tools/mg_wave16.mm tools/mg_wave16_pso.hpp src/models/muse_glimmer/metal/model.mm $(COMMON_HDRS) $(METAL_EMBED_HDR) tools/mg_wave16_RESIDUAL.metallib tools/mg_wave16_FP32.metallib
 	$(CXX) $(OBJCXXFLAGS) $< -o $@ $(LDFLAGS)
 endif
@@ -136,7 +139,7 @@ test: tests/test_host tests/test_mg_cache_probe tests/test_metal_kernels tools/m
 	./tests/test_metal_kernels
 
 clean:
-	rm -rf $(TARGET) tests/test_mg_cache_probe tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
+	rm -rf $(TARGET) tests/test_mg_cache_probe tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_wave17_o tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else
 HAS_NVCC := $(shell command -v nvcc >/dev/null 2>&1 || test -x /usr/local/cuda/bin/nvcc && echo 1 || echo 0)
