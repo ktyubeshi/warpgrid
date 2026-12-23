@@ -111,6 +111,25 @@ class Oracle(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 cache.options(base + bad)
 
+    def test_exact_replay_then_tile_edit(self):
+        base = ["--model", ".", "--binary", "./probe", "--out", "unused", "--inplace-reuse", "exact+tiled"]
+        self.assertEqual(cache.options(base).inplace_reuse, "exact+tiled")
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cache.options(base + ["--split-cold"])
+        geo = cache.Geometry(2048, 10240, 2048, 10240, 2048, tiled=True, exact=True)
+        seed, turn = trial("wrap-after")
+        prior = dict(diagnostic(None, seed, 0), logits={"sha256": "a"*64})
+        repeat = dict(diagnostic(seed, seed, len(seed.ids)), logits=prior["logits"], prefill_rows=[])
+        cache.verify(repeat, seed, (seed, prior), geo)
+        self.assertEqual(repeat["tile_rows_reused"], 0)
+        edit = dict(diagnostic(seed, turn, 9728), logits={"sha256": "b"*64})
+        cache.verify(edit, turn, (seed, repeat), geo)
+        self.assertEqual(edit["tile_rows_reused"], 1536)
+        stale = dict(diagnostic(turn, turn, len(turn.ids)), logits=prior["logits"], prefill_rows=[])
+        with self.assertRaisesRegex(ValueError, "same prompt logits"):
+            cache.verify(stale, turn, (turn, edit), geo)
+        cache.verify(dict(stale, logits=edit["logits"]), turn, (turn, edit), geo)
+
     def test_aligned_reuse_excludes_partial_and_generated_rows(self):
         seed, turn = trial("wrap-after")
         geo = cache.Geometry(GEO.window, GEO.ring, GEO.df2_window, GEO.df2_ring, 2048)

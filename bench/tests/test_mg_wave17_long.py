@@ -56,10 +56,29 @@ class LongContext(unittest.TestCase):
 
     def test_limits(self):
         for pair in (["--tokens", "0"], ["--draft-k", "16"], ["--length", "4095"],
+                     ["--inplace-reuse", "exact+tiled", "--max-chunk", "512"],
                      ["--length", "1048449", "--max-seq-len", "1048576"],
                      ["--max-seq-len", "1048577"], ["--max-chunk", "0"]):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 long.options(["--model", "m", "--out", "p"] + pair)
+
+    def test_combined_late_edit(self):
+        a = long.cache.Geometry(2048, 10240, 2048, 10240, 2048, exact=True)
+        b = long.cache.Geometry(2048, 10240, 2048, 10240, 2048, tiled=True, exact=True)
+        self.assertEqual(long.expected_edit_hit(131072, 131022, a), 129024)
+        self.assertEqual(long.expected_edit_hit(131072, 131022, b), 130560)
+        self.assertEqual(long.expected_edit_hit(1048448, 1048398, a), 1046528)
+        self.assertEqual(long.expected_edit_hit(1048448, 1048398, b), 1047936)
+        self.assertEqual(long.expected_edit_hit(4097, 4096, b), 4096)
+        self.assertEqual(long.expected_edit_hit(4097, 4091, b), 3584)
+        self.assertEqual(long.expected_edit_hit(4609, 4444, b), 4224)
+        self.assertEqual(long.expected_edit_hit(4608, 4444, b), 4096)
+        first, edit, *_ = long.make_case(encode, 4096, 128, 1760)
+        pos = long.cache.common(first.ids, edit.ids)
+        self.assertEqual(list(long.request_sequence(first, edit, pos, b)),
+                         [("cold", first, 0), ("repeat", first, 4096),
+                          ("edit", edit, 3584), ("edit_repeat", edit, 4096)])
+        self.assertEqual(list(long.request_sequence(first, edit, pos, a))[-1], ("edit", edit, 2048))
 
     def test_ordered(self):
         expect = ["13245", "32891", "13459"]
@@ -107,12 +126,12 @@ class LongContext(unittest.TestCase):
 
     def test_verify_near_limit(self):
         def run(*, budget=128, k=7, end="eos", req=1, invalid=0, count=7, dirty=False,
-                slot=0, extra="", draft=True, emit=True, hwm=0):
+                slot=0, extra="", draft=True, emit=True, hwm=0, mode="exact", effective=None):
             opts = long.options(["--model", "m", "--out", "p", "--max-seq-len", "1048576",
-                                 "--length", "1048448", "--tokens", str(budget)]
+                                 "--length", "1048448", "--tokens", str(budget), "--inplace-reuse", mode]
                                 + (["--dflash2", "a"] if draft else []))
             obs = long.Progress(opts)
-            lines = ["[mg-startup] inplace_reuse=exact requested=exact"]
+            lines = [f"[mg-startup] inplace_reuse={effective or mode} requested={mode}"]
             if draft:
                 lines += ["[warpgrid] MuseGlimmer DFlash2 loaded: draft_k=7",
                           "[mg-width] requested=7 selected=7 configured=7 limit=none block=16 scratch_rows=16 source=df2"]
@@ -133,6 +152,9 @@ class LongContext(unittest.TestCase):
                                                 drafted=count if emit else 0), opts, 202048)
 
         self.assertEqual(run()["widths"], {"7": 1})
+        self.assertEqual(run(mode="exact+tiled")["widths"], {"7": 1})
+        with self.assertRaisesRegex(ValueError, "missing exact replay"):
+            run(mode="exact+tiled", effective="exact")
         self.assertEqual(run(budget=9)["steps"], 1)  # EOS on the last allowed ID.
         self.assertEqual(run(budget=9, end="length")["steps"], 1)
         self.assertEqual(run(budget=5, k=3, count=3, end="length")["widths"], {"3": 1})

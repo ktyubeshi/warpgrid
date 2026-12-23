@@ -197,7 +197,8 @@ class Progress:
                 (row["finish"] == "length" and n != args.tokens) or
                 not math.isfinite(row["total_ms"]) or not 0 < row["ttft_ms"] <= row["total_ms"]):
             raise ValueError("inconsistent request limits or engine timing")
-        if (self.startup != ["[mg-startup] inplace_reuse=exact requested=exact"] or
+        mode = args.inplace_reuse
+        if (self.startup != [f"[mg-startup] inplace_reuse={mode} requested={mode}"] or
                 len(self.ranges) != i or
                 self.ranges[-1] != f"[mg-id-range] req={i} count={n} vocab={vocab} invalid=0"):
             raise ValueError("missing exact replay or valid ID range evidence")
@@ -263,7 +264,7 @@ def layout(args):
         raise ValueError("incompatible vocabulary")
     ring = 2048 + cache.SLACK
     return vocab, cache.Geometry(2048, ring, 2048 if args.dflash2 else 0, ring if args.dflash2 else 0,
-                                 args.max_chunk, exact=True)
+                                 args.max_chunk, tiled=args.inplace_reuse == "exact+tiled", exact=True)
 
 
 def options(argv=None):
@@ -284,19 +285,43 @@ def options(argv=None):
     p.add_argument("--plan", action="store_true")
     p.add_argument("--edited-first", action="store_true",
                    help="cold-start with the edited value to cross-check the other process")
+    p.add_argument("--inplace-reuse", choices=("exact", "exact+tiled"), default="exact")
     p.add_argument("--out", type=Path, required=True)
-    p.set_defaults(smoke=False, split_cold=False, numeric_logits=True, inplace_reuse="exact")
+    p.set_defaults(smoke=False, split_cold=False, numeric_logits=True)
     args = p.parse_args(argv)
     if not (4096 <= args.length and 1 <= args.tokens <= 2048 and
             args.length + args.tokens <= args.max_seq_len <= 1 << 20):
         p.error("use >=4096 input tokens and reserve 1..2048 output tokens inside the context")
     if args.timeout < 1 or not 1 <= args.draft_k <= 15:
         p.error("invalid timeout or K")
+    if args.inplace_reuse == "exact+tiled" and args.max_chunk != 2048:
+        p.error("tiled long-prompt edits require 2048-row chunks")
     args.binary = args.binary.resolve()
     args.model = args.model.resolve()
     if args.dflash2:
         args.dflash2 = args.dflash2.resolve()
     return args
+
+
+def expected_edit_hit(length, changed, geo):
+    # Both requests have the same length. Preserve at least 385 rows of
+    # the original call and never cross a chunk boundary on the first step.
+    start = changed // geo.aligned_chunk * geo.aligned_chunk
+    if not geo.tiled:
+        return start
+    stop = min(length, start + 2048)
+    return max(start, min(changed, stop - 385) // 128 * 128)
+
+
+def request_sequence(cold, edit, changed, geo):
+    n = len(cold.ids)
+    yield "cold", cold, 0
+    yield "repeat", cold, n
+    yield "edit", edit, expected_edit_hit(n, changed, geo)
+    if geo.tiled:
+        # The first ID from the previous replay must have been invalidated
+        # and replaced after finishing the partial final chunk.
+        yield "edit_repeat", edit, n
 
 
 def run(args, emit):
@@ -308,6 +333,7 @@ def run(args, emit):
     emit(phase="plan", length=args.length, context=args.max_seq_len, positions=positions,
          changed_at=changed, digest=cold.digest, edited_digest=edit.digest, layers_per_command=args.layers_per_command,
          seed=args.seed, chunk=args.max_chunk, max_tokens=args.tokens, edited_first=args.edited_first,
+         inplace_reuse=args.inplace_reuse, expected_edit_hit=expected_edit_hit(args.length, changed, geo),
          k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
          target_config_sha256=server.sha(args.model / "config.json"),
          draft_config_sha256=server.sha(args.dflash2 / "config.json") if args.dflash2 else None)
@@ -327,8 +353,8 @@ def run(args, emit):
             emit(phase="server", configured_k=cap, binary_sha256=server.sha(args.binary), kv_mib=rp["kv_total_mib"])
             rows = []
             steps, previous = 0, None
-            for i, turn in enumerate((cold, cold, edit), 1):
-                transport = Stream(numbers[:3] if i < 3 else numbers[:2]+numbers[3:])
+            for i, (phase, turn, expected) in enumerate(request_sequence(cold, edit, changed, geo), 1):
+                transport = Stream(numbers[:3] if turn is cold else numbers[:2]+numbers[3:])
                 totals = {}
                 row = cache.request(session, args, turn, i, steps, transport=transport, spec_counts=totals)
                 if row["logits"]["count"] != vocab:
@@ -338,14 +364,15 @@ def run(args, emit):
                 observer.commands.check(row)
                 widths = observer.verify_request(row, totals, args, vocab)
                 row.update(transport.stats, verification=widths, id_range_valid=True)
-                emit(phase=("cold", "repeat", "edit")[i-1], **row)
-                expected = (0, args.length, changed // args.max_chunk * args.max_chunk)[i-1]
+                emit(phase=phase, **row)
                 if row["cached"] != expected:
-                    raise ValueError("unexpected exact or aligned prefix hit")
+                    raise ValueError("unexpected prefix hit for selected reuse mode")
                 steps += row["spec_steps"]
                 previous = turn, row
                 rows.append(row)
         same = cache.compare_outputs(rows[0], rows[1])
+        if geo.tiled:
+            same.update({"edit_" + key: value for key, value in cache.compare_outputs(rows[2], rows[3]).items()})
         ok = all(x["ordered"] and x["visible_ms"] is not None for x in rows)
         exact = all(x["exact_format"] for x in rows)
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)

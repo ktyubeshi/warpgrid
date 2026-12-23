@@ -281,7 +281,7 @@ def launch(args, slots, fd, *, snapshots=None):
     env.update(WARPGRID_MG_PREFIX_SNAPS="off", WARPGRID_MG_OPT_PROFILE="m3_ultra")
     if not args.smoke:
         env["WARPGRID_MG_INPLACE_REUSE"] = getattr(args, "inplace_reuse", "lcp")
-    if args.split_cold or args.numeric_logits or getattr(args, "inplace_reuse", "") in ("tiled", "exact"):
+    if args.split_cold or args.numeric_logits or getattr(args, "inplace_reuse", "") in ("tiled", "exact", "exact+tiled"):
         env["WARPGRID_MG_PROBE_PREFILL_TRACE"] = "1"
     if getattr(args, "probe_cut", 0):
         env["WARPGRID_MG_PROBE_PREFILL_CUT"] = str(args.probe_cut)
@@ -344,7 +344,7 @@ def request(session, args, turn, number, steps, *, snapshot_parts=None, transpor
     rounds = state["speculative"]["steps"] - steps
     if spec_counts is not None:
         spec_counts.update(state["speculative"])
-    exact = getattr(args, "inplace_reuse", "") == "exact"
+    exact = getattr(args, "inplace_reuse", "") in ("exact", "exact+tiled")
     if (state["requests"]["total"] != number or status["req_id"] != f"req-{number}" or
             status["cancelled"] or status["error"] or status["finish_reason"] != finish or
             finish not in ("length", "stop") or not math.isfinite(ttft) or ttft < 0 or rounds < 0 or
@@ -367,7 +367,7 @@ def request(session, args, turn, number, steps, *, snapshot_parts=None, transpor
         if logits["finite"] != 1 or not 0 <= logits["argmax"] < logits["count"]:
             raise ValueError("nonfinite logits or invalid argmax")
         row.update(cache=cache, logits=logits, ids_sha256=ids["sha256"])
-        tiled = getattr(args, "inplace_reuse", "") == "tiled"
+        tiled = getattr(args, "inplace_reuse", "") in ("tiled", "exact+tiled")
         if snapshot_parts is not None:
             snapshot_parts.extend(diags["prefill"])
         elif exact or tiled or getattr(args, "split_cold", False) or getattr(args, "numeric_logits", False):
@@ -428,7 +428,7 @@ def verify(row, turn, previous, geo):
         if hit % geo.aligned_chunk:
             verify_tile(geo, row.get("slots", 1), plen, n, candidate, hit)
     if geo.tiled:
-        row["tile_rows_reused"] = hit % geo.aligned_chunk
+        row["tile_rows_reused"] = 0 if replay else hit % geo.aligned_chunk
     if "cache" not in row:
         # B has strict whole-slot matching only. Its verifier HWM and DF2
         # interval are not observable from /status, never certify a rewind.
@@ -650,7 +650,7 @@ def options(argv):
     p.add_argument("--cxx", default="c++")
     p.add_argument("--max-seq-len", type=int, default=65536)
     p.add_argument("--max-chunk", type=int, default=2048)
-    p.add_argument("--inplace-reuse", choices=("lcp", "aligned", "tiled", "exact"),
+    p.add_argument("--inplace-reuse", choices=("lcp", "aligned", "tiled", "exact", "exact+tiled"),
                    help="reuse complete chunks by default, or select compatible tiles, exact replay, or diagnostic lcp")
     p.add_argument("--repeat-length", type=int, help="tokenized input length for the repeat case")
     p.add_argument("--repeat-count", type=int, default=1, help="follow-up requests in the repeat case")
@@ -691,7 +691,7 @@ def options(argv):
         p.error("--strict-logits needs the probe")
     if args.smoke and args.inplace_reuse != "lcp":
         p.error("aligned, tiled and exact reuse need the probe")
-    if args.split_cold and args.inplace_reuse == "exact":
+    if args.split_cold and args.inplace_reuse in ("exact", "exact+tiled"):
         p.error("a complete prompt replay has no interior cut")
     if (not 1 <= args.draft_k <= 15 or not 1 <= args.max_chunk <= SLACK or
             min(args.tokens, args.timeout, args.max_seq_len) < 1):
@@ -714,7 +714,8 @@ def main(argv=None):
     geo = Geometry(window, ring, df2_window,
                    (max(2048, df2_window) + (0 if args.smoke else SLACK)) if df2_window else 0,
                    args.max_chunk if args.inplace_reuse != "lcp" else 0,
-                   tiled=args.inplace_reuse == "tiled", exact=args.inplace_reuse == "exact")
+                   tiled=args.inplace_reuse in ("tiled", "exact+tiled"),
+                   exact=args.inplace_reuse in ("exact", "exact+tiled"))
     tests = {}
     with tokenizer(args) as encode:
         for name in args.cases:

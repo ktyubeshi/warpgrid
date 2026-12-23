@@ -17502,9 +17502,11 @@ int main(int argc, char** argv) {
         EXPECT_EQ(mg_checked_prefill_hit(9728, true, [](int) { return true; }), 9728);
     });
 #if defined(WARPGRID_METAL) && !defined(_WIN32)
-    run_test("muse_glimmer_metal_greedy_replay_worker", []() {
+    static const auto check_replay_worker = [](const char* mode, bool tiles) {
         struct ReplayModel : cov::ScriptedModel {
             bool spec_ngram = false;
+            bool tile_support = false;
+            bool supports_tiled_prefill_reuse() const { return tile_support; }
             int32_t token = 0, sampled = 0;
             std::atomic<int> forwards{0}, commits{0}, flushes{0}, samples{0};
             std::atomic<int> decode_input{-1}, decode_pos{-1};
@@ -17545,6 +17547,7 @@ int main(int argc, char** argv) {
         ink::configure_tokenizer_from_gguf(fx.model->gguf, fx.model->family_info, *tok, true);
         tok->chat_template = ink::Tokenizer::ChatTemplate::MuseGlimmer;
         auto* m = new ReplayModel;
+        m->tile_support = tiles;
         m->cfg = fx.model->cfg;
         m->cfg.sliding_window_size = 2048;
         m->prefill_logits.resize((size_t)m->cfg.vocab_size);
@@ -17561,7 +17564,7 @@ int main(int argc, char** argv) {
         const char* previous = std::getenv(key);
         const bool had_value = previous != nullptr;
         const std::string saved = previous ? previous : "";
-        ::setenv(key, "exact", 1);
+        ::setenv(key, mode, 1);
         const int port = cov::start_server<ReplayModel>([&](int p) {
             return new ink::OpenAIServer<ReplayModel>(*m, *tok, "cov", p);
         });
@@ -17616,17 +17619,24 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(longer.size() > ids.size() && std::equal(ids.begin(), ids.end(), longer.begin()));
         run(json::dump(extended), 2048);
         run(body, 2048);
+        run(body, 4096);
+        const int edit_hit = tiles ? 3584 : 2048;
         auto edited = text;
         edited.back() = 'c';
-        run(cov::chat_body(edited, greedy), 2048);
-        run(body, 2048);
+        const auto edit_body = cov::chat_body(edited, greedy);
+        calls = m->forwards;
+        run(edit_body, edit_hit);
+        run(edit_body, 4096);
+        run(body, edit_hit);
+        run(body, 4096);
+        EXPECT_EQ(m->forwards.load(), calls + 2);
 
         // A sampled request must compute new logits and must not seed a replay.
         const auto sampled = cov::chat_body(text, R"("temperature":0.75,"top_k":1,"max_tokens":1)");
-        run(sampled, 2048);
+        run(sampled, edit_hit);
         EXPECT_EQ(finish, "stop");
         EXPECT_EQ(m->samples.load(), 1);
-        run(body, 2048);
+        run(body, edit_hit);
         EXPECT_EQ(finish, "length");
 
         // A replay has no forward call to drain a deferred assistant write.
@@ -17636,7 +17646,10 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(failed.body.find("scripted DF2 replay flush failure") != std::string::npos);
         EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 503);
         EXPECT_EQ(request(body).status, 503);
-    });
+    };
+    run_test("muse_glimmer_metal_greedy_replay_worker", []() { check_replay_worker("exact", false); });
+    run_test("muse_glimmer_metal_greedy_replay_worker_tiles", []() { check_replay_worker("exact+tiled", true); });
+    run_test("muse_glimmer_metal_greedy_replay_worker_fallback", []() { check_replay_worker("exact+tiled", false); });
 #endif
     run_test("muse_glimmer_metal_inplace_prefix_cache_contract", []() {
 #if defined(WARPGRID_METAL)

@@ -251,8 +251,9 @@ class OpenAIServer : public HttpServerBase {
         const bool mg_metal = tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer;
         const char* reuse_policy = mg_metal && use_inplace_cache
             ? std::getenv("WARPGRID_MG_INPLACE_REUSE") : nullptr;
-        const bool request_tiles = reuse_policy && std::strcmp(reuse_policy, "tiled") == 0;
-        const bool request_exact = reuse_policy && std::strcmp(reuse_policy, "exact") == 0;
+        const bool combined = reuse_policy && std::strcmp(reuse_policy, "exact+tiled") == 0;
+        const bool request_tiles = combined || (reuse_policy && std::strcmp(reuse_policy, "tiled") == 0);
+        const bool request_exact = combined || (reuse_policy && std::strcmp(reuse_policy, "exact") == 0);
         const bool replay_enabled = [&] {
             if constexpr (requires { model_.last_prefill_logits(); model_.spec_ngram;
                                      model_.flush_pending_dspark_commit(); })
@@ -265,10 +266,11 @@ class OpenAIServer : public HttpServerBase {
                 return request_tiles && model_.supports_tiled_prefill_reuse();
             return false;
         }();
-        if (request_tiles)
-            fprintf(stderr, "[mg-startup] inplace_reuse=%s requested=tiled\n", tiled_prefill ? "tiled" : "aligned");
-        if (request_exact)
-            fprintf(stderr, "[mg-startup] inplace_reuse=%s requested=exact\n", replay_enabled ? "exact" : "aligned");
+        if (request_tiles || request_exact) {
+            const char* effective = replay_enabled ? (tiled_prefill ? "exact+tiled" : "exact")
+                                                   : (tiled_prefill ? "tiled" : "aligned");
+            fprintf(stderr, "[mg-startup] inplace_reuse=%s requested=%s\n", effective, reuse_policy);
+        }
 #else
         constexpr bool mg_metal = false, align_prefill = false, tiled_prefill = false, replay_enabled = false;
 #endif
@@ -739,16 +741,14 @@ class OpenAIServer : public HttpServerBase {
                         req->slot_id = best_slot;
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
-                        if (tiled_prefill) {
-                            slot_chunk_end[best_slot] = inplace_hit - inplace_hit % kMgReuseChunk;
-                            slot_prompt_end[best_slot] = 0;
-                        } else if (align_prefill) {
-                            // A replay must not promote the previous final tile to a
-                            // reusable non-final one on the next, longer request.
-                            if (!replay_enabled || !inplace_hit || inplace_hit != (int)req_cview.size()) {
-                                slot_chunk_end[best_slot] = inplace_hit;
-                                if (replay_enabled) greedy_replay[best_slot].invalidate();
-                            }
+                        // Preserve both original boundaries across exact replays.
+                        // A full-sized final call cannot become a non-final one.
+                        const bool replay = replay_enabled && inplace_hit && inplace_hit == (int)req_cview.size();
+                        if (align_prefill && !replay) {
+                            slot_chunk_end[best_slot] = tiled_prefill
+                                ? inplace_hit - inplace_hit % kMgReuseChunk : inplace_hit;
+                            if (tiled_prefill) slot_prompt_end[best_slot] = 0;
+                            if (replay_enabled) greedy_replay[best_slot].invalidate();
                         }
                         if (inplace_hit > 0) {
                             slot_inplace_hwm[best_slot] = hwm;
@@ -1250,9 +1250,12 @@ class OpenAIServer : public HttpServerBase {
                     finish_active_at(idx);
                     continue;
                 }
+                const bool tile_complete = tiled_prefill && !replay && r->images.empty() && !encoder_only &&
+                    mg_tiled_complete_step(slot_chunk_end[r->slot_id], r->cached_tokens, p, n, plen);
                 if constexpr (requires { model_.last_prefill_logits(); model_.cfg.vocab_size; }) {
                     if (replay_enabled && !replay && last && !encoder_only && MgGreedyReplay::eligible(*r) &&
-                        p == slot_chunk_end[r->slot_id] && n > 0 && n <= model_.max_batch_tokens)
+                        (tiled_prefill ? tile_complete : p == slot_chunk_end[r->slot_id]) &&
+                        n > 0 && n <= model_.max_batch_tokens)
                         greedy_replay[r->slot_id].remember(plen, first_tok, model_.cfg.vocab_size);
                 }
 #ifdef WARPGRID_MG_SERVER_PARITY
@@ -1299,11 +1302,9 @@ class OpenAIServer : public HttpServerBase {
                 if (use_inplace_cache) {
                     const auto& cvec = r->cache_keys;
                     if (tiled_prefill) {
-                        auto& base = slot_chunk_end[r->slot_id];
-                        if (r->images.empty() && !encoder_only &&
-                            mg_tiled_complete_step(base, r->cached_tokens, p, n, plen)) {
+                        if (tile_complete) {
                             if (last) slot_prompt_end[r->slot_id] = plen;
-                            else base = p + n;
+                            else slot_chunk_end[r->slot_id] = p + n;
                         }
                     } else if (align_prefill && !last && n == model_.max_batch_tokens &&
                                p == slot_chunk_end[r->slot_id] && r->images.empty() && !encoder_only) {
