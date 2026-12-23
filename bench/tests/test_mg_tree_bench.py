@@ -68,6 +68,7 @@ def fixture(cmd, env, mutate=None):
             if actual:
                 split = mode == "split"
                 r.update(tree_nodes=size, tree_depth=7 if split else 1, tree_branches=0 if split else 1,
+                         tree_nonfirst=0 if split else 1,
                          kv_rows=n, accepted_edges=n-1, path_count=n)
                 if trace:
                     levels = [dict(ids=list(range(100+16*d, 116+16*d)), scores=[[0.]*16]*(16 if d else 1))
@@ -99,11 +100,10 @@ def fixture(cmd, env, mutate=None):
             trial["warmup_ms"] = float(arg("--bench-warmup"))
             for route in ("split", "cpu", "gpu"):
                 diag["tree_"+route+"_calls"] = sources.count(bench.SOURCES[route])
-        if mode == "gpu":
             trees = sources.count("tree_gpu")
             deferred = trees if walk else 0  # fixture ends with a chained tail
             diag.update(tree_device_walks=deferred, tree_deferred_commits=deferred,
-                        tree_scalar_merges=0, wait_count=1+len(sources)+trees-deferred)
+                        tree_scalar_merges=0, wait_count=1+len(sources)+trees-deferred+trial["scalar_fallbacks"])
             for row in trial_rows:
                 if walk and row["type"] == "tree_trace":
                     row.update(gpu_walk=True, assistant_deferred=True)
@@ -126,6 +126,9 @@ class TreeBench(unittest.TestCase):
                 self.assertNotIn("MTL_SHADER_VALIDATION", env)
                 self.assertNotIn("WARPGRID_TEST", env)
                 self.assertEqual("--dflash2" in cmd, "--draft-k" in cmd)
+                self.assertNotIn("--bench-trace-diag", cmd)
+                if bench.PREFIX+"EIGHT_ROW" in env:
+                    kwargs["stderr"].write("[mg-eight-row] requested=1 enabled=1 reason=ok\n")
                 if bench.PREFIX+"TREE_GPU_WALK" in env:
                     kwargs["stderr"].write("[mg-tree-gpu-walk] requested=1 enabled=1 reason=ok\n")
                 fixture(cmd, env, mutate)
@@ -293,6 +296,180 @@ class TreeBench(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(SystemExit):
                 self.run_mock(["--canonical-gqa", "--variants", "plain", "chain7", name],
                               lambda *_: self.fail("unexpected launch"))
+
+    def test_eight_row_scope(self):
+        key = bench.PREFIX+"EIGHT_ROW"
+        drafts = {"chain7", "chain7-split", "tree7-cpu", "tree7-gpu", "tree7-single"}
+        opts = ["--baseline-binary", sys.executable, "--default-off", "--variants", "plain", *sorted(drafts)]
+        seen = set()
+
+        def inspect(mode, flags, t, *unused):
+            name = t["variant"]
+            seen.add(name)
+            self.assertEqual(flags["env"].get(key), "1" if name in drafts else None)
+            if name in drafts:
+                self.assertEqual(flags["draft_k"], 7)
+                flags["eight_row"] = True
+
+        with patch.dict("os.environ", {key: "1"}):
+            result = self.run_mock([*opts, "--eight-row"], inspect)
+            self.assertEqual(seen, drafts | {"plain", "previous-plain", "previous-chain7"})
+            self.assertTrue(result["eight_row"] and result["candidate_consistent"])
+            self.assertIn("eight_row_vs_previous", result)
+            self.assertNotIn("off_vs_previous", result)
+            # Older startup records omit the field, even on current draft routes.
+            off = self.run_mock(opts, lambda mode, f, *_: self.assertNotIn(key, f["env"]))
+            self.assertNotIn("eight_row", off)
+            self.assertIn("off_vs_previous", off)
+
+    def test_eight_row_and_canonical(self):
+        def inspect(mode, flags, t, *unused):
+            env = flags["env"]
+            current = not t["variant"].startswith("previous-")
+            enabled = current and bool(flags["draft_k"])
+            for key in ("CANONICAL_GQA", "EIGHT_ROW"):
+                self.assertEqual(env.get(bench.PREFIX+key), "1" if enabled else None)
+            if current:
+                flags["canonical_gqa"] = enabled
+            if enabled:
+                flags["eight_row"] = True
+
+        opts = ["--eight-row", "--canonical-gqa", "--baseline-binary", sys.executable]
+        result = self.run_mock(opts, inspect)
+        self.assertTrue(result["canonical_gqa"] and result["eight_row"])
+        self.assertIn("canonical_eight_row_vs_previous", result)
+        diag = self.run_mock([*opts, "--trace"], inspect)
+        self.assertTrue(diag["candidate_consistent"])
+        self.assertFalse(any(k.endswith("_vs_previous") for k in diag))
+
+    def test_eight_row_effective_boolean(self):
+        with self.assertRaises(SystemExit):
+            self.run_mock(["--eight-row"])  # missing startup field
+        for key, wrong in (("eight_row", False), ("eight_row", 1), ("eight_row", "true"),
+                           ("eight_row", None), ("quant_format", "nvfp4"), ("draft_k", 3)):
+            def corrupt(mode, flags, t, *unused):
+                if flags["draft_k"]:
+                    flags["eight_row"] = True
+                if t["variant"] == "tree7-gpu":
+                    flags[key] = wrong
+            with self.subTest(key=key, wrong=wrong), self.assertRaises(SystemExit):
+                self.run_mock(["--eight-row"], corrupt)
+
+    def test_eight_row_unrequested(self):
+        for name in ("plain", "chain7", "previous-chain7"):
+            def leak(mode, flags, trial, *unused):
+                if trial["variant"] == name:
+                    flags["eight_row"] = True
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.run_mock(["--baseline-binary", sys.executable], leak)
+
+    def test_eight_row_provenance(self):
+        # A command with a valid JSON declaration still needs exactly one
+        # success marker. --trace does not authorize PSO dispatch logging.
+        launch = bench.launch
+        def enable(mode, flags, t, *unused):
+            if bench.PREFIX+"EIGHT_ROW" in flags["env"]:
+                flags["eight_row"] = True
+        target = "chain7"
+        def change(args, cfg, run, folder):
+            info = launch(args, cfg, run, folder)
+            if run["variant"] == target:
+                log = folder/"run.log"
+                log.write_text(edit(log.read_text()))
+            return info
+        for edit in (lambda s: "", lambda s: s+s, lambda s: s.replace("enabled=1", "enabled=0"),
+                     lambda s: s+"[mg-eight-dispatch] down\n",
+                     lambda s: s+"[mg-df2-eight-dispatch] gate\n"):
+            with patch.object(bench, "launch", change), self.assertRaises(SystemExit):
+                self.run_mock(["--eight-row", "--trace"], enable)
+        target = "off-chain7"
+        edit = lambda s: s+"[mg-eight-row] requested=1 enabled=1 reason=ok\n"
+        with patch.object(bench, "launch", change), self.assertRaises(SystemExit):
+            self.run_mock(["--eight-row", "--pair-eight-row"], enable)
+
+    def test_eight_row_rejects_n15_before_launch(self):
+        for name in ("tree15-cpu", "tree15-gpu", "tree15-single"):
+            others = ["tree15-gpu"] if name == "tree15-single" else []
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.run_mock(["--eight-row", "--variants", "plain", "chain7", *others, name],
+                              lambda *_: self.fail("unexpected launch"))
+
+    def test_eight_row_pairs(self):
+        drafts = {"chain7", "chain7-split", "tree7-cpu", "tree7-gpu", "tree7-single"}
+        opts = ["--eight-row", "--pair-eight-row", "--canonical-gqa", "--default-off",
+                "--baseline-binary", sys.executable, "--variants", "plain", *sorted(drafts)]
+        envs = {}
+
+        def inspect(mode, f, t, *unused):
+            name = t["variant"]
+            envs[name] = f["env"]
+            if not name.startswith("previous-"):
+                f["canonical_gqa"] = bool(f["draft_k"])
+            if name in drafts:
+                f["eight_row"] = True
+            if name == "off-tree7-single":
+                t["decode_ms"], t["tail_flush_ms"] = [(6, .6), (10, 1.4)][t["trial_idx"]]
+                t["request_total_ms"] = t["decode_ms"] + t["tail_flush_ms"] + 3
+
+        result = self.run_mock([*opts, "--repeat", "2", "--pairs", "2"], inspect)
+        self.assertTrue(result["pair_eight_row"] and result["candidate_consistent"])
+        self.assertIn("canonical_eight_row_vs_previous", result)
+        self.assertEqual(set(envs), drafts | {"off-"+n for n in drafts}
+                         | {"plain", "previous-plain", "previous-chain7"})
+        for name in drafts:
+            ctrl = "off-"+name
+            self.assertEqual(envs[name], {**envs[ctrl], bench.PREFIX+"EIGHT_ROW": "1"})
+            self.assertNotIn(bench.PREFIX+"EIGHT_ROW", envs[ctrl])
+            self.assertEqual(envs[ctrl][bench.PREFIX+"CANONICAL_GQA"], "1")
+            item = result["aggregate"][name]["vs_eight_row_off"]
+            self.assertEqual(item["control"], ctrl)
+            self.assertEqual(item["request_speed"]["pairs"], 2)
+        item = result["aggregate"]["tree7-single"]["vs_eight_row_off"]
+        case = item["cases"]["copy"]
+        self.assertEqual((case["m8_rounds"], case["m8_rows"], case["off_waits"], case["on_waits"]),
+                         (4, 32, 12, 12))
+        self.assertAlmostEqual(item["decode_with_flush_speed"]["geomean"], 9/6.1)
+        self.assertAlmostEqual(item["request_speed"]["geomean"], 12/9.1)
+        diag = self.run_mock([*opts, "--trace"], inspect)
+        case = diag["aggregate"]["chain7-split"]["vs_eight_row_off"]
+        self.assertNotIn("request_speed", case)
+        self.assertNotIn("decode_with_flush_speed", case["cases"]["copy"])
+        self.assertEqual(case["cases"]["copy"]["m8_rows"], 16)
+
+    def test_eight_row_pair_rejections(self):
+        with self.assertRaises(SystemExit):
+            self.run_mock(["--pair-eight-row"], lambda *_: self.fail("unexpected launch"))
+        opts = ["--pair-eight-row", "--eight-row"]
+
+        def changed_ids(t, d, rows, dump):
+            dump["gen_ids"][-1] += 1
+            t["output_sha256"] = dump["output_sha256"] = bench.digest(dump["gen_ids"])
+
+        def changed_sibling(t, d, rows, dump):
+            rows[0]["target"][-1] += 1  # unused by the selected path
+
+        for name, extra, edit in (
+                ("off-chain7", [], changed_ids),
+                ("off-chain7", [], lambda t, *_: t.update(stop_reason="eos")),
+                ("off-tree7-cpu", [], lambda t, d, r, g: r[0].update(tree_nonfirst=0)),
+                ("off-chain7-split", ["--trace"], changed_sibling),
+                ("off-tree7-gpu", [], lambda t, d, *_: d.update(wait_count=d["wait_count"]+1)),
+                ("off-chain7", ["--tokens", "8", "--variants", "plain", "chain7"], lambda *_: None)):
+            def change(mode, flags, trial, *rest):
+                if bench.PREFIX+"EIGHT_ROW" in flags["env"]:
+                    flags["eight_row"] = True
+                if trial["variant"] == name:
+                    edit(trial, *rest)
+            with self.subTest(name=name, edit=edit), self.assertRaises(SystemExit):
+                self.run_mock([*opts, *extra], change)
+
+        # A matching drift on both sides still changes the measured work.
+        def drift(mode, f, t, d, *_):
+            if bench.PREFIX+"EIGHT_ROW" in f["env"]:
+                f["eight_row"] = True
+            d["wait_count"] += t["trial_idx"]
+        with self.assertRaises(SystemExit):
+            self.run_mock([*opts, "--repeat", "2"], drift)
 
     def test_off_speed_rejects_changed_work(self):
         def drift(mode, f, t, d, r, dump):

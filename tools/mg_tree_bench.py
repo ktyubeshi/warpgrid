@@ -4,8 +4,11 @@ Use a new private --out each time. Raw prompts, dumps and diagnostic traces stay
 inside it. --trace checks every tree against mg_tree_replay and disables speed
 claims. Run without --trace for timing. Plain and chained K=7 are always
 controls. --baseline-binary adds the previous plain and K=7 builds.
---canonical-gqa applies to current K=7 draft variants including the chain
-control. It leaves plain and previous binaries unchanged and excludes N=15.
+--canonical-gqa and --eight-row apply to current K=7 draft variants including
+the chain control. Both leave plain and previous binaries unchanged and exclude
+N=15. The eight-row check confirms startup enablement only. --pair-eight-row
+adds the same drafts with EIGHT_ROW unset. It checks matching work, including
+M=8 verifier rows (not individual kernel dispatches), and reports off/on times.
 Pair tree7-single or tree15-single with its matching -gpu control to audit
 the device walk, committed path and reduction in command buffer waits.
 """
@@ -133,8 +136,13 @@ def configurations(args):
     require(len(args.variants) == len(set(args.variants)), "duplicate variant")
     require(not args.trace or any(MODES[n][0] != "off" for n in args.variants), "trace requires a live route")
     canonical = getattr(args, "canonical_gqa", False)
+    eight_row = getattr(args, "eight_row", False)
+    pair_eight = getattr(args, "pair_eight_row", False)
+    require(not pair_eight or eight_row, "--pair-eight-row requires --eight-row")
     require(not canonical or all(MODES[n][1] == 7 for n in args.variants),
             "--canonical-gqa does not support N=15")
+    require(not eight_row or all(MODES[n][1] == 7 for n in args.variants),
+            "--eight-row does not support N=15")
     for name, base in WALK_CONTROLS.items():
         require(name not in args.variants or base in args.variants, f"{name} requires {base}")
     result = {}
@@ -148,8 +156,11 @@ def configurations(args):
             mode, nodes = MODES[name]
             env = dict(OPT_PROFILE="m3_ultra", W8_ROUTE="off", PREFIX_SNAPS="0")
             trace = args.trace and mode != "off"
-            if canonical and not old and name != "plain":
-                env["CANONICAL_GQA"] = "1"
+            if not old and name != "plain":
+                if canonical:
+                    env["CANONICAL_GQA"] = "1"
+                if eight_row:
+                    env["EIGHT_ROW"] = "1"
             if not old and not (args.default_off and mode == "off"):
                 env.update(TREE_MODE=mode, TREE_NODES=str(nodes), TREE_TRACE=str(int(trace)))
             if name in WALK_CONTROLS:
@@ -161,6 +172,14 @@ def configurations(args):
     for name, base in WALK_CONTROLS.items():
         if name in result:
             result[name]["walk"], result[base]["walk"] = True, False
+    if pair_eight:
+        for name, cfg in list(result.items()):
+            if PREFIX+"EIGHT_ROW" in cfg["env"]:
+                # Audit waits and trace hashes even on non-walk routes.
+                cfg.setdefault("walk", False)
+                env = cfg["env"].copy()
+                del env[PREFIX+"EIGHT_ROW"]
+                result["off-"+name] = dict(cfg, env=env)
     return result
 
 
@@ -229,6 +248,11 @@ def startup(st, cfg, run, args, identities):
     if opted_in or "canonical_gqa" in f:
         require(f.get("canonical_gqa") is (opted_in and bool(cfg["draft"])),
                 "missing or inconsistent canonical_gqa")
+    # Only explicit requests carry this startup field. A short tail may
+    # legitimately use fewer rows even when the feature is enabled.
+    requested = PREFIX+"EIGHT_ROW" in cfg["env"]
+    if requested or "eight_row" in f:
+        require(f.get("eight_row") is requested, "missing or inconsistent eight_row")
     require(f.get("tree_gpu_walk", False) is cfg.get("walk", False), "wrong GPU walk flag")
     scratch = 0
     if not cfg["old"] or "tree_eff" in f:
@@ -396,6 +420,13 @@ def audit_trial(cfg, run, args, trial, group, dump, warmup):
                           wall_ms=positive(r, "wall_ms")))
         if live:
             stats[-1].update({key: r[key] for key in ("tree_nodes", "kv_rows", "accepted_edges", "path_count")})
+            if getattr(args, "pair_eight_row", False):
+                nonfirst = count(r, "tree_nonfirst")
+                require(nonfirst < n, "wrong nonfirst count")
+                if cfg["trace"]:
+                    require(nonfirst == sum(rank != 0 for rank in observations[-1]["edges"]),
+                            "nonfirst count differs from replay")
+                stats[-1]["tree_nonfirst"] = nonfirst
         source[route] += 1
         prefix.update(packed(gen[offset:offset+n]))
         offset += n
@@ -425,9 +456,18 @@ def audit_trial(cfg, run, args, trial, group, dump, warmup):
 def audit_file(cfg, run, args, folder, identities):
     st, trials, rows = read(folder / "bench.jsonl")
     info = startup(st, cfg, run, args, identities)
-    if "walk" in cfg:
+    eight = PREFIX+"EIGHT_ROW" in cfg["env"]
+    if eight or "walk" in cfg:
+        # --trace only records the tree. Dispatch tracing must stay off.
         with (folder/"run.log").open(errors="replace") as lines:
-            check_walk_startup(lines, cfg["walk"])
+            markers = [line.strip() for line in lines if line.startswith(
+                ("[mg-tree-gpu-walk]", "[mg-eight-", "[mg-df2-eight-"))]
+        if "walk" in cfg:
+            check_walk_startup(markers, cfg["walk"])
+        if eight or getattr(args, "pair_eight_row", False):
+            require([s for s in markers if not s.startswith("[mg-tree-gpu-walk]")] ==
+                    (["[mg-eight-row] requested=1 enabled=1 reason=ok"] if eight else []),
+                    "unexpected eight-row startup or dispatch trace")
     require([t["trial_idx"] for t in trials] == list(range(args.repeat)), "incomplete trials")
     for row in rows:
         if row["type"] == "startup":
@@ -470,6 +510,10 @@ def compare(rows, names):
     def path(trial):
         return [{k: v for k, v in r.items() if k != "wall_ms"} for r in trial["rounds"]]
 
+    def work(t):
+        return dict(ids=t["_gen"], stop=t["stop"], scalar=t["scalar"], rounds=path(t),
+                    trace=t.get("tree_trace_sha256"), waits=t["wait_count"])
+
     index = {(r["variant"], r["case_id"], r["pair_id"], r["trial_idx"]): r for r in rows}
     require(len(index) == len(rows), "duplicate trial")
     stable = {}
@@ -482,6 +526,12 @@ def compare(rows, names):
         row["unstable"] = stable.setdefault((case, name), signature) != signature
         row["vs_plain"] = difference(row, index[("plain", *key)])
         row["vs_chain7"] = difference(row, index[("chain7", *key)])
+        if "off-"+name in names:
+            require(any(r["rows"] == 8 for r in row["rounds"]), f"{name} no M=8 round at {key}")
+            current, control = work(row), work(index[("off-"+name, *key)])
+            first = stable.setdefault(("eight", case, name), current)
+            for field, value in current.items():
+                require(value == control[field] == first[field], f"{name} eight-row {field} mismatch at {key}")
         if name in WALK_CONTROLS:
             base = index[(WALK_CONTROLS[name], *key)]
             require(difference(row, base) is None, f"{name} output differs from eager GPU at {key}")
@@ -541,27 +591,35 @@ def off_speeds(groups, name, args):
     return dict(decode_speed=speed(decode, args.seed), first_ttft_speed=speed(cold, args.seed))
 
 
-def walk_comparison(groups, name, args):
+def paired_comparison(groups, name, args, *, eight=False):
     """Equal weight per case, then per process pair. Trace runs only report counts."""
-    base, cases = WALK_CONTROLS[name], {}
+    base, cases = ("off-"+name if eight else WALK_CONTROLS[name]), {}
     measures = {"decode_speed": lambda t: t["decode_tok_s"],
                 "decode_with_flush_speed": lambda t: t["decode_ms"] + t["tail_flush_ms"],
                 "request_speed": lambda t: t["request_total_ms"]}
+    if eight:
+        del measures["decode_speed"]
     samples = defaultdict(list)
     for case in args.cases:
-        eager, single = groups[case, base], groups[case, name]
-        info = cases[case] = dict(eager_waits=sum(t["wait_count"] for t in eager),
-                                  single_waits=sum(t["wait_count"] for t in single))
-        for key in ("tree_device_walks", "tree_deferred_commits", "tree_scalar_merges"):
-            info[key] = sum(t[key] for t in single)
+        control, candidate = groups[case, base], groups[case, name]
+        waits = [sum(t["wait_count"] for t in data) for data in (control, candidate)]
+        if eight:
+            # Totals per arm; compare() already matched every individual round.
+            n = sum(r["rows"] == 8 for t in candidate for r in t["rounds"])
+            info = dict(off_waits=waits[0], on_waits=waits[1], m8_rounds=n, m8_rows=8*n)
+        else:
+            info = dict(eager_waits=waits[0], single_waits=waits[1])
+            for key in ("tree_device_walks", "tree_deferred_commits", "tree_scalar_merges"):
+                info[key] = sum(t[key] for t in candidate)
+        cases[case] = info
         if args.trace:
             continue
         for key, measure in measures.items():
             ratios = []
-            if all(t["emitted"] and not t["unstable"] for t in eager+single):
+            if all(t["emitted"] and not t["unstable"] for t in control+candidate):
                 for pair in range(args.pairs):
-                    a, b = [[t for t in data if t["pair_id"] == pair] for data in (eager, single)]
-                    require(len(a) == len(b) == args.repeat, "incomplete GPU walk pair")
+                    a, b = [[t for t in data if t["pair_id"] == pair] for data in (control, candidate)]
+                    require(len(a) == len(b) == args.repeat, "incomplete process pair")
                     left, right = median(map(measure, a)), median(map(measure, b))
                     ratios.append(right/left if key == "decode_speed" else left/right)
             samples[key].append(ratios)
@@ -639,12 +697,22 @@ def summarize(rows, configs, args):
             report["cases"].setdefault(case, {})[name] = info
         report["aggregate"][name] = dict(used=used, branched=branched,
             speed_vs_chain7=speed(exact, args.seed), same_length_diagnostic=speed(length_only, args.seed))
+    features = []
     if getattr(args, "canonical_gqa", False):
         report["canonical_gqa"] = True
+        features.append("canonical")
+    if getattr(args, "eight_row", False):
+        report["eight_row"] = True
+        features.append("eight_row")
     for name in configs.keys() & WALK_CONTROLS.keys():
-        report["aggregate"][name]["vs_gpu"] = walk_comparison(groups, name, args)
+        report["aggregate"][name]["vs_gpu"] = paired_comparison(groups, name, args)
+    if getattr(args, "pair_eight_row", False):
+        report["pair_eight_row"] = True
+        for name in args.variants:
+            if name != "plain":
+                report["aggregate"][name]["vs_eight_row_off"] = paired_comparison(groups, name, args, eight=True)
     if not args.trace and "previous-plain" in configs:
-        comparison = "canonical_vs_previous" if report.get("canonical_gqa") else "off_vs_previous"
+        comparison = ("_".join(features) or "off") + "_vs_previous"
         report[comparison] = dict(
             distinct_binaries=configs["plain"]["binary_sha"] != configs["previous-plain"]["binary_sha"],
             default_off=args.default_off, plain=off_speeds(groups, "plain", args),
@@ -720,6 +788,9 @@ def collect(args):
                     processes=plan)
     if expected:
         manifest["encoded_prompts"] = expected
+    if getattr(args, "pair_eight_row", False):
+        manifest["primary"] = ("matched eight-row work and trace" if args.trace else
+                               "same-route off/on request and decode+flush times, median per process")
     args.out.mkdir(mode=0o700, parents=True)
     save(args.out/"manifest.json", manifest)
     for name, text in inputs.items():
@@ -757,6 +828,10 @@ def main(argv=None):
     p.add_argument("--default-off", action="store_true", help="omit TREE_* overrides for plain and chain7")
     p.add_argument("--canonical-gqa", action="store_true",
                    help="use absolute-position GQA for current K=7 drafts, including chain7 (N=7 only)")
+    p.add_argument("--eight-row", action="store_true",
+                   help="enable and check eight-row INT4 startup for current K=7 drafts (N=7 only)")
+    p.add_argument("--pair-eight-row", action="store_true",
+                   help="with --eight-row, pair each current draft with the same route without EIGHT_ROW")
     p.add_argument("--check-prompts", action="store_true", help="verify prompt IDs using the W17 tokenizer helper")
     p.add_argument("--cxx", default="c++", help="compiler for --check-prompts or exact prefix cases")
     p.add_argument("--variants", nargs="+", choices=MODES, default=list(MODES)[:5])
