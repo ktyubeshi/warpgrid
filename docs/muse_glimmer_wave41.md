@@ -85,3 +85,34 @@ covers just those 31 subsequent turns, or 1,767 new prompt tokens.
 Each build used one diagnostic session. These observations are a check
 of dispatch and response equality. They do not provide a latency
 distribution across independent process pairs.
+
+## A different edit sequence
+
+The mixed workload uses a synthetic C++ parcel-pricing project, 96
+historical test records and instructions in English and Japanese. It
+reuses the actual visible replies, repeats one request and goes back to
+an earlier point to change a decision. Nine appends add 41–102 tokens
+apiece. The checker restricts the accepted C++ tokens and checks the
+number of output lines. It never runs the model's code.
+
+```sh
+make -j8 tools/mg_server_probe
+python3 -B -m unittest discover -s bench/tests -p test_mg_wave17_mixed.py
+python3 -B tools/mg_wave17_mixed.py --model "$MODEL" --dflash2 "$DRAFT" \
+  --draft-k 7 --inplace-reuse exact --out "$out/mixed-exact.jsonl"
+python3 -B tools/mg_wave17_mixed.py --model "$MODEL" --dflash2 "$DRAFT" \
+  --draft-k 7 --inplace-reuse exact+tiled --short-tiles --partial-tiles \
+  --append-tiles --out "$out/mixed-tiled.jsonl"
+python3 -B tools/mg_wave17_mixed.py --compare "$out/mixed-exact.jsonl" \
+  "$out/mixed-tiled.jsonl" --out "$out/mixed-check.jsonl"
+```
+
+Use new output paths and a single idle GPU. With the INT4 model and
+assistant at `c459605`, both diagnostic sessions produced the requested
+code and line counts for all twelve steps. All IDs, first-score digests,
+response channels and stops matched, including a fresh final request.
+Summed prefill rows fell from 14,470 to 5,382. For the nine appends,
+median time to visible text fell from 3.394 s to 1.296 s. The branch
+change kept the same 1,140-row recomputation. These are single sessions,
+with exact first. The checked-in driver reproduces the original twelve
+request and tokenized-prompt hashes and hit positions in planning mode.
