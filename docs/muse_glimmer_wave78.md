@@ -80,3 +80,11 @@ a change of verification width, can therefore follow different paths.
 One 32,768-token check matched all 128 IDs on plain, K7 and GPU tree.
 These observations do not establish equivalence on other inputs or a
 general performance improvement.
+
+A separate boundary check used 376, 488, 1,000, 2,024, 4,072 and 12,264
+input tokens, with 80 generated IDs per run. The aligned GPU tree and
+aligned K7 agreed on five of the six inputs. On the 488-token input
+they first differed at generated index 22 (zero-based). Even aligned
+K7 differed from plain greedy on three of the six inputs. These cases
+were run without the device walk. Keep the option off when comparing
+changes to the GPU walk itself.

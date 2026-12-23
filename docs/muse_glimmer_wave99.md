@@ -103,11 +103,29 @@ python3 -B tools/mg_tree_http.py --binary ./warpgrid \
   --reference "$OUT/probe" --out "$OUT/http"
 ~~~
 
+Build both executables before probing. The probe records the SHA-256 of
+the ordinary server next to the tools directory. For a separate build
+directory, pass `--timing-binary FILE` to the probe. Keep the executables,
+source, runner, snapshots and revision fixed. The ordinary run checks
+the matched probe and its request log before launch. Rebuilding the
+server requires a fresh probe if the binary changed. A reduced
+`--edits-only` diagnostic cannot certify the full timing workload.
+
+Compare `vs_gpu` and `warm_vs_gpu` for each matching pair of options.
+Values above one mean higher speed. A timing summary's `recovery` field
+describes the probe. The timing pass itself omits cancellations and
+fallbacks. For a quick check use two pairs in a separate directory.
+Intervals require ten independent pairs per input. The pooled p95
+threshold is left undecided with fewer than thirty pairs.
+
 Use the full probe for cancellation, failure recovery, resend, edits and
 independent cold checks. For a separate growing session, change both
-commands to `--append-only --steps 32 --fine off on direct` and use new
+commands to use `--append-only --steps 32 --fine off on direct` and new
 directories for the probe, reference and timing. The direct setting adds
 both short projection options. Its probe requires evidence of both.
+Start with `--variants chain7` for the append controls. With all three
+variants and all three settings the probe alone starts 297 processes
+to compare 32 warm requests per configuration to independent cold runs.
 The ordinary run can use `--warmup-pairs 2` to validate two additional
 pairs and exclude them from the speed estimates.
 
