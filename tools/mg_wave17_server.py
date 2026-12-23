@@ -263,7 +263,7 @@ def batch(proc, args, port, before, text):
             jobs.append(job)
             starts.append(start)
         rows, ends = zip(*(job.result() for job in jobs))
-    require(min(ends) >= starts[-1], "HTTP requests did not overlap")
+    require(min(ends) > starts[-1], "HTTP requests did not overlap")
     first = before["requests"]["total"] + 1
     after = idle_status(proc, args, port, first + len(rows) - 1)
     recent = {r["req_id"]: r for r in after["recent_requests"]}

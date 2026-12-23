@@ -26,7 +26,6 @@ CONTROL = ("case", "prompt_text_sha256", "model_id", "assistant_id", "quant_form
            "context", "chunk", "concurrency", "cache", "temperature", "reasoning_effort", "miss_strategy", "host_os")
 SOURCES = {"df2", "batch", "history", "ngram", "chained", "sampled"}
 CACHE = ("PREFIX_SNAPS", "INPLACE_REUSE", "SNAPSHOT_ROWS", "SNAPSHOT_REUSE", "PREFIX_CHUNKS")
-REASONS = {"adaptive", "history", "budget", "context", "batch", "verify", "proposal"}
 
 
 def once(values, label):
@@ -60,7 +59,7 @@ def configuration(cfg, manifest):
     mode = env.get(srv.PREFIX+"INPLACE_REUSE")
     require(snapshots in ("off", "auto") or (snapshots.isdecimal() and 1 <= int(snapshots) <= 64),
             "invalid checkpoint policy")
-    require(mode is None or (snapshots == "off" and mode in ("lcp", "aligned", "tiled", "exact")),
+    require(mode is None or (snapshots == "off" and mode in ("lcp", "aligned", "tiled", "exact", "exact+tiled")),
             "inactive or unknown in-place policy")
     require(env.get(srv.PREFIX+"SNAPSHOT_ROWS", "full") in ("full", "window"),
             "invalid snapshot storage")
@@ -78,15 +77,13 @@ def checked(row, cfg, m, prime):
     r = wave.validate(dict(row, case_id=m["case"], max_tokens=m["tokens"], model_id=m["model_id"],
                            quant_format=m["quant_format"], cache="warm" if warm else "cold", flags=cfg,
                            pair_id=row["block"], temperature=0))
-    n, g, hit = r["prompt_tokens"], r["completion_tokens"], r["cached_tokens"]
+    n, hit = r["prompt_tokens"], r["cached_tokens"]
     require(n + m["tokens"] <= m["context"] and r["finish_reason"] in ("length", "stop", "tool_calls")
             and r["content_sha256"] and (n <= m["chunk"] or m["miss_strategy"] != "aligned"),
             "invalid length, content or stop")
     if warm:
         require(wave.valid_warm_hit(row, cfg["env"], m["chunk"]), "invalid warm hit")
     snapshots = cfg["env"][srv.PREFIX+"PREFIX_SNAPS"]
-    if snapshots != "off":
-        require(hit % 64 == 0, "partial snapshot block")
     memory = r.get("runtime_profile")
     if memory is not None:
         require(set(memory) == {"prefix_snapshots", "kv_total_mib"}, "unexpected memory report")
@@ -99,27 +96,12 @@ def checked(row, cfg, m, prime):
     ids = r["output_sha256"] is not None
     require(ids == (r["prompt_sha256"] is not None) and r["id_matches_prime"] is (True if ids else None),
             "partial or inconsistent token evidence")
-    require(all(type(r[k]) in (int, float) and math.isfinite(r[k]) and r[k] > 0 for k in TIMES)
-            and math.isclose(r["server_total_ms"] - r["server_ttft_ms"], r["decode_ms"], abs_tol=1e-6)
-            and (g == 1 or r["decode_ms"] > 0) and r["batch_ms"] == r["total_ms"] and r["start_offset_ms"] == 0,
-            "inconsistent client or engine timings")
-    cap, steps = r["configured_k"], r["steps"]
-    require(integer(cap) and all(integer(r[k]) for k in wave.COUNTERS)
-            and all(isinstance(r[k], dict) for k in HISTS), "missing width diagnostics")
-    for key, allowed, count in (("sources", SOURCES, steps),
-                                ("shorten_reasons", REASONS, steps-r["widths"].get(cap, 0))):
-        hist = r[key]
-        require(hist.keys() <= allowed and all(integer(x, 1) for x in hist.values())
-                and sum(hist.values()) == count, "invalid " + key)
-    if cap:
-        require(steps and integer(r["first_verify_rows"], 2) and r["first_verify_rows"] in r["verify_rows"]
-                and steps+r["accepted"]-r["committed"] in (0, int(r["finish_reason"] != "length"))
-                and (not r["requested_k"] or cap == r["requested_k"]), "unobserved or clamped verifier")
-        if r["policy"] == "fixed":
-            require(all(cap in r[k] for k in HISTS[:3]) and "adaptive" not in r["shorten_reasons"],
-                    "fixed width not planned, proposed and verified")
-    else:
-        require(r["first_verify_rows"] is None, "plain has verifier evidence")
+    proof.check_driver_row(r)
+    proof.check_batch([r])
+    sources = r.get("sources")
+    require(isinstance(sources, dict) and sources.keys() <= SOURCES
+            and all(integer(x, 1) for x in sources.values()) and sum(sources.values()) == r["steps"],
+            "invalid sources")
     return r
 
 
@@ -222,8 +204,11 @@ def verify_probe(run, probe, links):
     require(not ids[0] and pids[0] and not ids[1] and pids[1], "need separate uninstrumented and ID runs")
     require(list(groups) == list(pg) and response == presponse and all(m[k] == pm[k] for k in CONTROL)
             and m.get("runner_sha256") == pm.get("runner_sha256"), "probe control or response mismatch")
+    require({cfg["binary_sha256"] for cfg in m["configs"].values()}.isdisjoint(
+            cfg["binary_sha256"] for cfg in pm["configs"].values()), "a binary cannot serve both roles")
     if links is not None:
-        require(links["schema"] == "mg-wave17-links-v1" and set(links["variants"]) == set(groups),
+        require(proof.is_sha(m.get("runner_sha256")) and links["schema"] == "mg-wave17-links-v1"
+                and set(groups) <= set(links["variants"]),
                 "invalid shared-build links")
     for name in groups:
         def link_flags(cfg):

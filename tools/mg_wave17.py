@@ -86,16 +86,19 @@ def valid_warm_hit(row, env, chunk):
     prompt, hit = row["prompt_tokens"], row["cached_tokens"]
     if not integer(prompt, 1) or not integer(hit, 1) or not integer(chunk, 1):
         return False
-    if env.get("WARPGRID_MG_PREFIX_SNAPS") != "off":
-        return hit < prompt
     mode = env.get("WARPGRID_MG_INPLACE_REUSE")
-    if mode == "exact":
+    if env.get("WARPGRID_MG_PREFIX_SNAPS") not in ("off", "0"):
+        return mode is None and hit < prompt and hit % 64 == 0
+    if mode in ("exact", "exact+tiled"):
         return hit == prompt
+    base = (prompt - 1) // chunk * chunk
     if mode in (None, "aligned"):
-        return hit == (prompt - 1) // chunk * chunk
+        return hit == base
     if mode == "tiled":
-        return hit < prompt and (hit % chunk == 0 or
-                                 (chunk == 2048 and hit % 128 == 0 and prompt - hit >= 385))
+        # Identical prompts use the last eligible 128-row tile. Retention
+        # checks can fall back to the aligned base (mg_checked_prefill_hit).
+        extra = max(0, prompt - base - 385) // 128 * 128
+        return hit == base or (chunk == 2048 and prompt >= chunk and hit == base + extra)
     return mode == "lcp" and hit == prompt - 1
 
 
@@ -293,7 +296,7 @@ def summarize(cell):
     result["max_actual_k"] = max(map(int, observed), default=None) if observed is not None else None
     result["width_verified"] = first["policy"] == "plain" or (
         first["policy"] != "unverified" and first["configured_k"] is not None
-        and all(r["widths"] and r["verify_rows"] and
+        and all(r["widths"] and r["verify_rows"] and all(r[k] is not None for k in COUNTERS) and
                 (r["policy"] != "fixed" or r["configured_k"] in r["widths"]) for r in rows))
     # Equal prompt and generation settings should be repeatable under greedy
     # decoding. Do not let coincidentally equal pairs hide a moving reference.

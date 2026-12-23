@@ -23,16 +23,19 @@ def data(folder, probe, pairs, concurrency, *, ttft=104, gain=1.05):
     rows = []
     for i, run in enumerate(schedule):
         variant = run["variant"]
+        decode = 160 if variant == "C" or probe else 160/gain
         for lane in range(concurrency):
             rows.append(dict(run, run_id=i, lane=lane, req=lane+1, concurrency=concurrency,
                              flags=dict(flags[variant], id_probe=probe), model_id="d"*64, quant_format="int4",
-                             requested_k=7, configured_k=7, policy="fixed", steps=2, drafted=14, accepted=6,
-                             committed=8, widths={"7": 2}, verify_rows={"8": 2}, temperature=0, ok=True,
+                             requested_k=7, configured_k=7, policy="fixed", steps=1, drafted=7, accepted=7,
+                             committed=8, widths={"7": 1}, verify_rows={"8": 1}, temperature=0, ok=True,
+                             planned_widths={"7": 1}, draft_widths={"7": 1}, shorten_reasons={}, first_verify_rows=8,
                              cache="cold", cached_tokens=0, prompt_tokens=100, max_tokens=9, completion_tokens=9,
                              finish_reason="length", content_sha256="c"*64, visible=True,
                              prompt_sha256="a"*64 if probe else None, output_sha256="b"*64 if probe else None,
                              total_ms=300, ttft_ms=100 if variant == "C" else ttft,
-                             decode_ms=160 if variant == "C" or probe else 160/gain))
+                             decode_ms=decode, server_total_ms=40+decode, server_ttft_ms=40,
+                             batch_ms=300+concurrency-1, start_offset_ms=lane))
     return manifest, rows
 
 
@@ -87,11 +90,73 @@ class Linked(unittest.TestCase):
         self.setup_runs()
         for r in self.nr:
             if r["variant"] == "D" and r["pair_id"] < 4:
-                r["decode_ms"] = 200
+                r.update(decode_ms=200, server_total_ms=240)
         result = self.analyze()
         self.assertGreater(result["decode_gain_pct"], 3)
         self.assertLess(result["bootstrap95_pct"][0], 0)
         self.assertFalse(result["passes_case_gate"])
+
+    def test_invalid_server_evidence_including_warmups(self):
+        for change in (dict(steps=0, accepted=0, committed=0, drafted=0, widths={}, verify_rows={},
+                            planned_widths={}, draft_widths={}, first_verify_rows=None),
+                       dict(accepted=4, committed=1), dict(first_verify_rows=7), dict(planned_widths=None),
+                       dict(batch_ms=None), dict(server_total_ms=300), dict(server_ttft_ms=None),
+                       dict(server_total_ms=450, server_ttft_ms=290), dict(start_offset_ms=None),
+                       dict(finish_reason="error")):
+            self.setup_runs()
+            self.nr[0].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.analyze()
+        self.setup_runs()
+        for r in self.nr:
+            r.update(start_offset_ms=400*r["lane"], batch_ms=1500)
+        with self.assertRaisesRegex(ValueError, "serialized"):
+            self.analyze()
+
+    def test_touching_intervals_have_no_overlap(self):
+        with self.assertRaisesRegex(ValueError, "serialized"):
+            compare.check_batch([dict(start_offset_ms=start, total_ms=1, batch_ms=2)
+                                 for start in (0, 1)])
+
+    def test_order_and_phase_must_match_driver(self):
+        for which in ("late_warmups", "clustered"):
+            self.setup_runs()
+            def key(run):
+                warm = run["phase"] == "warmup"
+                if which == "late_warmups":
+                    return warm, run["pair_id"], run["order"]
+                order = run["order"] if warm else ((run["pair_id"] < 5) == (run["variant"] == "D"))
+                return not warm, run["pair_id"], order
+            self.nm["schedule"].sort(key=key)
+            self.nr.sort(key=key)
+            for i, run in enumerate(self.nm["schedule"]):
+                run["order"] = i % 2
+            for i, r in enumerate(self.nr):
+                r.update(order=(i//4) % 2, run_id=i//4)
+            with self.subTest(case=which), self.assertRaisesRegex(ValueError, "process schedule"):
+                self.analyze()
+
+    def test_snapshot_block_and_unknown_counters(self):
+        self.setup_runs()
+        for m, rows in ((self.nm, self.nr), (self.pm, self.pr)):
+            m["cache"] = "warm"
+            for r in rows:
+                r.update(cache="warm", cached_tokens=64, req=r["lane"]+5, warm_parity=True)
+        self.assertTrue(self.analyze()["passes_case_gate"])
+        for r in self.nr + self.pr:
+            r["cached_tokens"] = 1
+        with self.assertRaisesRegex(ValueError, "warm request"):
+            self.analyze()
+        self.setup_runs()
+        for m, rows in ((self.nm, self.nr), (self.pm, self.pr)):
+            for cfg in m["variants"].values():
+                cfg["env"]["WARPGRID_MG_SPEC_POLICY"] = "elastic"
+            for r in rows:
+                r.update(policy="elastic", steps=None, drafted=None, accepted=None, committed=None)
+        cell, = wave.analyze(self.pr, "C")["cases"].values()
+        self.assertFalse(cell["variants"]["C"]["width_verified"])
+        with self.assertRaisesRegex(ValueError, "missing width"):
+            self.analyze()
 
     def test_reject_unlinked_or_mixed_inputs(self):
         for problem in ("digest", "binary", "body", "lane", "cache", "runner", "error", "policy", "repeated"):

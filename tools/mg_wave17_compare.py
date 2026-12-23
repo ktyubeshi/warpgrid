@@ -11,21 +11,25 @@ Then pass two output directories from the same mg_wave17_server.py driver.
       --links links.json --baseline C --out report.json
 
 A probe records IDs for its own requests only. No token digests are assigned
-to ordinary requests. The original mg_wave17.py analyzer stays unchanged.
+to ordinary requests. The generic mg_wave17.py analyzer also accepts partial
+legacy evidence. This gate requires the server driver's ordered samples,
+clocks, verification counters and complete width histograms.
 """
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 from statistics import median
 import subprocess
 
 if __package__:
-    from . import mg_wave17 as wave
+    from . import mg_wave17 as wave, mg_wave17_server as server
 else:
     import mg_wave17 as wave
+    import mg_wave17_server as server
 
 require = wave.require
 OBJECTS = [f"src/models/{name}/metal/model.o" for name in ("inkling", "qwen4", "muse_glimmer", "nemochonk")]
@@ -82,36 +86,77 @@ def read_json(path):
                       parse_constant=lambda _: require(False, "nonfinite manifest value"))
 
 
+def check_driver_row(r):
+    """Check normalized server evidence, including priming and warmup requests."""
+    times = ("ttft_ms", "server_ttft_ms", "total_ms", "server_total_ms", "batch_ms")
+    require(all(type(r.get(k)) in (int, float) and math.isfinite(r[k]) and r[k] > 0 for k in times)
+            and r["server_total_ms"] <= r["total_ms"] + .001
+            and r["server_ttft_ms"] <= r["ttft_ms"] + .001
+            and r["decode_ms"] is not None
+            and math.isclose(r["server_total_ms"] - r["server_ttft_ms"], r["decode_ms"], abs_tol=1e-6)
+            and (r["completion_tokens"] == 1 or r["decode_ms"] > 0), "inconsistent client or engine timings")
+    cap, steps = r["configured_k"], r["steps"]
+    widths = ("planned_widths", "draft_widths", "widths")
+    require(wave.integer(cap) and all(wave.integer(r[k]) for k in wave.COUNTERS)
+            and all(isinstance(r.get(k), dict) for k in (*widths, "verify_rows", "shorten_reasons"))
+            and "first_verify_rows" in r, "missing width diagnostics")
+    reasons = r["shorten_reasons"]
+    require(reasons.keys() <= {"adaptive", "history", "budget", "context", "batch", "verify", "proposal"}
+            and all(wave.integer(x, 1) for x in reasons.values())
+            and sum(reasons.values()) == steps-r["widths"].get(cap, 0), "invalid shorten_reasons")
+    if cap:
+        require(steps and wave.integer(r["first_verify_rows"], 2) and r["first_verify_rows"] in r["verify_rows"]
+                and steps+r["accepted"]-r["committed"] in (0, int(r["finish_reason"] != "length"))
+                and (not r["requested_k"] or cap == r["requested_k"]), "unobserved or clamped verifier")
+        if r["policy"] == "fixed":
+            require(all(cap in r[k] for k in widths) and "adaptive" not in reasons,
+                    "fixed width not planned, proposed and verified")
+    else:
+        require(r["first_verify_rows"] is None, "plain has verifier evidence")
+
+
+def check_batch(rows):
+    starts = [r.get("start_offset_ms") for r in rows]
+    require(all(type(t) in (int, float) and math.isfinite(t) for t in starts)
+            and starts[0] == 0 and sorted(starts) == starts, "invalid lane start offsets")
+    ends = [t + r["total_ms"] for t, r in zip(starts, rows)]
+    require(min(ends) > starts[-1] and all(math.isclose(r["batch_ms"], max(ends), abs_tol=1e-6)
+                                            for r in rows), "serialized requests or invalid batch time")
+
+
 def load(folder, probe):
     manifest = read_json(folder / "manifest.json")
     require(manifest.get("process_mode") == "fresh" and is_sha(manifest.get("runner_sha256"))
             and is_sha(manifest["model_id"]), "missing fresh-process or runner evidence")
     require(not (folder / "errors.jsonl").exists(), "run contains driver errors")
     schedule = manifest["schedule"]
-    expected = {(i, lane) for i in range(len(schedule)) for lane in range(manifest["concurrency"])}
+    phases = Counter(r["phase"] for r in schedule)
+    size = len(manifest["variants"]) * len(manifest["input_sha256"])
+    require(size and schedule == list(server.plan(list(manifest["variants"]), manifest["input_sha256"],
+                                                   phases["measure"] // size, phases["warmup"] // size)),
+            "unbalanced process schedule or misplaced warmups")
+    lanes = manifest["concurrency"]
     rows = list(wave.records([folder / "trials.jsonl"]))
     cells = wave.cells(rows)
     require(set(cells) == set(manifest["input_sha256"]) and all(map(is_sha, manifest["input_sha256"].values())),
             "missing prompt digests")
-    groups = defaultdict(list)
+    require(len(rows) == len(schedule) * lanes, "missing scheduled request")
     history = Counter()
     if any(v["env"].get("WARPGRID_MG_W8_ROUTE", "off") not in ("off", "0", "shadow")
            for v in manifest["variants"].values()):
         for event in wave.records([folder / "rounds.jsonl"]):
             if event["source"] == "history":
                 history[event["run_id"], event["req"]] += 1
-    for i, plan in enumerate(schedule):
-        groups[plan["case_id"], plan["phase"], plan["pair_id"]].append((plan["order"], plan["variant"]))
-    for group in groups.values():
-        require([order for order, _ in group] == list(range(len(group))) and
-                sorted(v for _, v in group) == sorted(manifest["variants"]), "unbalanced process schedule")
-    for row in rows:
+    for index, row in enumerate(rows):
         i = row["run_id"]
-        require(wave.integer(i) and (i, row["lane"]) in expected, "duplicate or unscheduled process/lane")
-        expected.remove((i, row["lane"]))
+        require(wave.integer(i) and (i, row["lane"]) == divmod(index, lanes), "unscheduled process/lane")
         require(all(row[k] == schedule[i][k] for k in ("case_id", "phase", "pair_id", "variant", "order")),
                 "process order or schedule mismatch")
+        checked = cells[row["case_id"]][row["variant"]][row["phase"]][row["pair_id"], row["lane"]]
+        check_driver_row(checked)
         flags = manifest["variants"][row["variant"]]
+        require(row["finish_reason"] in ("length", "stop", "tool_calls")
+                and row["prompt_tokens"] + row["max_tokens"] <= flags["context"], "invalid stop or context")
         first_req = 1 if row["cache"] == "cold" else row["concurrency"] + 1
         require(row["req"] == first_req + row["lane"], "request sequence is not a fresh-process trial")
         if (flags["env"].get("WARPGRID_MG_W8_ROUTE", "off") not in ("off", "0", "shadow")
@@ -131,11 +176,12 @@ def load(folder, probe):
                 "need verified greedy samples")
         require(all((row[k] is not None) == probe for k in IDS) and is_sha(row["content_sha256"]),
                 "wrong source for ID evidence or missing response hash")
-        require(row["visible"] and row["ttft_ms"] and row["ok"] and
+        require(row["visible"] is True and row["ok"] and
                 (row["cache"] == "cold" or
-                 (row["warm_parity"] and wave.valid_warm_hit(row, flags["env"], flags["chunk"]))),
+                 (row["warm_parity"] is True and wave.valid_warm_hit(row, flags["env"], flags["chunk"]))),
                 "failed, invisible, or invalid warm request")
-    require(not expected, "missing scheduled request")
+    for start in range(0, len(rows), lanes):
+        check_batch(rows[start:start+lanes])
     return manifest, cells
 
 

@@ -75,7 +75,8 @@ class TestResident(unittest.TestCase):
         for n in (29, 30):
             m, rows = fixture(1, n, True)
             for r in rows:
-                r["ttft_ms"] = r["req"] - 2 if r["stage"] == "resident" else 99
+                r.update(ttft_ms=r["req"] - 2 if r["stage"] == "resident" else 99,
+                         server_ttft_ms=.5, server_total_ms=70.5)
             out = report.analyze(self.save(m,rows), "c")
             self.assertTrue(out["timed_ids_match"])
             self.assertEqual(out["variants"]["i"]["latency_ms"]["ttft_ms"]["p95"], 29 if n == 30 else None)
@@ -87,6 +88,7 @@ class TestResident(unittest.TestCase):
                 dict(planned_widths={"6":1}), dict(configured_k=6), dict(sources={}), dict(ttft_ms=0),
                 dict(cache_ok=False), dict(server_total_ms=999), dict(id_matches_prime=None),
                 dict(order=9), dict(stage="prime"), dict(req=9), dict(visible=False), dict(shorten_reasons={"x":1}),
+                dict(server_ttft_ms=1500, server_total_ms=1570),
                 dict(first_verify_rows=7), dict(runtime_profile=dict(kv_total_mib=100, prefix_snapshots=0)))):
             m, rows = fixture(probe=True)
             rows[i % len(rows)].update(change)
@@ -155,13 +157,26 @@ class TestResident(unittest.TestCase):
                                            objects_sha256="b"*64, probe_define="WARPGRID_MG_SERVER_PARITY",
                                            normal_sha256=m["configs"][name]["binary_sha256"],
                                            probe_sha256=pm["configs"][name]["binary_sha256"])
+        data["variants"]["unused"] = dict(data["variants"]["c"])
         links.write_text(json.dumps(data))
         linked = report.analyze(normal, "c", probe=probe, links=links)
         self.assertTrue(linked["separate_probe"]["linked"])
+        original = pm["configs"]["i"]["binary_sha256"]
+        pm["configs"]["i"]["binary_sha256"] = m["configs"]["c"]["binary_sha256"]
+        with self.assertRaisesRegex(ValueError, "both roles"):
+            report.analyze(normal, "c", probe=self.save(pm, prows, "probe"))
+        pm["configs"]["i"]["binary_sha256"] = original
+        self.save(pm, prows, "probe")
         data["variants"]["i"]["normal_sha256"] = "c"*64
         links.write_text(json.dumps(data))
         with self.assertRaises(ValueError):
             report.analyze(normal, "c", probe=probe, links=links)
+        data["variants"]["i"]["normal_sha256"] = m["configs"]["i"]["binary_sha256"]
+        links.write_text(json.dumps(data))
+        for cfg in (m, pm):
+            del cfg["runner_sha256"], cfg["schedule"]
+        with self.assertRaisesRegex(ValueError, "shared-build"):
+            report.analyze(self.save(m, rows), "c", probe=self.save(pm, prows, "probe"), links=links)
         for r in prows:
             r["content_sha256"] = "f"*64
         with self.assertRaises(ValueError):
