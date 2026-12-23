@@ -164,6 +164,34 @@ rows and the original batched verification history. A materialized logit
 margin is informative only when its argmax agrees with the actual greedy
 selection. The tool replays the target without loading the assistant.
 
+## Three divergent positions
+
+The signed margin is the score for the plain token minus the score for
+the alternative in the original trace. Positive values favor plain
+decode. Generation positions are one-based. The two middle columns
+change only the current call or only the earlier calls.
+
+| Case | Position | All scalar | Current wide | History wide | Both wide |
+|---|---:|---:|---:|---:|---:|
+| Japanese K=7 | 35 | +0.02069 | −0.00761 | +0.01108 | −0.00951 |
+| Story K=7 | 23 | +0.04111 | +0.02995 | −0.00682 | −0.00920 |
+| Story K=2 | 111 | +0.02065 | −0.05555 | −0.05938 | −0.05666 |
+
+The Japanese choice changes in the current call. On Story K=7 the
+earlier calls alone change the choice. Replacing only the current
+O projection cannot repair that history. In a control, performing
+scalar writes for rejected rows before overwriting them matched the
+scalar result without those writes on all 202,048 logits in each case.
+
+With `WARPGRID_MG_ATTN_SPLIT_KV=decode`, the K=2 case agreed with scalar
+execution across the three comparisons. K=7 still diverged. Adding
+`WARPGRID_MG_LINEAR_MULTI_M_MAX=8` at K=7 restored bitwise agreement
+on all 202,048 logits at both selected positions across the comparisons.
+These results are conditional on the recorded history. For a wider
+K=2 comparison including all rows, see [Wave 31](muse_glimmer_wave31.md).
+Independent free generation and server timings are still required to
+qualify any configuration.
+
 ## Attribution in free generation
 
 Use `--control` once per configured width to identify **new** changes

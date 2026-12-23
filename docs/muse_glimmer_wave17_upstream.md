@@ -13,8 +13,9 @@ Run only one GPU experiment at a time.
 |---|---|---|
 | A | `3b9fd6a87d176915b764676c79a238fbcb6a940a` | Pinned upstream, no forced M3 profile |
 | B | `5c4e3c9a2def8dc824980337662e19120e2543f7` | Wave 16, local M3 profile |
-| C | `8c9aa87` initial, `5977952` retention verification | B with the three fixes, diagnostics and subsequent checks |
-| D trials | `4f1672c` | Experimental kernels and adaptive policy on C, all disabled by default |
+| C | `4fe3b94aa8e0eb7603acdbc88d789f2069d50bad` | Stable ports and observability on B |
+| D trials | `3b3a702e7774174f77905e80858fae9655d99d22` | Experimental kernels and adaptive policy on C, all disabled by default |
+| Integrated | `699f08a` through `5438132` | Local Wave 17–36 experiments including C. Keep their results separate from the D trials. |
 
 The common ancestor is `6fb604c5af95a29373a97b73f7f87f991055d828`.
 B and A have 89 and 78 unique commits, respectively. Eleven files changed
@@ -29,6 +30,8 @@ dispatches, proposal routing and checkpoint planner.
 | Server audits | `8c9aa87`, `11726e3`, `5977952` | Token hashes, shape controls, numerical comparisons and invalid-ID counts in a separate probe. Use the regular binary for timing. |
 | Submission checks | `e1f04d8`, `e8168dd` | Check encode, submit and completion errors before publishing KV or output. CPU mock exercises the failure paths. |
 | Prefill reproducibility | `3290bd8`, `28a2c19` | Restrict in-place restore to completed chunks and preserve the DF2 projection boundary. `INPLACE_REUSE=lcp` reproduces the unsafe comparison for diagnosis. |
+| Cancellation | `173b6fc` | Invalidate cancelled histories even when prefill already exhausts the response budget. |
+| Stable control | `65d741e`, `4fe3b94` | Enable aligned in-place reuse by default and report the loaded Metal quantization accurately. |
 
 The environment names below have prefix `WARPGRID_MG_`. Use a fresh
 process with no candidate variables to restore the control. For a
@@ -69,7 +72,7 @@ MTL_SHADER_VALIDATION=1 tests/test_metal_kernels muse_glimmer_metal_swa_inplace_
 MTL_DEBUG_LAYER=1 tests/test_metal_kernels muse_glimmer_metal_prefix_snapshot_roundtrip
 ```
 
-The first three controls reported the following counts. The host suites
+The separate checkouts reported the following counts. The host suites
 skipped four optional GGUF fixture checks because unrelated model
 files were unavailable. These suites alone cannot certify model outputs.
 
@@ -77,7 +80,16 @@ files were unavailable. These suites alone cannot certify model outputs.
 |---|---:|---:|---:|
 | A | 513 | 84 | 262 |
 | B | 413 | 99 | 267 |
-| C initial | 418 | 100 | 294 |
+| C initial, 8c9aa87 | 418 | 100 | 294 |
+| C, 4fe3b94 | 418 | 100 | 311 |
+| D, 3b3a702 | 423 | 104 | 345 |
+| Integrated, d364457 | 433 | 102 | 391 |
+
+The Metal submission mocks passed on the final C and D builds and
+at d364457. The Elastic CPU tests passed on D. An earlier D test run
+at d9c7eb2 stopped in the GQA split test. The fixture needed the ring
+function constant specialized in its test pipeline. Commit 3b3a702
+fixed the fixture and the complete suite was rerun.
 
 Use a free loopback port. The following is the one-slot diagnostic
 configuration. For the plain control remove both draft options and leave
@@ -193,3 +205,47 @@ tokens its internal first-token times were 4345 ms with history and
 the diagnostic build. The Metal Muse in-place default therefore uses
 aligned boundaries. Snapshot-enabled restores are a separate policy.
 See [the chunk rule](muse_glimmer_wave26.md) for the cost on short prompts.
+
+## Independently switchable experiments
+
+The candidate branch is a laboratory build. Separate the choice of binary
+from enabling an experiment. A candidate is eligible only when the
+requested dispatch is observed on the intended shape, the reference IDs
+and stop reason match, and the performance check passes. No candidate
+setting below changes the plain C control.
+
+| Candidate | Source and local commit | Enable with WARPGRID_MG_ prefix | Evidence |
+|---|---|---|---|
+| D1 | #249 `c21950107d1c`, `d0252ab` | `DRAFT_FUSED=qkv`, `gate` or `both` | Count actual draft QKV and Gate/Up MPP16 calls. The control already supports SG8/16 fusion. |
+| D2 | #249, `67143a8` | `NVFP4_REUSE=all` with `NVFP4_REUSE_SCOPE=target`, `draft` or `both` | Count target and draft calls separately for M=2, 3, 4. Preserve single-row accumulation order. |
+| D3 | #249, `0bf3008` | `ATTN_LONG_SPLIT=exp` or `exp2` | Check the long full-attention split and separate reduction. Keep GQA and explicit split routes independent. |
+| D4a | #249, already covered | none | At width 6656 the M3 kernel already caches values in eight registers per thread. The upstream shape guard would miss this case. |
+| D4b | #249, `e68990e` | `ROPE=table` or `exp2` | Compare the GPU-generated divisors separately from approximate exponentiation. |
+| D4c | #249, `d03e47e`, `c30f6e5` | `ATTN_RING=1` | Hoist target ring modulus in eligible reads. Count resource-limit rejections separately. |
+| D5 | #254, command-line control | explicit `--draft-k 15` with DF2 | Server default remains 7. |
+| Elastic | #280 `3b9fd6a87d17`, `d84bf48` | `SPEC_POLICY=elastic` | Server-only, per-slot DF2 control. Verify both the status sample and actual rounds. |
+
+Unset each variable and restart to remove its effect. An explicit
+`SPEC_POLICY=fixed` bypasses width adaptation. Elastic starts a solo
+request at up to 7 candidates and caps the solo, two-, four- and larger
+batch policies at 15, 3, 2 and 1. Always respect lower user, model and
+resource limits. The controller resets for a new request. A tail scalar
+decode and an unsupported-path fallback have different accounting.
+
+The upstream #207 refactor (`6b1095535251`) concerns proposal helpers that
+are not prerequisites for these ports. No commonization-only D0 build
+was necessary. #268 (`f61d50109bac`) targets distributed inference, outside
+this single-machine experiment.
+
+```sh
+make -j8 warpgrid tools/mg_server_probe tests/test_mg_elastic tests/test_metal_kernels
+tests/test_mg_elastic
+for filter in nvfp4_reuse wave17_long_split rope_modes wave17_attn_ring e7_split_kv_unification; do
+  MTL_SHADER_VALIDATION=1 tests/test_metal_kernels "muse_glimmer_metal_$filter"
+  MTL_DEBUG_LAYER=1 tests/test_metal_kernels "muse_glimmer_metal_$filter"
+done
+```
+
+Run each validator on its own. Instrumentation can change the available
+threadgroup memory and hence the active pipeline. A validation fallback
+does not establish that the candidate executed during normal operation.
