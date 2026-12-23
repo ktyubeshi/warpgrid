@@ -378,6 +378,23 @@ def request(session, args, turn, number, steps, *, snapshot_parts=None, transpor
 
 
 
+def direct_append_plan(previous, current, allow32, allow64):
+    """Enumerate the last safe original panel independently of the C++ planner."""
+    if previous <= 2048 or current - previous < 8:
+        return None
+    base = (previous - 1) // 2048 * 2048
+    old, end = previous - base, current - base
+    if allow32 and 129 <= old < end <= 256:
+        for pos in reversed(range(base + 32, previous + 1, 32)):
+            if 65 <= current - pos <= 128:
+                return pos, 32, 4
+    if allow64 and 257 <= old < end <= 384:
+        pos = max(range(base + 64, previous + 1, 64))
+        if 33 <= current - pos <= 128:
+            return pos, 64, 1
+    return None
+
+
 def fine_append_hit(previous, current):
     if previous <= 2048 or current - previous < 8:
         return None
@@ -402,6 +419,8 @@ class Geometry:
     partial_tiles: bool = False
     nvfp4_tiles: bool = False
     fine_append: bool = False
+    direct32_append: bool = False
+    direct64_append: bool = False
 
     def tile_floor(self, rows):
         if self.nvfp4_tiles:
@@ -423,6 +442,10 @@ class Geometry:
             raise ValueError("wrong append route")
         if previous == start+2048:
             return previous
+        if (self.direct32_append or self.direct64_append) and self.partial_tiles and self.short_tiles and not self.nvfp4_tiles:
+            direct = direct_append_plan(previous, current, self.direct32_append, self.direct64_append)
+            if direct is not None:
+                return direct[0]
         if self.fine_append and self.partial_tiles and self.short_tiles and not self.nvfp4_tiles:
             fine = fine_append_hit(previous, current)
             if fine is not None:
@@ -811,6 +834,10 @@ def main(argv=None):
         del flags["nvfp4_tiles"]
     if not geo.fine_append:
         del flags["fine_append"]
+    if not geo.direct32_append:
+        del flags["direct32_append"]
+    if not geo.direct64_append:
+        del flags["direct64_append"]
     if not geo.partial_tiles:
         del flags["partial_tiles"]
     if args.split_cold or args.numeric_logits:

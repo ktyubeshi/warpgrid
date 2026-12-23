@@ -284,6 +284,7 @@ void check_short_tiled_prefill() {
             l.mlp_down_bf16 = fake(265814016);
         }
         CHECK(p->resident_bf16_bytes == 50327453696ull && supported());
+        CHECK(!model.supports_direct_tiled_append(32) && !model.supports_direct_tiled_append(64));
         deny(p->resident_bf16_mode, ink::MgResidentBf16Mode::Off);
         deny(p->resident_bf16_mode, ink::MgResidentBf16Mode::Ffn);
         deny(p->resident_bf16_effective, ink::MgResidentBf16Mode::Ffn);
@@ -461,6 +462,128 @@ void check_short_tiled_prefill() {
     for (int rows:{17,32,33,57,64,65,127,128,129,144,152,160,161,192,193,255,256,257,288,289,320,321,383,384}) {
         run_final(2048,1024,rows,false,true);
         run_final(2048,1024,rows,true,true);
+    }
+    model.draft_k=7;
+    // Direct INT4 requires its own explicit scope and cold split plan.
+    {
+        using Impl = std::remove_pointer_t<decltype(p)>;
+        using Caller = Impl::LinearCaller;
+        using Path = Impl::LinearPath;
+        auto active = [&](int panel) { return model.supports_direct_tiled_append(panel); };
+        p->df2_loaded=true;
+        CHECK(active(32) && active(64) && !active(0) && !active(128));
+        auto fail=[&](auto& field,auto bad,bool thirty_two,bool sixty_four) {
+            auto good=field;
+            field=bad;
+            CHECK(active(32)==thirty_two && active(64)==sixty_four);
+            if (!thirty_two) reject([&]{ (void)model.direct_tiled_append_scope(2048,2219,2208,68,0,2276,32); });
+            if (!sixty_four) reject([&]{ (void)model.direct_tiled_append_scope(2048,2352,2304,105,0,2409,64); });
+            field=good;
+        };
+        fail(model.draft_k,3,false,false);
+        fail(p->prefill_layers_per_command,4,false,false);
+        fail(p->gqa_balanced_split_enabled,true,false,false);
+        fail(p->gqa_attn_mode,1,false,false);
+        fail(p->prepack_eff,ink::MgPrepackMode::GateUpPair,false,false);
+        fail(p->resident_bf16_mode,ink::MgResidentBf16Mode::AllLinear,false,false);
+        fail(p->int4_psos.p_dequant_flat,s,false,false);
+        fail(bank.p_qkvg32,nil,false,true);
+        fail(bank.p_gate_up32,nil,false,true);
+        fail(bank.p_gemm32,nil,false,true);
+        fail(bank.p_qkvg64,nil,true,false);
+        fail(bank.p_gate_up64,nil,true,false);
+        fail(bank.p_gemm64,nil,true,false);
+        fail(p->p_attn_gqa_reduce,nil,false,true);
+        fail(p->d_attn_part_ml,nil,false,true);
+        fail(p->d_attn_part_o,nil,false,true);
+        MgFakeResidentBuffer* scratch=[MgFakeResidentBuffer new];
+        scratch.length=1023*32*128*4;
+        fail(p->d_attn_part_o,(id<MTLBuffer>)scratch,false,true);
+        auto small=(id<MTLComputePipelineState>)[MgFakeSubmission new];
+        ((MgFakeSubmission*)small).maxThreads=127;
+        fail(bank.p_gemm32,small,false,true);
+        ((MgFakeSubmission*)small).maxThreads=255;
+        fail(bank.p_gemm64,small,true,false);
+        for (auto [base,prev,pos,rows,slot,end,panel] : std::vector<std::array<int,7>>{
+                {0,171,160,68,0,228,32},{2048,2219,2208,68,1,2276,32},
+                {2048,2219,2208,68,0,2276,64},{2048,2219,2208,68,0,2276,0},
+                {2048,2219,2208,67,0,2276,32},{2048,2219,2208,64,0,2272,32},
+                {2048,2176,2144,89,0,2233,32},{2048,2295,2272,80,0,2352,32},
+                {2048,2305,2304,32,0,2336,64},{2048,2409,2368,98,0,2466,64},
+                {2048,3146,3144,59,0,3203,32},{2048,2219,2208,68,0,2276,128},
+                {16384,16555,16544,68,0,16612,32},{INT32_MIN,INT32_MAX,0,1,0,INT32_MAX,32}}) {
+            reject([&]{ (void)model.direct_tiled_append_scope(base,prev,pos,rows,slot,end,panel); });
+        }
+        auto run_direct=[&](int base,int old,int end,int skip,int panel,bool logits,bool df2) {
+            const int pos=base+skip, rows=end-skip;
+            const bool narrow=panel==32;
+            const auto path=narrow?Path::Mpp32:Path::Mpp64;
+            auto count=[&](Caller caller) { return p->linear_caller_path[size_t(caller)][size_t(path)]; };
+            p->df2_loaded=df2;
+            p->df2_fusion_enabled=!logits;
+            bank.p_qkvg32=bank.p_gate_up32=bank.p_gemm32=narrow?watch:s;
+            bank.p_qkvg64=bank.p_gate_up64=bank.p_gemm64=narrow?s:watch;
+            cmd.watchedGroupsY=cmd.watchedThreads=0;
+            cmd.watchSingleY=false;
+            reset();
+            {
+                auto scope=model.direct_tiled_append_scope(base,base+old,pos,rows,0,base+end,panel);
+                CHECK(p->short_tile.direct_panel==panel && p->short_tile.cold_rows==unsigned(end));
+                reject([&]{ model.forward_kv_only(ids.data(),rows,pos); });
+                reject([&]{ (void)model.fine_tiled_append_scope(base,base+old,pos,rows,0,base+end); });
+                reject([&]{ (void)model.forward_and_greedy(ids.data(),rows-1,pos); });
+                if (logits) {
+                    std::vector<float> scores;
+                    model.forward_logits(ids.data(),rows,pos,scores);
+                    CHECK(scores.size()==128);
+                } else (void)model.forward_and_greedy(ids.data(),rows,pos);
+                CHECK(p->attn_gqa_devq64_calls==52 && p->attn_gqa_splitkv_calls==(narrow?52u:0u));
+                CHECK(p->attn_splits_act_min==(narrow?4u:1u) && p->attn_splits_act_min==p->attn_splits_act_max);
+                CHECK(p->qkvg_mpp32_calls==(narrow?52u:0u) && p->gate_up_mpp32_calls==p->qkvg_mpp32_calls);
+                CHECK(p->qkvg_mpp64_calls==(narrow?0u:52u) && p->gate_up_mpp64_calls==p->qkvg_mpp64_calls);
+                CHECK(count(Caller::TargetOProj)==52 && count(Caller::TargetMlpDn)==52);
+                CHECK(!p->last_layer_kv_stop_chunks && p->target_lm_head_calls==1);
+                if (df2) {
+                    reject([&]{ model.commit_dspark_context(rows-1,pos); });
+                    model.commit_dspark_context(rows,pos);
+                    CHECK(model.has_pending_dspark_commit()==!logits);
+                    if (!logits) CHECK(p->pending_df2_commit.cold_rows==unsigned(end));
+                }
+            }
+            CHECK(!p->short_tile.rows && !p->short_tile.direct_panel);
+            model.flush_pending_dspark_commit();
+            CHECK(!model.has_pending_dspark_commit() && !p->dequant_calls);
+            CHECK(count(Caller::Df2Ctx)==(df2?3u:0u));
+            CHECK(!p->linear_caller_path[size_t(Caller::TargetMlpDn)][size_t(Path::Mpp32SplitK)]);
+            CHECK(!p->linear_caller_path[size_t(Caller::Df2Ctx)][size_t(Path::Mpp32SplitK)]);
+            CHECK(cmd.watchedGroupsY==(df2?211u:208u)*((rows+panel-1)/panel));
+            CHECK(cmd.watchedThreads==(narrow?128u:256u));
+            reset();
+            // Same physical shape outside scope must retain the ordinary plan.
+            (void)model.forward_and_greedy(ids.data(),rows,pos);
+            CHECK(p->qkvg_mpp32_calls==52 && p->gate_up_mpp32_calls==52 && !p->qkvg_mpp64_calls);
+            CHECK(p->attn_splits_act_min>4 && p->attn_gqa_splitkv_calls==52);
+        };
+        run_direct(2048,133,190,96,32,false,true);
+        run_direct(2048,190,247,160,32,true,true);
+        run_direct(10240,171,228,160,32,false,true);
+        run_direct(2048,129,193,128,32,true,false);
+        run_direct(2048,129,256,128,32,false,true);
+        run_direct(2048,257,289,256,64,true,false);
+        run_direct(10240,304,361,256,64,false,true);
+        run_direct(2048,320,384,320,64,true,true);
+        run_direct(2048,257,384,256,64,false,true);
+        p->df2_loaded=true;
+        set_fault(cmd,Fault::Failed);
+        bool failed=false;
+        try {
+            auto hold=model.direct_tiled_append_scope(2048,2219,2208,68,0,2276,32);
+            (void)model.forward_and_greedy(ids.data(),68,2208);
+        } catch (const std::runtime_error&) { failed=true; }
+        CHECK(failed && !p->short_tile.rows && !p->short_tile.direct_panel && !model.has_pending_dspark_commit());
+        set_fault(cmd,Fault::None);
+        bank.p_qkvg32=bank.p_gate_up32=bank.p_gemm32=s;
+        bank.p_qkvg64=bank.p_gate_up64=bank.p_gemm64=s;
     }
     run_final(2048,512,17,false,false);     // 529-row cold, 17-row panel
     run_final(14336,1920,127,true,false);   // 2047-row cold, 127-row panel

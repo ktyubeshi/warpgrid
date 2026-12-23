@@ -61,6 +61,8 @@ struct MgTiledOptions {
     bool append_tiles = false;
     bool partial_tiles = false;
     bool fine_append = false;
+    bool direct32_append = false;
+    bool direct64_append = false;
 
     int minimum_rows(int base, int rows) const {
         if (!short_tiles) return kMgReuseMinRows;
@@ -70,6 +72,47 @@ struct MgTiledOptions {
             ? kMgReuseMinPartialRows : kMgReuseMinRows;
     }
 };
+
+// Each direct INT4 mode requires both cold calls in the same projection
+// and attention band. Exclude the 65..128 band where scratch clamps the
+// number of splits differently for different cold lengths.
+struct MgDirectAppendPlan {
+    int hit = 0;
+    int panel = 0;
+};
+
+inline MgDirectAppendPlan mg_direct_append_plan(int base, int previous, int prompt,
+                                                bool allow32, bool allow64) {
+    if (base < kMgReuseChunk || base % kMgReuseChunk || previous <= base ||
+        prompt <= previous || prompt - base >= kMgReuseMinRows || prompt - previous < 8)
+        return {};
+    const int old = previous - base, end = prompt - base;
+    if (allow32 && old >= 129 && end <= 256) {
+        // Down and DF2 FC can split K at physical M <= 64.
+        const int skip = std::min(old, end - 65) / 32 * 32;
+        if (skip > 0 && end - skip <= 128) return {base + skip, 32};
+    }
+    if (allow64 && old >= 257) {
+        const int skip = old / 64 * 64;
+        if (end - skip >= 33 && end - skip <= 128) return {base + skip, 64};
+    }
+    return {};
+}
+
+inline int mg_direct_append_resume(int base, int previous, int hit, int pos, int rows, int prompt,
+                                   bool allow32, bool allow64) {
+    if (base < kMgReuseChunk || hit <= base || pos != hit || prompt <= pos || rows != prompt - pos)
+        return 0;
+    const auto plan = mg_direct_append_plan(base, previous, prompt, allow32, allow64);
+    return plan.hit == hit ? plan.panel : 0;
+}
+
+inline bool mg_direct_append_attention(const MgAttnPlan& plan, int panel) {
+    const uint32_t splits = panel == 32 ? 4u : 1u;
+    return (panel == 32 || panel == 64) && plan.kernel == MgAttnKernel::GqaDevq64 &&
+           plan.splits_requested == splits && plan.splits_actual == splits &&
+           plan.uses_reduce == (splits > 1) && plan.fallback_reason == MgAttnFallback::None;
+}
 
 // A strict append can reuse a prefix of the final BF16 panel. Its
 // eight-row alignment also preserves the four-query DevQ64 groups.
@@ -110,6 +153,11 @@ inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt,
     const int before = previous_prompt - aligned;
     const int after = prompt - aligned;
     if (options.append_tiles && candidate >= previous_prompt && after > before) {
+        if ((options.direct32_append || options.direct64_append) && options.short_tiles && options.partial_tiles) {
+            const auto plan = mg_direct_append_plan(aligned, previous_prompt, prompt,
+                                                    options.direct32_append, options.direct64_append);
+            if (plan.hit) return plan.hit;
+        }
         if (options.fine_append && options.short_tiles && options.partial_tiles) {
             const int fine = mg_fine_append_hit(aligned, previous_prompt, prompt);
             if (fine) return fine;

@@ -17526,6 +17526,59 @@ int main(int argc, char** argv) {
         }
 
         const MgTiledOptions partial{.short_tiles=true, .append_tiles=true, .partial_tiles=true};
+        // The direct routes are separate, opt-in proof domains. Enumerate
+        // whole panels independently of the production arithmetic.
+        auto direct = partial;
+        for (int mask=0; mask<4; ++mask) {
+            direct.direct32_append = mask & 1;
+            direct.direct64_append = mask & 2;
+            for (int old=1; old<=384; ++old) for (int end=old+1; end<=385; ++end) {
+                const int base=10240, previous=base+old, prompt=base+end;
+                int panel=0, expect=base;
+                if ((mask & 1) && old>=129 && end<=256 && end-old>=8) {
+                    for (int p=32; p<=old; p+=32) if (65<=end-p && end-p<=128) {
+                        expect=base+p;
+                        panel=32;
+                    }
+                }
+                if ((mask & 2) && old>=257 && end<=384 && end-old>=8) {
+                    const int tail=end-old+old%64;
+                    if (33<=tail && tail<=128) { expect=prompt-tail; panel=64; }
+                }
+                const int hit=mg_tiled_prefill_hit(previous,base,previous,prompt,direct);
+                EXPECT_EQ(hit,expect);
+                EXPECT_EQ(mg_direct_append_resume(base,previous,hit,hit,prompt-hit,prompt,
+                          direct.direct32_append,direct.direct64_append),panel);
+                EXPECT_EQ(mg_tiled_prefill_hit(previous+1,base,previous,prompt,direct),expect);
+                EXPECT_EQ(mg_tiled_prefill_hit(previous-1,base,previous,prompt,direct),base);
+            }
+        }
+        // A strict append can follow another direct append. Do not consume
+        // generated tokens, even if their first IDs match the new suffix.
+        EXPECT_EQ(mg_tiled_prefill_hit(2182,2048,2181,2238,direct),2144);
+        EXPECT_EQ(mg_tiled_prefill_hit(2239,2048,2238,2295,direct),2208);
+        EXPECT_EQ(mg_tiled_prefill_hit(2352,2048,2352,2409,direct),2304);
+        EXPECT_EQ(mg_tiled_prefill_hit(2219,2048,2219,2276,partial),2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(171,0,171,228,direct),0);
+        EXPECT_EQ(mg_tiled_prefill_hit(2219,2048,2219,2219,direct),2048);
+        EXPECT_EQ(mg_tiled_prefill_hit(2466,2048,2466,2523,direct),2048);
+        for (int omit=0; omit<3; ++omit) {
+            auto off=direct;
+            off.short_tiles=omit!=0; off.partial_tiles=omit!=1; off.append_tiles=omit!=2;
+            EXPECT_EQ(mg_tiled_prefill_hit(2219,2048,2219,2276,off),2048);
+        }
+        EXPECT_EQ(mg_checked_prefill_hit(2208,true,[](int p){return p==2048;},2048),2048);
+        EXPECT_EQ(mg_checked_prefill_hit(2208,true,[](int){return false;},2048),0);
+        EXPECT_EQ(mg_direct_append_resume(2048,2219,2208,2209,67,2276,true,true),0);
+        EXPECT_EQ(mg_direct_append_resume(2048,2219,2208,2208,67,2276,true,true),0);
+        for (int v : {INT32_MIN,-1,0,INT32_MAX}) {
+            EXPECT_EQ(mg_direct_append_plan(v,INT32_MIN,INT32_MAX,true,true).hit,0);
+            EXPECT_EQ(mg_direct_append_resume(v,v,v,v,1,INT32_MAX,true,true),0);
+        }
+        direct.fine_append=true;
+        EXPECT_EQ(mg_tiled_prefill_hit(3146,2048,3146,3203,direct),3144);
+        EXPECT_EQ(mg_tiled_prefill_hit(2219,2048,2219,2276,direct),2208);
+        EXPECT_EQ(mg_tiled_prefill_hit(2352,2048,2352,2409,direct),2304);
         const MgTiledOptions fine{.short_tiles=true, .append_tiles=true, .partial_tiles=true, .fine_append=true};
         for (int a : {384,385,386,390,391,392,418,475,511,512,513,1040,1098,1383,1919,1990,1999,2047}) {
             const int prior = 2048+a;

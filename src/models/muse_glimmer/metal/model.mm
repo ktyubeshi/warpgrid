@@ -874,6 +874,7 @@ struct MuseGlimmerModel::Impl {
         int pos = 0, rows = 0;
         uint32_t cold_rows = 0;
         bool forwarded = false, committed = false;
+        int direct_panel = 0;
         void validate(int start, int count, int slot, bool kv_only = false) const {
             if (rows && (slot || pos != start || count != rows || forwarded ||
                          (kv_only && cold_rows != kMgReuseChunk)))
@@ -3952,8 +3953,15 @@ struct MuseGlimmerModel::Impl {
         const uint32_t original = cold_rows ? cold_rows : T;
         const auto plan = make_attn_plan(lw, cfg, original, start_pos - (original - T),
                                          Hq, Hkv, HD, gqa_attn_mode);
-        if (cold_rows && !mg_tiled_attention(plan))
-            throw std::logic_error("short tile requires unsplit DevQ64");
+        if (cold_rows) {
+            if (short_tile.direct_panel) {
+                if (cold_rows != short_tile.cold_rows || start_pos != uint32_t(short_tile.pos) ||
+                    T != uint32_t(short_tile.rows) || !mg_direct_append_attention(plan, short_tile.direct_panel))
+                    throw std::logic_error("invalid MuseGlimmer direct attention dispatch");
+            } else if (!mg_tiled_attention(plan)) {
+                throw std::logic_error("short tile requires unsplit DevQ64");
+            }
+        }
         const uint32_t sp = plan.splits_actual;
         const uint32_t G = (Hkv > 0u && Hq >= Hkv && (Hq % Hkv) == 0u) ? (Hq / Hkv) : 1u;
 
@@ -7298,6 +7306,51 @@ MuseGlimmerModel::fine_tiled_append_scope(int base, int previous, int pos, int r
     if (impl_->trace_dispatch)
         fprintf(stderr, "[mg-fine-append] previous=%d pos=%d rows=%d\n", previous, pos, rows);
     impl_->short_tile = {pos, rows, uint32_t(prompt_end - base)};
+    return ShortTiledPrefillScope(this);
+}
+
+bool MuseGlimmerModel::supports_direct_tiled_append(int panel) const {
+    static_assert(Impl::kPrefillMpp32Max == 256 && Impl::kPrefillMpp64Max == 384 &&
+                  Impl::kPrefillMpp32SplitkMax == 64);
+    // Reuse the stock model, quantization, KV and DF2 checks. This capability
+    // does not depend on whether fine BF16 append is enabled in the server.
+    if ((panel != 32 && panel != 64) || !supports_fine_tiled_append()) return false;
+    const auto& p = *impl_;
+    const auto& bank = p.int4_psos;
+    const auto ready = [](id<MTLComputePipelineState> ps, NSUInteger threads) {
+        return ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= threads;
+    };
+    if (panel == 32)
+        return ready(bank.p_qkvg32, 128) && ready(bank.p_gate_up32, 128) && ready(bank.p_gemm32, 128) &&
+               ready(p.p_attn_gqa_reduce, 128) && p.attn_scratch_records_per_head(32) >= 4u * 256u;
+    return ready(bank.p_qkvg64, 256) && ready(bank.p_gate_up64, 256) && ready(bank.p_gemm64, 256);
+}
+
+MuseGlimmerModel::ShortTiledPrefillScope
+MuseGlimmerModel::direct_tiled_append_scope(int base, int previous, int pos, int rows, int slot,
+                                           int prompt_end, int panel) {
+    auto& p = *impl_;
+    if (p.short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
+    if (slot || prompt_end > max_seq_len || (panel != 32 && panel != 64) ||
+        mg_direct_append_resume(base, previous, pos, pos, rows, prompt_end, panel == 32, panel == 64) != panel)
+        throw std::invalid_argument("invalid MuseGlimmer direct append");
+    if (!supports_direct_tiled_append(panel))
+        throw std::logic_error("unsupported MuseGlimmer direct append");
+    // Check the actual loaded PSOs, query capacity and split scratch for
+    // each of the two complete calls before encoding the first resumed row.
+    for (const auto& l : p.layers) {
+        for (int count : {previous - base, prompt_end - base}) {
+            const auto plan = p.make_attn_plan(l, cfg, count, base, cfg.num_attention_heads,
+                                               cfg.num_key_value_heads, cfg.head_dim, p.gqa_attn_mode);
+            if (!mg_direct_append_attention(plan, panel))
+                throw std::logic_error("mismatched MuseGlimmer direct attention plan");
+        }
+    }
+    if (p.trace_dispatch)
+        fprintf(stderr, "[mg-direct-append] panel=%d previous=%d pos=%d rows=%d splits=%d\n",
+                panel, previous, pos, rows, panel == 32 ? 4 : 1);
+    p.short_tile = {pos, rows, uint32_t(prompt_end - base)};
+    p.short_tile.direct_panel = panel;
     return ShortTiledPrefillScope(this);
 }
 
