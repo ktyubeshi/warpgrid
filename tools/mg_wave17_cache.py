@@ -378,6 +378,16 @@ def request(session, args, turn, number, steps, *, snapshot_parts=None, transpor
 
 
 
+def fine_append_hit(previous, current):
+    if previous <= 2048 or current - previous < 8:
+        return None
+    start = (previous - 1) // 2048 * 2048
+    if previous - start < 385 or current >= start + 2048:
+        return None
+    pos = next(i for i in range(previous, previous-8, -1) if i % 8 == 0)
+    return pos if 33 <= current - pos <= 128 else None
+
+
 @dataclass(frozen=True)
 class Geometry:
     window: int
@@ -391,6 +401,7 @@ class Geometry:
     append_tiles: bool = False
     partial_tiles: bool = False
     nvfp4_tiles: bool = False
+    fine_append: bool = False
 
     def tile_floor(self, rows):
         if self.nvfp4_tiles:
@@ -412,6 +423,10 @@ class Geometry:
             raise ValueError("wrong append route")
         if previous == start+2048:
             return previous
+        if self.fine_append and self.partial_tiles and self.short_tiles and not self.nvfp4_tiles:
+            fine = fine_append_hit(previous, current)
+            if fine is not None:
+                return fine
         if not start or previous-start < 512:
             return start
         end = min(current, start+2048)
@@ -794,6 +809,8 @@ def main(argv=None):
         del flags["append_tiles"]
     if not geo.nvfp4_tiles:
         del flags["nvfp4_tiles"]
+    if not geo.fine_append:
+        del flags["fine_append"]
     if not geo.partial_tiles:
         del flags["partial_tiles"]
     if args.split_cold or args.numeric_logits:

@@ -413,7 +413,7 @@ void check_short_tiled_prefill() {
 
     // Count actual y groups for all adaptive QKVG, GEMM and SwiGLU panels.
     // An assistant adds FC and two context projections to the 52*5 calls.
-    auto run_final=[&](int base,int skip,int rows,bool logits,bool df2) {
+    auto run_final=[&](int base,int skip,int rows,bool logits,bool df2,int previous=0) {
         const int pos=base+skip, end=pos+rows;
         p->df2_loaded=df2;
         p->df2_fusion_enabled=!logits;
@@ -426,7 +426,8 @@ void check_short_tiled_prefill() {
         cmd.watchedGroupsY=cmd.watchedThreads=0;
         cmd.watchSingleY=rows<128;
         {
-            auto hold=model.short_final_tiled_prefill_scope(base,pos,rows,0,end);
+            auto hold=previous ? model.fine_tiled_append_scope(base,base+previous,pos,rows,0,end)
+                               : model.short_final_tiled_prefill_scope(base,pos,rows,0,end);
             reject([&]{ (void)model.short_tiled_prefill_scope(0,1920,128,0); });
             reject([&]{ model.forward_kv_only(ids.data(),rows,pos); });
             CHECK(p->short_tile.cold_rows==unsigned(end-base));
@@ -463,6 +464,25 @@ void check_short_tiled_prefill() {
     }
     run_final(2048,512,17,false,false);     // 529-row cold, 17-row panel
     run_final(14336,1920,127,true,false);   // 2047-row cold, 127-row panel
+    model.draft_k=7;
+    CHECK(model.supports_fine_tiled_append());
+    p->gqa_balanced_split_enabled=true;
+    CHECK(!model.supports_fine_tiled_append());
+    p->gqa_balanced_split_enabled=false;
+    for (int n : {33,57,59,64,65,127,128}) {
+        run_final(2048,1096,n,false,true,1098);
+        run_final(10240,1096,n,true,true,1098);
+    }
+    run_final(2048,384,33,true,false,385);
+    reject([&]{ (void)model.fine_tiled_append_scope(2048,3146,3145,58,0,3203); });
+    reject([&]{ (void)model.fine_tiled_append_scope(2048,3146,3144,59,1,3203); });
+    reject([&]{ (void)model.fine_tiled_append_scope(2048,3146,3144,60,0,3203); });
+    reject([&]{ (void)model.fine_tiled_append_scope(2048,3146,3144,32,0,3176); });
+    p->df2_loaded=true;
+    model.draft_k=15;
+    CHECK(!model.supports_fine_tiled_append());
+    reject([&]{ (void)model.fine_tiled_append_scope(2048,3146,3144,59,0,3203); });
+    model.draft_k=7;
     run_final(2048,384,129,false,false);    // 513-row cold lower bound
     run_final(14336,1792,255,true,false);   // 2047-row cold upper bound
     set_fault(cmd,Fault::Failed);

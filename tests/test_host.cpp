@@ -17526,6 +17526,30 @@ int main(int argc, char** argv) {
         }
 
         const MgTiledOptions partial{.short_tiles=true, .append_tiles=true, .partial_tiles=true};
+        const MgTiledOptions fine{.short_tiles=true, .append_tiles=true, .partial_tiles=true, .fine_append=true};
+        for (int a : {384,385,386,390,391,392,418,475,511,512,513,1040,1098,1383,1919,1990,1999,2047}) {
+            const int prior = 2048+a;
+            for (int delta=1; delta<=144; ++delta) {
+                const int n = prior+delta, row = prior - prior%8;
+                const int suffix = n-row;
+                const int stock = mg_tiled_prefill_hit(prior,2048,prior,n,partial);
+                const bool eligible = a>=385 && n<4096 && delta>=8 && suffix>=33 && suffix<=128;
+                const int planned = mg_tiled_prefill_hit(prior,2048,prior,n,fine);
+                EXPECT_EQ(planned,eligible ? row : stock);
+                EXPECT_TRUE(planned<=prior && planned>=stock);
+                EXPECT_EQ(mg_tiled_prefill_hit(prior+1,2048,prior,n,fine),planned);
+                EXPECT_EQ(mg_tiled_prefill_hit(prior-1,2048,prior,n,fine),2048);
+                EXPECT_EQ(mg_fine_append_resume(2048,prior,planned,planned,n-planned,n),eligible);
+                EXPECT_TRUE(!mg_fine_append_resume(2048,prior,planned,planned+1,n-planned,n));
+            }
+        }
+        EXPECT_EQ(mg_tiled_prefill_hit(1098,0,1098,1155,fine),0);
+        EXPECT_EQ(mg_tiled_prefill_hit(3146,2048,3146,3203,fine),3144);
+        EXPECT_EQ(mg_tiled_prefill_hit(3146,2048,3146,3203,partial),3072);
+        EXPECT_EQ(mg_tiled_prefill_hit(3146,2048,3203,3203,fine),3072);
+        EXPECT_EQ(mg_fine_append_hit(INT32_MIN, INT32_MAX, 0),0);
+        EXPECT_EQ(mg_fine_append_hit(0, INT32_MIN, INT32_MAX),0);
+        EXPECT_TRUE(!mg_fine_append_resume(INT32_MIN,0,INT32_MIN,INT32_MIN,1,0));
         EXPECT_EQ(mg_tiled_prefill_hit(3072, 2048, 3072, 3224, partial), 3072);
         EXPECT_EQ(mg_tiled_prefill_hit(3072, 2048, 3072, 3224, with_append), 2816);
         EXPECT_EQ(mg_tiled_prefill_hit(3223, 2048, 3224, 3224, partial), 3200);

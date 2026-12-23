@@ -109,6 +109,44 @@ class LongContext(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     long.cache.verify_tile(geo, 1, n-1, n-1, n-15, wrong)
 
+    def test_fine_append_controls(self):
+        opts = ["--model", "m", "--out", "o", "--grow-to", "0", "--draft-k", "7", "--dflash2", "a",
+                "--inplace-reuse", "exact+tiled", "--short-tiles", "--partial-tiles", "--append-tiles", "--fine-append"]
+        for flags in (opts[:-2]+opts[-1:], opts+["--draft-k", "15"], opts+["--layers-per-command", "4"],
+                      opts+["--resident-tiles"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                long.options(flags, edits=True)
+        args = long.options(opts, edits=True)
+        self.assertEqual((args.prepack, args.resident_bf16), ("off", "off"))
+        observer = long.Progress(args)
+        env = {}
+        observer.configure(env)
+        self.assertEqual(env["WARPGRID_MG_FINE_APPEND"], "1")
+        self.assertEqual(env["WARPGRID_MG_PREPACK"], "off")
+        geo = long.cache.Geometry(2048, 10240, 2048, 10240, 2048, True, True, short_tiles=True,
+                                  append_tiles=True, partial_tiles=True, fine_append=True)
+        for a,delta,expected in ((1098,57,1096),(385,33,384),(384,57,0),(1098,7,1024),
+                                 (1040,128,1040),(1040,129,1024),(1991,57,1920),(2048,57,2048)):
+            self.assertEqual(geo.append_hit(2048+a, 2048+a+delta), 2048+expected)
+        self.assertEqual(geo.append_hit(1098, 1155), 0)
+        for missing in ("target", "assistant", "fine", None):
+            c = long.ShortTiles(True, True, partial=True, fine=True)
+            for tag in ["short_tiled_prefill","partial_tiled_prefill","fine_append"]:
+                c.observe(f"[mg-startup] {tag}=1 requested=1".encode())
+            if missing != "fine":
+                c.observe(b"[mg-fine-append] previous=3146 pos=3144 rows=59")
+            if missing != "target":
+                c.observe(b"[mg-short-final] pos=3144 rows=59 cold=1155 need=last_greedy")
+            if missing != "assistant":
+                c.observe(b"[mg-short-final-df2] pos=3144 rows=59 cold=1155")
+            row = dict(prompt_count=3203, cached=3144, lcp=3146, prompt_length_delta=57, prefill_rows=[59])
+            if missing:
+                with self.assertRaisesRegex(ValueError, "missing"):
+                    c.check(row)
+            else:
+                c.check(row)
+                self.assertEqual(row["short_tile_rows"], 59)
+
     def test_sse_scores_visible_text_only(self):
         parts = [dict(choices=[dict(delta=dict(reasoning_content="11111,22222,33333"))]),
                  dict(choices=[dict(delta=dict(content="11111, 22222,"))]),

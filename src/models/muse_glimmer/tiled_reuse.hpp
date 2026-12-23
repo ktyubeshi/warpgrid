@@ -60,6 +60,7 @@ struct MgTiledOptions {
     bool short_tiles = false;
     bool append_tiles = false;
     bool partial_tiles = false;
+    bool fine_append = false;
 
     int minimum_rows(int base, int rows) const {
         if (!short_tiles) return kMgReuseMinRows;
@@ -69,6 +70,24 @@ struct MgTiledOptions {
             ? kMgReuseMinPartialRows : kMgReuseMinRows;
     }
 };
+
+// A strict append can reuse a prefix of the final BF16 panel. Its
+// eight-row alignment also preserves the four-query DevQ64 groups.
+// Both complete calls must select adaptive prefill. The new suffix
+// must use the validated single SG8 panel (64 or 128 rows).
+inline int mg_fine_append_hit(int base, int previous, int prompt) {
+    if (base < kMgReuseChunk || base % kMgReuseChunk || previous <= base ||
+        prompt <= previous || prompt - base >= kMgReuseChunk ||
+        previous - base < kMgReuseMinRows || prompt - previous < 8) return 0;
+    const int pos = previous - previous % 8;
+    const int rows = prompt - pos;
+    return rows >= 33 && rows <= 128 ? pos : 0;
+}
+
+inline bool mg_fine_append_resume(int base, int previous, int hit, int pos, int rows, int prompt) {
+    return base >= kMgReuseChunk && pos > base && pos == hit && prompt > pos && rows == prompt - pos &&
+           mg_fine_append_hit(base, previous, prompt) == hit;
+}
 
 // A strict conversation append can keep complete original 128-row panels
 // from a completed final call. Never enter generated rows, the old tail
@@ -90,8 +109,13 @@ inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt,
         previous_prompt <= aligned || prompt <= aligned) return aligned;
     const int before = previous_prompt - aligned;
     const int after = prompt - aligned;
-    if (options.append_tiles && candidate >= previous_prompt && after > before)
+    if (options.append_tiles && candidate >= previous_prompt && after > before) {
+        if (options.fine_append && options.short_tiles && options.partial_tiles) {
+            const int fine = mg_fine_append_hit(aligned, previous_prompt, prompt);
+            if (fine) return fine;
+        }
         return mg_append_prefill_hit(aligned, before, after, options);
+    }
     if ((before <= kMgReuseChunk || after <= kMgReuseChunk) && before != after) return aligned;
     const int rows = std::min(kMgReuseChunk, after);
     // Short first prompts may use legacy attention even above the MPP threshold.

@@ -193,6 +193,7 @@ class OpenAIServer : public HttpServerBase {
         std::atomic<int> assigned_slot{-1};
         int pos = 0;
         int cached_tokens = 0;
+        int append_from = 0;  // Completed prompt at fine-append admission.
         int32_t hit_snap_id = -1;
         bool in_place_hit = false;
         int matched_prefix = 0;
@@ -305,6 +306,16 @@ class OpenAIServer : public HttpServerBase {
         }();
         if (partial_mode && !std::strcmp(partial_mode, "1"))
             fprintf(stderr, "[mg-startup] partial_tiled_prefill=%d requested=1\n", int(partial_tiles));
+        const char* fine_mode = request_tiles ? std::getenv("WARPGRID_MG_FINE_APPEND") : nullptr;
+        const bool fine_requested = fine_mode && !std::strcmp(fine_mode, "1");
+        const bool fine_append = [&] {
+            if constexpr (requires(ModelT& m) { m.supports_fine_tiled_append();
+                                               m.fine_tiled_append_scope(0, 0, 0, 0, 0, 0); })
+                return fine_requested && partial_tiles && append_tiles && model_.supports_fine_tiled_append();
+            return false;
+        }();
+        if (fine_requested)
+            fprintf(stderr, "[mg-startup] fine_append=%d requested=1\n", int(fine_append));
         if (request_tiles || request_exact) {
             const char* effective = replay_enabled ? (tiled_prefill ? "exact+tiled" : "exact")
                                                    : (tiled_prefill ? "tiled" : "aligned");
@@ -313,9 +324,9 @@ class OpenAIServer : public HttpServerBase {
 #else
         constexpr bool nvfp4_tiles = false;
         constexpr bool mg_metal = false, align_prefill = false, tiled_prefill = false, replay_enabled = false;
-        constexpr bool short_tiles = false, append_tiles = false, partial_tiles = false;
+        constexpr bool short_tiles = false, append_tiles = false, partial_tiles = false, fine_append = false;
 #endif
-        const MgTiledOptions tile_options{short_tiles, append_tiles, partial_tiles};
+        const MgTiledOptions tile_options{short_tiles, append_tiles, partial_tiles, fine_append};
         std::vector<int> slot_chunk_end(align_prefill ? max_slots : 0, 0);
         std::vector<int> slot_prompt_end(tiled_prefill ? max_slots : 0, 0);
         std::vector<MgGreedyReplay> greedy_replay(replay_enabled ? max_slots : 0);
@@ -789,6 +800,7 @@ class OpenAIServer : public HttpServerBase {
                         // Replays preserve both original boundaries. An append
                         // can promote only the prefix certified at admission.
                         const bool replay = replay_enabled && inplace_hit && inplace_hit == (int)req_cview.size();
+                        req->append_from = fine_append && !replay ? slot_prompt_end[best_slot] : 0;
                         if (align_prefill && !replay) {
                             slot_chunk_end[best_slot] = tiled_prefill
                                 ? inplace_hit - inplace_hit % kMgReuseChunk : inplace_hit;
@@ -1254,6 +1266,8 @@ class OpenAIServer : public HttpServerBase {
                 bool encoder_only = splan.encoder_only;
                 bool last = (p + n == plen);
                 const bool replay = replay_enabled && r->in_place_hit && r->cached_tokens == plen;
+                const bool fine_step = fine_append && last && !replay && !encoder_only && r->images.empty() &&
+                    mg_fine_append_resume(slot_chunk_end[r->slot_id], r->append_from, r->cached_tokens, p, n, plen);
                 // A short suffix must use the original large projection and
                 // attention routes, including any deferred assistant commit.
                 [[maybe_unused]] auto tile_scope = [&] {
@@ -1262,6 +1276,10 @@ class OpenAIServer : public HttpServerBase {
                         if (short_tiles && !replay && p == r->cached_tokens && p % kMgReuseChunk &&
                             n < kMgReuseMinRows) {
                             const int base = slot_chunk_end[r->slot_id];
+                            if constexpr (requires { model_.fine_tiled_append_scope(0, 0, 0, 0, 0, 0); }) {
+                                if (fine_step)
+                                    return model_.fine_tiled_append_scope(base, r->append_from, p, n, r->slot_id, plen);
+                            }
                             if constexpr (requires { model_.short_final_tiled_prefill_scope(0, 0, 0, 0, 0); }) {
                                 if (partial_tiles && !encoder_only && last &&
                                     mg_short_final_resume(base, r->cached_tokens, p, n, plen))
@@ -1318,7 +1336,7 @@ class OpenAIServer : public HttpServerBase {
                     continue;
                 }
                 const bool tile_complete = tiled_prefill && !replay && r->images.empty() && !encoder_only &&
-                    mg_tiled_complete_step(slot_chunk_end[r->slot_id], r->cached_tokens, p, n, plen, tile_options);
+                    (fine_step || mg_tiled_complete_step(slot_chunk_end[r->slot_id], r->cached_tokens, p, n, plen, tile_options));
                 if constexpr (requires { model_.last_prefill_logits(); model_.cfg.vocab_size; }) {
                     if (replay_enabled && !replay && last && !encoder_only && MgGreedyReplay::eligible(*r) &&
                         (tiled_prefill ? tile_complete : p == slot_chunk_end[r->slot_id]) &&

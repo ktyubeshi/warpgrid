@@ -7279,6 +7279,28 @@ bool MuseGlimmerModel::supports_short_tiled_prefill_reuse() const {
     return true;
 }
 
+bool MuseGlimmerModel::supports_fine_tiled_append() const {
+    const auto& p = *impl_;
+    return p.resident_bf16_mode == MgResidentBf16Mode::Off &&
+           p.prepack_eff == MgPrepackMode::Off && !p.prefill_layers_per_command &&
+           !p.int4_psos.p_dequant_flat && p.gqa_attn_mode == -1 && !p.gqa_balanced_split_enabled &&
+           (!p.df2_loaded || draft_k == 7) && supports_short_final_tiled_prefill_reuse();
+}
+
+MuseGlimmerModel::ShortTiledPrefillScope
+MuseGlimmerModel::fine_tiled_append_scope(int base, int previous, int pos, int rows, int slot, int prompt_end) {
+    if (impl_->short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
+    if (slot || prompt_end > max_seq_len ||
+        !mg_fine_append_resume(base, previous, pos, pos, rows, prompt_end))
+        throw std::invalid_argument("invalid MuseGlimmer fine append");
+    if (!supports_fine_tiled_append())
+        throw std::logic_error("unsupported MuseGlimmer fine append");
+    if (impl_->trace_dispatch)
+        fprintf(stderr, "[mg-fine-append] previous=%d pos=%d rows=%d\n", previous, pos, rows);
+    impl_->short_tile = {pos, rows, uint32_t(prompt_end - base)};
+    return ShortTiledPrefillScope(this);
+}
+
 bool MuseGlimmerModel::supports_short_final_tiled_prefill_reuse() const {
     if (max_seq_len < kMgReuseChunk + kMgReuseMinRows + kMgReuseTile ||
         !supports_short_tiled_prefill_reuse()) return false;

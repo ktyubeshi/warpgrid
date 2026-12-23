@@ -216,6 +216,9 @@ public:
     bool supports_short_final_tiled_prefill_reuse() const;
     [[nodiscard]] ShortTiledPrefillScope short_final_tiled_prefill_scope(
         int base, int pos, int rows, int slot, int prompt_end);
+    bool supports_fine_tiled_append() const;
+    [[nodiscard]] ShortTiledPrefillScope fine_tiled_append_scope(
+        int base, int previous, int pos, int rows, int slot, int prompt_end);
     bool supports_aligned_snapshots() const {
         return mg_snapshot_reuse_supported(max_slots, num_snapshots, max_batch_tokens,
                                            prefill_mega_chunk_size(), has_vision(), ssd_cache_enabled(),
