@@ -21283,6 +21283,12 @@ int main(int argc, char** argv) {
                     pos += 1;
                     anc = vout[0];
                 }
+                // The last accepted input may still be pending on slot release.
+                EXPECT_TRUE(mf.has_pending_dspark_commit());
+                mf.flush_pending_dspark_commit();
+                EXPECT_TRUE(!mf.has_pending_dspark_commit());
+                mf.flush_pending_dspark_commit();
+                EXPECT_TRUE(!mf.has_pending_dspark_commit());
             }
         });
 
