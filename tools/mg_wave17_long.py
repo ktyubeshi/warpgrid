@@ -110,7 +110,8 @@ class Stream:
             if calls:
                 raise ValueError("unexpected tool call")
             self.content = content
-            self.stats.update(score(content, self.expected))
+            if self.expected is not None:
+                self.stats.update(score(content, self.expected))
             message = dict(content=content, reasoning_content=reasoning)
             reply.update(usage=usage, choices=[dict(message=message, finish_reason=reason)])
 
@@ -331,7 +332,8 @@ def layout(args):
                                  partial_tiles=args.partial_tiles)
 
 
-def options(argv=None, *, session=False):
+def options(argv=None, *, session=False, edits=False):
+    session = session or edits
     p = argparse.ArgumentParser(description="Grow one editing session, then check the final history "
                                 "in a fresh process." if session else __doc__)
     p.add_argument("--model", type=Path, required=True)
@@ -340,8 +342,12 @@ def options(argv=None, *, session=False):
     p.add_argument("--binary", type=Path, default=Path("tools/mg_server_probe"))
     p.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
     p.add_argument("--cxx", default="c++")
-    p.add_argument("--max-seq-len", type=int, default=135168)
-    p.add_argument("--length", type=int, default=16384 if session else 131072)
+    p.add_argument("--max-seq-len", type=int, default=32768 if edits else 135168)
+    if edits:
+        p.add_argument("--steps", type=int, default=32, help="number of successive C++ edits")
+        p.add_argument("--lines", type=int, default=192, help="number of independent helpers in the initial file")
+    else:
+        p.add_argument("--length", type=int, default=16384 if session else 131072)
     p.add_argument("--layers-per-command", type=int, choices=(0, 4, 8, 16), default=0)
     p.add_argument("--max-chunk", type=int, choices=(512, 1024, 2048), default=2048)
     p.add_argument("--tokens", type=int, default=128)
@@ -363,8 +369,14 @@ def options(argv=None, *, session=False):
     p.add_argument("--out", type=Path, required=True)
     p.set_defaults(smoke=False, split_cold=False, numeric_logits=True)
     args = p.parse_args(argv)
-    if not (4096 <= args.length and 1 <= args.tokens <= 2048 and
-            args.length + args.tokens <= args.max_seq_len <= 1 << 20):
+    if edits:
+        if not (1 <= args.steps <= 897 and 1 <= args.lines <= args.max_seq_len):
+            p.error("use 1..897 edits and a positive helper count within the context")
+        if not (1 <= args.tokens <= 2048 and args.tokens < args.max_seq_len <= 1 << 20
+                and args.max_chunk <= args.max_seq_len):
+            p.error("reserve 1..2048 output tokens and a full chunk inside the context")
+    elif not (4096 <= args.length and 1 <= args.tokens <= 2048 and
+              args.length + args.tokens <= args.max_seq_len <= 1 << 20):
         p.error("use >=4096 input tokens and reserve 1..2048 output tokens inside the context")
     if args.timeout < 1 or not 1 <= args.draft_k <= 15:
         p.error("invalid timeout or K")
@@ -376,7 +388,7 @@ def options(argv=None, *, session=False):
         p.error("--partial-tiles requires --short-tiles")
     if session and args.append_tiles and args.inplace_reuse != "exact+tiled":
         p.error("--append-tiles requires --inplace-reuse exact+tiled")
-    if session and (args.length % 16384 or args.length > 131072):
+    if session and not edits and (args.length % 16384 or args.length > 131072):
         p.error("choose a multiple of 16384 up to 131072 for an editing session")
     args.binary = args.binary.resolve()
     args.model = args.model.resolve()

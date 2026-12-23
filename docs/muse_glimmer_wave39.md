@@ -88,3 +88,20 @@ verification results. This covers 2,624,935,936 BF16 comparisons,
 including repeat checks of the retained region. These are correctness
 tests on the model. Server selection and end-to-end speed require
 separate checks.
+
+### A short edit on every turn
+
+```sh
+python3 -B tools/mg_wave17_edits.py --model "$MODEL" --dflash2 "$DRAFT" \
+  --draft-k 7 --lines 192 --steps 32 --max-seq-len 32768 --tokens 128 \
+  --short-tiles --append-tiles --partial-tiles --out "$out/edits.jsonl"
+```
+
+Use `--plan` with a separate output path to check capacity with
+canonical replies and no Metal inference. The measured run asks for one
+updated C++ function per turn and passes the actual visible reply to the
+next request. The checker accepts whitespace variations separately from
+exact formatting and requires one line, the expected signature, operand
+and operator, and a normal stop. It never executes the reply. A separate
+process recomputes the final prompt. The first load, later turns and
+fresh reference have different histories and should be reported separately.
