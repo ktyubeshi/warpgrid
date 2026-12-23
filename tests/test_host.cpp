@@ -17036,6 +17036,15 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::can_resume_sliding_kv_in_place(4095, 12288, 8192, 0, 2048));
         EXPECT_TRUE(ink::can_resume_sliding_kv_in_place(4096, 12288, 8192, 0, 2048));
         EXPECT_TRUE(!ink::can_resume_sliding_kv_in_place(4096, 12288, 8192, 2049, 2048));
+        EXPECT_EQ(ink::mg_aligned_prefill_hit(10236, 10240, 2048), 8192);
+        EXPECT_EQ(ink::mg_aligned_prefill_hit(12287, 10240, 2048), 10240);
+        EXPECT_EQ(ink::mg_aligned_prefill_hit(8192, 6144, 2048), 6144);
+        EXPECT_EQ(ink::mg_aligned_prefill_hit(4097, 10240, 2048), 4096);
+        EXPECT_EQ(ink::mg_aligned_prefill_hit(4096, 10240, 2048), 4096);
+        EXPECT_EQ(ink::mg_aligned_prefill_hit(4095, 10240, 2048), 2048);
+        EXPECT_EQ(ink::mg_aligned_prefill_hit(127, 512, 128), 0);
+        EXPECT_EQ(ink::mg_aligned_prefill_hit(512, 0, 128), 0);
+        EXPECT_EQ(ink::mg_aligned_prefill_hit(512, 512, 0), 0);
         written = 6000;
         ink::record_dspark_commit(start, written, 6000, 6016, 10240);
         EXPECT_EQ(start, 2048);
