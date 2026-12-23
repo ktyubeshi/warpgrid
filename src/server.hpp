@@ -1103,7 +1103,10 @@ class OpenAIServer : public HttpServerBase {
                                          ? std::min(plen, r->cp_positions[r->cp_idx]) : plen;
                     int tail_start = prefill_df2_rows > 0 ? std::max(0, next_cp_target - prefill_df2_rows) : 0;
                     if (p + n > tail_start) {
-                        int skip = std::max(0, tail_start - p);
+                        // Align the assistant too. Otherwise a different prompt
+                        // length can turn this full projection into a short
+                        // one, even if the target reused only whole chunks.
+                        int skip = align_prefill ? 0 : std::max(0, tail_start - p);
                         model_.commit_dspark_context(n - skip, p + skip, r->slot_id, skip);
                         note_dspark(r->slot_id, p + skip, p + n);
                         r->dspark_ready = slot_dspark_valid[r->slot_id];
