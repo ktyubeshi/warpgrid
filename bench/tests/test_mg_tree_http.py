@@ -137,10 +137,11 @@ def layout(args):
 
 
 class TestHttp(unittest.TestCase):
-    def exercise(self, root, probe=True, transport=None):
+    def exercise(self, root, probe=True, transport=None, append_only=False, warmup=0):
         out = root/("audit" if probe else "timed")
         transport = transport or Transport()
         args = SimpleNamespace(probe=probe, reference=root/"audit", edits_only=False, binary=root/"warpgrid",
+                               append_only=append_only, warmup_pairs=warmup,
                                model=root, assistant=root, variants=h.MODES, fine=("off", "on"), revision="mock",
                                tokens=128, steps=2, lines=192, seed=1760, pairs=1 if probe else 2, out=out,
                                source_root=root, context=32768, max_seq_len=32768, timeout=1)
@@ -176,6 +177,79 @@ class TestHttp(unittest.TestCase):
             self.assertEqual(stats["warm"]["visible_ms"]["n"], 8)
             self.assertEqual(stats["vs_chain7"]["http_ms_speed"]["pairs"], 2)
             self.assertIsNone(stats["vs_chain7"]["http_ms_speed"]["ci95"])
+
+    def test_append_only_warmups(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence, groups = self.exercise(root, append_only=True)
+            self.assertFalse(evidence["recovery"])
+            self.assertTrue(all(len(t["rows"]) == 2 and not t["fallback"] for t in groups))
+            stats, samples = self.exercise(root, probe=False, append_only=True, warmup=2)
+            self.assertEqual(sum(t["warmup"] for t in samples), 12)
+            self.assertEqual(len(samples), 24)
+            for engine in h.MODES:
+                result = stats["variants"][engine+"-on"]
+                self.assertEqual(result["all"]["http_ms"]["n"], 4)
+                self.assertEqual(result["append"]["baseline"], engine+"-off")
+                self.assertEqual(result["append"]["follow_visible_ms"]["time_ratio"]["pairs"], 2)
+
+    def test_append_statistics_use_process_medians(self):
+        def session(first, *values):
+            return [dict(request_sha256=str(i), visible_ms=v, http_ms=v+10)
+                    for i, v in enumerate([first, *values])]
+        left = [session(10, 10, 10, 40), session(10, 80, 80, 80)]
+        right = [session(12, 5, 5, 80), session(12, 20, 20, 20)]
+        out = h.append_report(left, right, 1760)
+        t = out["follow_visible_ms"]
+        self.assertEqual((t["base"], t["candidate"]), (45, 12.5))
+        self.assertAlmostEqual(t["time_ratio"]["geomean"], (0.5*0.25)**0.5)
+        self.assertEqual(out["total_http_ms"]["base"], 200)
+        self.assertEqual(out["first_visible_ms"]["candidate"], 12)
+        self.assertIsNone(out["first_visible_ms"]["time_ratio"]["ci95"])
+        right[0][1]["request_sha256"] = "different"
+        with self.assertRaisesRegex(h.rel.Failure, "different_edits"):
+            h.append_report(left, right, 1760)
+
+    def test_warmup_must_match_reference(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe, _ = self.exercise(root, append_only=True)
+            probe["expected"]["chain7-on"][0]["cached"] = 1
+            (root/"audit"/"summary.json").write_text(json.dumps(probe))
+            with self.assertRaisesRegex(h.rel.Failure, "warmup_mismatch"):
+                self.exercise(root, probe=False, append_only=True, warmup=2)
+
+    def test_odd_warmup_preserves_counterbalance(self):
+        names, args = list(h.MODES), SimpleNamespace(warmup_pairs=1, pairs=2, seed=1760)
+        tasks = list(h.schedule(names, args))
+        self.assertEqual(len({t["run_id"] for t in tasks}), 9)
+        args.warmup_pairs = 0
+        self.assertEqual(tasks[3:], list(h.schedule(names, args)))
+        order = [t["variant"] for t in tasks[3:]]
+        self.assertEqual(order[:3], order[3:][::-1])
+
+    def test_append_and_recovery_are_distinct_sequences(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.exercise(root)
+            with self.assertRaisesRegex(h.rel.Failure, "unverified_configuration"):
+                self.exercise(root, probe=False, append_only=True)
+
+    def test_direct_requires_both_physical_panels(self):
+        cfg = h.configuration("sha", "chain7", True, True, direct=True)
+        for width in (32, 64):
+            self.assertEqual(cfg["env"][h.srv.PREFIX+f"DIRECT{width}_APPEND"], "1")
+        args, transport = SimpleNamespace(probe=True), Transport()
+        with transport.launch(args, cfg):
+            with self.assertRaisesRegex(h.rel.Failure, "prefill_startup"):
+                h.evidence(transport.logs, cfg, True, 1)
+            transport.logs[-2:-2] = [f"[mg-startup] direct{w}_append=1 requested=1" for w in (32, 64)]
+            h.evidence(transport.logs, cfg, True, 1)
+        rows = [dict(fine_used=True, direct_append_panel=0), dict(fine_used=False, direct_append_panel=32)]
+        with self.assertRaisesRegex(h.rel.Failure, "direct_not_observed"):
+            h.validate_probe(args, cfg, dict(rows=rows), [], [])
+        rows.append(dict(fine_used=False, direct_append_panel=64))
+        h.validate_probe(args, cfg, dict(rows=rows), [], [])
 
     def test_reference_and_logits_are_binding(self):
         with TemporaryDirectory() as tmp:

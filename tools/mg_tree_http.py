@@ -56,6 +56,8 @@ def cases(args, encode):
         return fix.answer
 
     edits.exchange(args, encode, visit)
+    if args.append_only:
+        return main, [], []
     prior = main[-1]
     tail, fix = prior.turn, prior.fix
     replacement = edits.Fix(fix.op, 100 + (fix.value-99) % 900)
@@ -78,15 +80,17 @@ def cases(args, encode):
     return main, extra, fallback
 
 
-def configuration(binary_sha, engine, fine, probe):
+def configuration(binary_sha, engine, fine, probe, direct=False):
     env = dict(PREFIX_SNAPS="off", OPT_PROFILE="m3_ultra", SPEC_POLICY="fixed", W8_ROUTE="off",
                PREPACK="off", INPLACE_REUSE="exact+tiled", TREE_MODE=MODES[engine], TREE_NODES="7")
     env.update({k.upper(): "1" for k in TILES})
     if fine:
         env["FINE_APPEND"] = "1"
+    if direct:
+        env.update(DIRECT32_APPEND="1", DIRECT64_APPEND="1")
     if probe:
         env.update(WIDTH_TRACE="1", PROBE_PREFILL_TRACE="1", TRACE_DISPATCH="1", SERVER_DIAG="1")
-    return dict(binary_sha256=binary_sha, mode=MODES[engine], fine=fine,
+    return dict(binary_sha256=binary_sha, mode=MODES[engine], fine=fine, direct=direct,
                 env={srv.PREFIX+k: v for k, v in env.items()})
 
 
@@ -216,6 +220,8 @@ def evidence(lines, cfg, probe, size):
     expected = [f"[mg-startup] {k}=1 requested=1" for k in TILES]
     if cfg["fine"]:
         expected.append("[mg-startup] fine_append=1 requested=1")
+    if cfg["direct"]:
+        expected.extend(f"[mg-startup] direct{k}_append=1 requested=1" for k in (32, 64))
     expected.append("[mg-startup] inplace_reuse=exact+tiled requested=exact+tiled")
     startup = [s.strip() for s in lines if s.startswith("[mg-startup]")]
     w8 = [s for s in startup if s.startswith("[mg-startup] w8_route=")]
@@ -231,7 +237,7 @@ def evidence(lines, cfg, probe, size):
     grouped = [defaultdict(list) for _ in range(size)]
     active = 0
     for s in lines:
-        if s.startswith(("[mg-short-", "[mg-fine-append]")):
+        if s.startswith(("[mg-short-", "[mg-fine-append]", "[mg-direct-append]")):
             check(probe and active, "unbound_tile")
             grouped[active-1]["tiles"].append(s.strip().encode())
         elif s.startswith(("[mg-round]", "[mg-id-range]", "[mg-dispatch]", "[mg-cache]", "[mg-ids]",
@@ -318,8 +324,9 @@ def rounds(row, case, log, mode, context):
 def audit(args, cfg, batch, rows, groups, lines):
     vocab, geo = long.layout(SimpleNamespace(model=args.model, dflash2=args.assistant, max_seq_len=args.context,
         max_chunk=2048, inplace_reuse="exact+tiled", short_tiles=True, append_tiles=True, partial_tiles=True,
-        fine_append=cfg["fine"]))
-    tiles = long.ShortTiles(True, True, partial=True, fine=cfg["fine"])
+        fine_append=cfg["fine"], direct32_append=cfg["direct"], direct64_append=cfg["direct"]))
+    tiles = long.ShortTiles(True, True, partial=True, fine=cfg["fine"],
+                            direct32=cfg["direct"], direct64=cfg["direct"])
     for line in lines:
         if line.startswith("[mg-startup]"):
             tiles.observe(line.strip().encode())
@@ -398,6 +405,8 @@ def signature(row):
 
 def validate_probe(args, cfg, table, batch, fallback):
     check(any(t["fine_used"] for t in table["rows"]) == cfg["fine"], "fine_not_observed")
+    if cfg["direct"]:
+        check({r.get("direct_append_panel") for r in table["rows"]} >= {32, 64}, "direct_not_observed")
     check(cfg["mode"] == "off" or any(t["branched"] for t in table["rows"] if t["case"] != "cancel"),
           "no_branched_tree")
     for case, row in zip(batch, table["rows"]):
@@ -463,6 +472,26 @@ def probe_report(runs, count):
     return dict(passed=not problems, issues=problems, expected=expected)
 
 
+def append_report(base, subject, seed):
+    """One independent observation per process. No overlapping repeat or branch requests."""
+    check(len(base) == len(subject) and base, "missing_pair")
+    for a, b in zip(base, subject):
+        check(len(a) == len(b) >= 2 and all(x["request_sha256"] == y["request_sha256"]
+                                            for x, y in zip(a, b)), "different_edits")
+    result = {}
+    for name, measure in (
+        ("first_visible_ms", lambda rows: rows[0]["visible_ms"]),
+        ("follow_visible_ms", lambda rows: median(row["visible_ms"] for row in rows[1:])),
+        ("follow_http_ms", lambda rows: median(row["http_ms"] for row in rows[1:])),
+        ("total_http_ms", lambda rows: math.fsum(row["http_ms"] for row in rows)),
+    ):
+        left, right = [measure(t) for t in base], [measure(t) for t in subject]
+        check(all(math.isfinite(v) and v > 0 for v in left + right), "bad_append_time")
+        result[name] = dict(base=median(left), candidate=median(right),
+                            time_ratio=bench.speed([[b/a for a, b in zip(left, right)]], seed))
+    return result
+
+
 def timing_report(runs, probe, args):
     rows = {k: [t["rows"] for t in group] for k, group in runs.items()}
     result = {}
@@ -478,7 +507,18 @@ def timing_report(runs, probe, args):
                             warm_vs_chain7=paired([b[1:] for b in rows["chain7-"+fine]],
                                                   [b[1:] for b in batches], args.seed),
                             vs_fine_off=paired(rows[engine+"-off"], batches, args.seed))
+        if args.append_only and fine != "off":
+            baseline = engine + ("-on" if fine == "direct" else "-off")
+            result[name]["append"] = dict(baseline=baseline, **append_report(rows[baseline], batches, args.seed))
     return dict(passed=True, variants=result)
+
+
+def schedule(names, args):
+    # Keep the paired order of measured runs independent of warmup count.
+    for task in bench.schedule(names, ["edit"], args.warmup_pairs, args.seed + 1):
+        yield dict(task, warmup=True, run_id="w"+task["run_id"][1:])
+    for task in bench.schedule(names, ["edit"], args.pairs, args.seed):
+        yield dict(task, warmup=False)
 
 
 def run(args):
@@ -486,18 +526,21 @@ def run(args):
     binary_sha = srv.sha(args.binary)
     with cache.tokenizer(args) as encode:
         main, extra, fallback = cases(args, encode)
-    variants = {name+"-"+fine: configuration(binary_sha, name, fine == "on", args.probe)
+    variants = {name+"-"+fine: configuration(binary_sha, name, fine != "off", args.probe, fine == "direct")
                 for name in args.variants for fine in args.fine}
     files = ("src/main.cpp", "src/server.hpp", "src/models/muse_glimmer/metal/model.mm",
              "src/models/muse_glimmer/metal/kernels.metal", "src/models/muse_glimmer/width_trace.hpp", "Makefile")
     files += tuple(str(p.relative_to(args.source_root))
-                   for p in (args.source_root/"src/models/muse_glimmer").glob("tree*.hpp"))
+                   for p in (args.source_root/"src/models/muse_glimmer").glob("*.hpp"))
+    files += ("src/tokenizer.hpp", "src/models/muse_glimmer/metal/model.hpp",
+              "tools/mg_wave17_edits.py", "tools/mg_wave17_cache.py", "tools/mg_wave17_long.py")
     source = srv.digest({f: srv.sha(args.source_root/f) for f in files})
     identity = dict(source=source, model=srv.fingerprint(args.model), assistant=srv.fingerprint(args.assistant),
                     context=args.context, seed=args.seed, runner=srv.sha(Path(__file__)),
                     inputs=[(c.name, srv.digest(c.turn.body), c.turn.digest) for c in main])
     manifest = dict(identity=srv.digest(identity), **identity, probe=args.probe, variants=variants,
-                    recovery=bool(extra), pairs=args.pairs, revision=args.revision)
+                    recovery=bool(extra), append_only=args.append_only,
+                    warmup_pairs=args.warmup_pairs, pairs=args.pairs, revision=args.revision)
     if not args.probe:
         ref = api.load_json((args.reference/"summary.json").read_bytes())
         check(ref["passed"] is True and ref["probe"] is True and ref["identity"] == manifest["identity"]
@@ -508,7 +551,7 @@ def run(args):
     bench.save(args.out/"manifest.json", manifest)
     runs = defaultdict(list)
     with (args.out/"runs.jsonl").open("x") as fp:
-        for task in bench.schedule(list(variants), ["edit"], args.pairs, args.seed):
+        for task in schedule(list(variants), args):
             name = task["variant"]
             cfg = variants[name]
             print(task["run_id"], name, flush=True)
@@ -517,10 +560,14 @@ def run(args):
             table.update(before=before, after=bench.state())
             if args.probe:
                 validate_probe(args, cfg, table, main+extra, fallback)
-            runs[name].append(table)
+            if task["warmup"]:
+                check([signature(t) for t in table["rows"]] == ref["expected"][name], "warmup_mismatch")
+            else:
+                runs[name].append(table)
             print(json.dumps(dict(**task, **table), allow_nan=False), file=fp, flush=True)
     report = probe_report(runs, len(main)) if args.probe else timing_report(runs, ref["expected"], args)
     report.update(identity=manifest["identity"], revision=args.revision, probe=args.probe,
+                  append_only=args.append_only, pairs=args.pairs, warmup_pairs=args.warmup_pairs,
                   recovery=bool(extra) if args.probe else ref["recovery"], binary_sha256=binary_sha)
     bench.save(args.out/"summary.json", report)
     return 0 if report["passed"] else 2
@@ -535,15 +582,26 @@ def main(argv=None):
     phase.add_argument("--reference", type=Path, help="successful probe output for this build and sequence")
     p.add_argument("--revision", required=True, help="same source/build identifier for probe and ordinary binaries")
     p.add_argument("--edits-only", action="store_true", help="omit probe-only recovery and unsupported routes")
+    p.add_argument("--append-only", action="store_true",
+                   help="just the growing edit sequence, no resend, revision or recovery tests")
     p.add_argument("--variants", choices=MODES, nargs="+", default=list(MODES))
-    p.add_argument("--fine", choices=("off", "on"), nargs="+", default=["off", "on"])
+    p.add_argument("--fine", choices=("off", "on", "direct"), nargs="+", default=["off", "on"],
+                   help="direct adds both 32- and 64-row options to on, requires seeing both panels")
     p.add_argument("--pairs", type=int)
+    p.add_argument("--warmup-pairs", type=int, default=0,
+                   help="additional pairs of ordinary servers to validate and omit from timings")
     for key, value in (("steps", 3), ("lines", 192), ("seed", 1760), ("tokens", 128), ("timeout", 180)):
         p.add_argument("--"+key, type=int, default=value)
     p.add_argument("--cxx", default="c++")
     args = p.parse_args(argv)
     if args.pairs is None:
         args.pairs = 1 if args.probe else 10
+    if args.warmup_pairs < 0 or (args.probe and args.warmup_pairs):
+        p.error("warmup pairs are for ordinary servers only and must be nonnegative")
+    if args.append_only and args.edits_only:
+        p.error("--append-only already omits recovery tests")
+    if "direct" in args.fine and ("on" not in args.fine or not args.append_only):
+        p.error("use --append-only --fine off on direct with enough edits for both panels")
     if (not args.revision.strip() or args.pairs <= 0 or (args.probe and args.pairs != 1)
             or (args.edits_only and not args.probe)
             or not 2 <= args.steps <= 32 or not 1 <= args.lines <= 1024 or not 9 <= args.tokens <= 2048
