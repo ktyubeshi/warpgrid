@@ -127,6 +127,9 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/qwen4/loop_sidecar.hpp"
 #include "models/ergo/config.hpp"
 #include "models/muse_glimmer/config.hpp"
+#if defined(WARPGRID_METAL)
+#include "models/muse_glimmer/metal/model.hpp"
+#endif
 #include "models/muse_glimmer/spec_lookup.hpp"
 #include "models/muse_glimmer/suffix_drafter.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
@@ -16984,6 +16987,177 @@ int main(int argc, char** argv) {
     run_test("test_sampling_defaults_and_explicit_greedy", test_sampling_defaults_and_explicit_greedy);
     run_test("test_dflash2_speculative_temperature_gate", test_dflash2_speculative_temperature_gate);
     run_test("test_dflash2_inplace_prefix_resume", test_dflash2_inplace_prefix_resume);
+    run_test("muse_glimmer_metal_inplace_prefix_cache_contract", []() {
+#if defined(WARPGRID_METAL)
+        static_assert(requires(const ink::MuseGlimmerModel& m) {
+            { m.inplace_prefix_max_truncate() } -> std::convertible_to<int>;
+            { m.dspark_kv_cap() } -> std::convertible_to<int>;
+            { m.inplace_dflash2_retention() } -> std::convertible_to<int>;
+        });
+#endif
+        ink::MuseGlimmerConfig cfg;
+        cfg.sliding_window = 2048;
+        EXPECT_EQ(cfg.sliding_kv_cap_for(32768, 512), 10240);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(32768, 512), 8192);
+        EXPECT_EQ(cfg.sliding_kv_cap_for(4096, 512), 4096);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(4096, 512), 4096);
+        EXPECT_EQ(cfg.sliding_kv_cap_for(32768, 16384), 18432);
+        EXPECT_EQ(cfg.inplace_max_truncate_for(32768, 16384), 16384);
+        EXPECT_EQ(ink::MuseGlimmerConfig::dflash2_kv_cap_for(2048), 10240);
+        EXPECT_EQ(ink::MuseGlimmerConfig::dflash2_kv_cap_for(4096), 12288);
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 10240));
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(0, 23237, 23109, 23221, 2048, 2048));
+
+        // First wrap and repeated rewinds. Shortening the logical length
+        // does not bring back the 2048 rows already overwritten by the ring.
+        int start = -1, written = 0;
+        ink::record_dspark_commit(start, written, 0, 10240, 10240);
+        EXPECT_EQ(start, 0);
+        ink::record_dspark_commit(start, written, 10240, 12288, 10240);
+        EXPECT_EQ(start, 2048);
+        EXPECT_EQ(written, 12288);
+        std::vector<int64_t> old(written, 7);
+        for (int cut : {0, 1, 8191, 8192, 8193}) {
+            std::vector<int64_t> edited(written - cut, 7);
+            edited.push_back(8);
+            int hit = ink::match_inplace_slot_prefix_lcp(old, edited, 8192);
+            EXPECT_EQ(hit, cut <= 8192 ? written - cut : 0);
+            EXPECT_EQ(ink::can_resume_dspark_in_place(start, written, written - cut,
+                                                      (int)edited.size(), 2048, 10240), cut <= 8192);
+        }
+        // A 16-row verification accepted only its anchor at 12272. Even
+        // after rewinding the logical prefix to 6000, the physical end stays
+        // at 12288. The 4095 hit fits the token list but falls outside SWA.
+        old.resize(6000);
+        std::vector<int64_t> next(4095, 7);
+        next.push_back(8);
+        EXPECT_EQ(ink::match_inplace_slot_prefix_lcp(old, next, 8192), 4095);
+        EXPECT_TRUE(ink::can_resume_sliding_kv_in_place(4095, 12273, 8192, 0, 2048));
+        EXPECT_TRUE(!ink::can_resume_sliding_kv_in_place(4095, 12288, 8192, 0, 2048));
+        EXPECT_TRUE(ink::can_resume_sliding_kv_in_place(4096, 12288, 8192, 0, 2048));
+        EXPECT_TRUE(!ink::can_resume_sliding_kv_in_place(4096, 12288, 8192, 2049, 2048));
+        written = 6000;
+        ink::record_dspark_commit(start, written, 6000, 6016, 10240);
+        EXPECT_EQ(start, 2048);
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(start, written, 4095, 4096, 2048, 10240));
+        ink::record_dspark_commit(start, written, 9000, 9200, 10240);
+        EXPECT_EQ(start, 9000);
+        EXPECT_TRUE(!ink::can_resume_dspark_in_place(start, written, 9200, 9210, 2048, 10240));
+        EXPECT_TRUE(ink::can_resume_dspark_in_place(start, written, 9200, 11248, 2048, 10240));
+
+        struct CheckedSnapshot {
+            int calls = 0;
+            bool save_boundary_snapshot(int, int32_t, bool) { ++calls; return false; }
+        } checked;
+        ink::RadixPrefixCache cache;
+        cache.init(2, 1);
+        std::vector<int32_t> page{cache.alloc_block()}, prompt(65, 42);
+        cache.publish_prefix(prompt, 1, page, cache.alloc_snapshot());
+        cache.release_slot_blocks(page);
+        auto pin = cache.acquire_prefix(prompt);
+        EXPECT_TRUE(!ink::save_prefix_snapshot(checked, cache, 1, cache.alloc_snapshot(), false));
+        EXPECT_EQ(checked.calls, 0);
+        cache.release_snapshot_pin(pin.snap_id);
+        cache.release_slot_blocks(pin.phys_blocks);
+        EXPECT_TRUE(!ink::save_prefix_snapshot(checked, cache, 1, cache.alloc_snapshot(), true));
+        EXPECT_EQ(checked.calls, 1);
+        EXPECT_EQ(cache.peek_prefix_hit(prompt), 0);
+        EXPECT_EQ(cache.alloc_snapshot(), 0);
+        EXPECT_EQ(cache.alloc_snapshot(), -1);
+
+        struct MuseInplaceServerModel : cov::ScriptedModel {
+            std::atomic<int> first_prefill{-1}, first_commit{-1}, verified{0}, first_slot{-1};
+            int stop_id = 2;
+            int inplace_prefix_max_truncate() const { return 8192; }
+            int max_dspark_slots() const { return max_slots; }
+            int dspark_swa_window() const { return 2048; }
+            int dspark_kv_cap() const { return 10240; }
+            int inplace_dflash2_retention() const { return dspark_kv_cap(); }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void reset_cache(int = 0) {}
+            void commit_dspark_context(int, int pos, int = 0, int = 0) {
+                int empty = -1;
+                first_commit.compare_exchange_strong(empty, pos);
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int pos, int sid = 0) {
+                int empty = -1;
+                if (first_prefill.compare_exchange_strong(empty, pos)) first_slot = sid;
+                return 7;
+            }
+            void draft_tokens(int32_t, int, int k, int32_t* out, int = 0,
+                              const ink::DFlash2SelectParams* = nullptr, ink::DraftTokenDist* = nullptr) {
+                std::fill_n(out, k, 7);
+            }
+            void forward_verify_greedy(const int32_t*, int n, int, int32_t* out, int = 0) {
+                std::fill_n(out, n, 7);
+                out[n - 1] = stop_id;
+                ++verified;
+            }
+            void forward_batch_verify_greedy(const int32_t* in, const int32_t* slots, const int32_t* pos,
+                                             int batch, int n, int32_t* out) {
+                for (int b = 0; b < batch; ++b)
+                    forward_verify_greedy(in + b * n, n, pos[b], out + b * n, slots[b]);
+            }
+            void commit_dspark_context_batch(const int32_t* counts, const int32_t* pos, const int32_t* slots,
+                                             const int32_t* offsets, int batch) {
+                for (int b = 0; b < batch; ++b)
+                    commit_dspark_context(counts[b], pos[b], slots[b], offsets[b]);
+            }
+        };
+        auto& fx = cov::server_fixture();
+        auto* mm = new MuseInplaceServerModel;
+        mm->cfg = fx.model->cfg;
+        mm->cfg.sliding_window_size = 2048;
+        mm->stop_id = fx.tok->eos_id;
+        mm->max_slots = 4;
+        mm->num_snapshots = 0;
+        mm->max_seq_len = 32768;
+        mm->num_kv_blocks = mm->max_seq_len / ink::kKvBlockSize * mm->max_slots;
+        mm->max_batch_tokens = 512;
+        mm->draft_k = 4;
+        mm->dflash2_dir = "scripted";
+        const int port = cov::start_server<MuseInplaceServerModel>([&](int p) {
+            return new ink::OpenAIServer<MuseInplaceServerModel>(*mm, *fx.tok, "muse-glimmer-test", p);
+        });
+        EXPECT_TRUE(port > 0);
+        auto request = [&](int bytes, bool next_turn) {
+            mm->first_prefill = -1;
+            mm->first_commit = -1;
+            mm->verified = 0;
+            std::string body = R"({"model":"muse-glimmer-test","max_tokens":6,"temperature":0,"messages":[{"role":"user","content":")";
+            body += std::string(bytes, 'x') + R"( turn1"})";
+            if (next_turn) body += R"(,{"role":"assistant","content":"short reply"},{"role":"user","content":"turn2 question"})";
+            body += "]}";
+            return cov::http_req(port, "POST", "/v1/chat/completions", body);
+        };
+        auto cold = request(12288, false);
+        EXPECT_EQ(cold.status, 200);
+        EXPECT_EQ(mm->first_prefill.load(), 0);
+        const int plen = json::parse(cold.body)["usage"]["prompt_tokens"].as_int();
+        EXPECT_TRUE(plen > 12288);
+        EXPECT_EQ(mm->first_commit.load(), plen - mm->dspark_kv_cap());
+        EXPECT_TRUE(mm->verified.load() > 0);
+        auto follow = request(12288, true);
+        EXPECT_EQ(follow.status, 200);
+        EXPECT_TRUE(mm->first_prefill.load() >= 12288);
+        EXPECT_EQ(mm->first_commit.load(), mm->first_prefill.load());
+        EXPECT_TRUE(mm->verified.load() > 0);
+        auto inside = request(6000, false);
+        EXPECT_EQ(inside.status, 200);
+        EXPECT_TRUE(mm->first_prefill.load() >= 6000);
+        EXPECT_EQ(mm->first_commit.load(), mm->first_prefill.load());
+        EXPECT_TRUE(mm->verified.load() > 0);
+        auto outside = request(3500, false);
+        EXPECT_EQ(outside.status, 200);
+        EXPECT_EQ(mm->first_prefill.load(), 0);
+        EXPECT_EQ(mm->first_commit.load(), 0);
+        EXPECT_EQ(mm->first_slot.load(), 1);
+        auto other = request(3500, true);
+        EXPECT_EQ(other.status, 200);
+        EXPECT_EQ(mm->first_slot.load(), 1);
+        EXPECT_TRUE(mm->first_prefill.load() >= 3500);
+        EXPECT_TRUE(mm->verified.load() > 0);
+    });
     run_test("test_speculative_rejection_sampling_exact_distribution", test_speculative_rejection_sampling_exact_distribution);
     run_test("test_slot_live_stream_telemetry_and_utf8_tail", test_slot_live_stream_telemetry_and_utf8_tail);
     run_test("test_ragged_prefill_batch_planner", test_ragged_prefill_batch_planner);

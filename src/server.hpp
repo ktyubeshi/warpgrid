@@ -42,6 +42,39 @@ inline bool can_resume_dspark_in_place(
     return slot_written <= eff_cap || (slot_written - cached_tokens) <= (eff_cap - df2_swa);
 }
 
+// The verifier writes every proposed row even when only its first input
+// survives. Subsequent shorter turns cannot lower the physical high water.
+inline bool can_resume_sliding_kv_in_place(int hit, int high_water, int max_truncate,
+                                           int min_swa, int window) {
+    if (hit <= 0 || (max_truncate > 0 && hit < high_water - max_truncate)) return false;
+    const int needed = window > 0 ? std::max(0, hit - window) : 0;
+    return needed >= min_swa;
+}
+
+// Checked Metal saves copy the full-attention blocks as well as the local
+// rings. Neither a failed save nor an exhausted pool may publish stale pages.
+template <typename M>
+inline bool save_prefix_snapshot(M& model, RadixPrefixCache& cache, int slot, int32_t sid, bool include_df2) {
+    if constexpr (requires { { model.save_boundary_snapshot(slot, sid, include_df2) } -> std::same_as<bool>; }) {
+        if (sid < 0) return false;
+        if (!model.save_boundary_snapshot(slot, sid, include_df2)) {
+            cache.recycle_unused_snapshot(sid);
+            return false;
+        }
+    } else if (sid >= 0) {
+        model.save_boundary_snapshot(slot, sid);
+    }
+    return true;
+}
+
+// A rewind shortens the logical end, but cannot recover overwritten rows.
+// A gap (e.g. skipped prefill taps) starts a new contiguous interval.
+inline void record_dspark_commit(int& slot_start, int& slot_written, int begin, int end, int cap) {
+    if (slot_start < 0 || slot_written != begin) slot_start = begin;
+    if (cap > 0) slot_start = std::max(slot_start, end - cap);
+    slot_written = end;
+}
+
 template <typename M>
 inline int try_draft_tokens_compat(M& model, int32_t anchor, int pos, int k, int32_t* out_drafts, int slot_id) {
     if constexpr (requires { model.try_draft_tokens(anchor, pos, k, out_drafts, slot_id); }) {
@@ -184,6 +217,50 @@ class OpenAIServer : public HttpServerBase {
         std::vector<int> slot_inplace_min_swa(max_slots, 0);
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
+
+        const int df2_swa = model_.dspark_swa_window();
+        int df2_cap = df2_swa;
+        if constexpr (requires(const ModelT& m) { m.dspark_kv_cap(); }) {
+            df2_cap = std::max(df2_cap, model_.dspark_kv_cap());
+        }
+        int inplace_df2 = 0;
+        if constexpr (requires(const ModelT& m) { m.inplace_dflash2_retention(); }) {
+            if (use_inplace_cache && model_.draft_k > 0 && df2_swa > 0)
+                inplace_df2 = std::min(df2_cap, model_.inplace_dflash2_retention());
+        }
+        const int prefill_df2_rows = std::max(df2_swa, inplace_df2);
+        auto note_dspark = [&](int sid, int begin, int end) {
+            record_dspark_commit(slot_dspark_start[sid], slot_dspark_written[sid], begin, end, df2_cap);
+            slot_dspark_valid[sid] = df2_swa <= 0 || slot_dspark_start[sid] <= std::max(0, end - df2_swa);
+        };
+        // Use the same watermarks for scheduling and admission. The target can
+        // write all verification rows, while DF2 commits just the accepted input.
+        auto inplace_hit_for = [&](int sid, const std::vector<int64_t>& keys) {
+            const int hit = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
+            if (!can_resume_sliding_kv_in_place(hit, slot_inplace_hwm[sid], inplace_max_trunc,
+                                                slot_inplace_min_swa[sid], model_.cfg.sliding_window_size))
+                return 0;
+            if (inplace_df2 > 0 && sid < model_.max_dspark_slots() &&
+                !can_resume_dspark_in_place(slot_dspark_valid[sid] ? slot_dspark_start[sid] : -1,
+                                            slot_dspark_written[sid], hit, (int)keys.size(), df2_swa, df2_cap))
+                return 0;
+            return hit;
+        };
+        auto save_snapshot = [&](const std::shared_ptr<RequestState>& r, int32_t sid, int pos) {
+            bool includes_df2 = true;
+            if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
+                includes_df2 = model_.snapshots_include_dspark();
+            }
+            const bool df2_ok = includes_df2 && !model_.dflash2_dir.empty() && r->can_commit_ds &&
+                                slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == pos;
+            if (!save_prefix_snapshot(model_, prefix_cache, r->slot_id, sid, df2_ok)) return false;
+            if (sid >= 0) {
+                snap_dspark_valid[sid] = df2_ok;
+                snap_dspark_pos[sid] = df2_ok ? pos : 0;
+            }
+            return true;
+        };
+
         metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                  prefix_cache.total_blocks());
         std::vector<float> logits;
@@ -417,14 +494,7 @@ class OpenAIServer : public HttpServerBase {
                             size_t best_s_len = std::numeric_limits<size_t>::max();
                             for (int s = 0; s < max_slots; ++s) {
                                 if (slot_used[s]) continue;
-                                int hwm = std::max(slot_inplace_hwm[s], (int)slot_inplace_toks[s].size());
-                                int sh = match_inplace_slot_prefix_lcp(slot_inplace_toks[s], cview, inplace_max_trunc);
-                                if (inplace_max_trunc > 0 && sh > 0 && sh < hwm - inplace_max_trunc) sh = 0;
-                                if (sh > 0 && slot_inplace_min_swa[s] > 0) {
-                                    int swa = model_.cfg.sliding_window_size;
-                                    int need_earliest = (swa > 0) ? std::max(0, sh - swa) : 0;
-                                    if (need_earliest < slot_inplace_min_swa[s]) sh = 0;
-                                }
+                                const int sh = inplace_hit_for(s, cview);
                                 size_t slen = slot_inplace_toks[s].size();
                                 if (sh > best_s_hit || (sh == best_s_hit && slen < best_s_len)) {
                                     best_s_hit = sh;
@@ -462,13 +532,7 @@ class OpenAIServer : public HttpServerBase {
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (use_inplace_cache) {
                         int hwm = std::max(slot_inplace_hwm[best_slot], (int)slot_inplace_toks[best_slot].size());
-                        int inplace_hit = match_inplace_slot_prefix_lcp(slot_inplace_toks[best_slot], req_cview, inplace_max_trunc);
-                        if (inplace_max_trunc > 0 && inplace_hit > 0 && inplace_hit < hwm - inplace_max_trunc) inplace_hit = 0;
-                        if (inplace_hit > 0 && slot_inplace_min_swa[best_slot] > 0) {
-                            int swa = model_.cfg.sliding_window_size;
-                            int need_earliest = (swa > 0) ? std::max(0, inplace_hit - swa) : 0;
-                            if (need_earliest < slot_inplace_min_swa[best_slot]) inplace_hit = 0;
-                        }
+                        const int inplace_hit = inplace_hit_for(best_slot, req_cview);
                         slot_used[best_slot] = true;
                         req->slot_id = best_slot;
                         req->hit_snap_id = -1;
@@ -572,7 +636,16 @@ class OpenAIServer : public HttpServerBase {
                 } else if (r->cached_tokens > 0) {
                     int32_t hsid = r->hit_snap_id;
                     bool restore_ok = true;
-                    if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
+                    if constexpr (requires {
+                        { model_.restore_boundary_snapshot(r->slot_id, hsid, r->cached_tokens, false) } -> std::same_as<bool>;
+                    }) {
+                        const bool require_df2 = !model_.dflash2_dir.empty() && model_.draft_k > 0 &&
+                            r->slot_id < model_.max_dspark_slots() && plen - r->cached_tokens < df2_swa;
+                        restore_ok = (!require_df2 || can_resume_dflash2_from_snapshot(
+                            true, r->slot_id, model_.max_dspark_slots(), model_.draft_k, hsid,
+                            r->cached_tokens, snap_dspark_valid, snap_dspark_pos)) &&
+                            model_.restore_boundary_snapshot(r->slot_id, hsid, r->cached_tokens, require_df2);
+                    } else if constexpr (std::is_same_v<decltype(model_.restore_boundary_snapshot(r->slot_id, hsid)), bool>) {
                         restore_ok = model_.restore_boundary_snapshot(r->slot_id, hsid);
                     } else {
                         model_.restore_boundary_snapshot(r->slot_id, hsid);
@@ -652,26 +725,18 @@ class OpenAIServer : public HttpServerBase {
                 }
                 r->can_commit_ds = false;
                 if (r->slot_id < model_.max_dspark_slots() && model_.draft_k > 0) {
-                    int df2_swa = model_.dspark_swa_window();
-                    int df2_cap = df2_swa;
-                    if constexpr (requires(const ModelT& m) { m.dspark_kv_cap(); }) {
-                        df2_cap = std::max(df2_cap, model_.dspark_kv_cap());
-                    }
-                    if (r->cached_tokens == 0) {
-                        slot_dspark_valid[r->slot_id] = true;
-                        slot_dspark_start[r->slot_id] = -1;
-                        slot_dspark_written[r->slot_id] = 0;
-                        r->can_commit_ds = true;
-                    } else if ((r->in_place_hit || restored_df2) && slot_dspark_valid[r->slot_id] &&
-                               can_resume_dspark_in_place(slot_dspark_start[r->slot_id], slot_dspark_written[r->slot_id], r->cached_tokens, plen, df2_swa, df2_cap)) {
-                        slot_dspark_written[r->slot_id] = r->cached_tokens;
-                        r->can_commit_ds = true;
-                    } else if (df2_swa > 0 && (plen - r->cached_tokens) >= df2_swa) {
-                        slot_dspark_valid[r->slot_id] = false;
-                        slot_dspark_start[r->slot_id] = -1;
-                        slot_dspark_written[r->slot_id] = r->cached_tokens;
-                        r->can_commit_ds = true;
-                    }
+                    const int sid = r->slot_id, cached = r->cached_tokens;
+                    // Check the retained interval itself before shortening it.
+                    // A long new suffix may rebuild DF2 from scratch, never bridge a gap.
+                    const bool reuse = cached > 0 && (r->in_place_hit || restored_df2) && slot_dspark_valid[sid] &&
+                        can_resume_dspark_in_place(slot_dspark_start[sid], slot_dspark_written[sid],
+                                                   cached, cached, df2_swa, df2_cap);
+                    if (reuse && df2_cap > 0)
+                        slot_dspark_start[sid] = std::max(slot_dspark_start[sid], slot_dspark_written[sid] - df2_cap);
+                    if (!reuse) slot_dspark_start[sid] = -1;
+                    slot_dspark_valid[sid] = reuse;
+                    slot_dspark_written[sid] = cached;
+                    r->can_commit_ds = !cached || reuse || (df2_swa > 0 && plen - cached >= df2_swa);
                 }
                 bool unhashed_images = !r->images.empty() && r->cache_keys.empty();
                 int cache_lim = unhashed_images
@@ -787,21 +852,15 @@ class OpenAIServer : public HttpServerBase {
                                 r->prompt_ids.begin() + p + n);
                         }
                         if (r->can_commit_ds) {
-                            // Pure sliding-window drafters (DFlash2) only attend to the last df2_swa
-                            // tokens; skip earlier rows unless needed for an upcoming prefix checkpoint.
-                            int df2_swa = model_.dspark_swa_window();
+                            // Keep the requested DF2 rewind slack for in-place slots. Otherwise
+                            // a single attention window suffices at each planned boundary.
                             int next_cp_target = (r->cp_idx < r->cp_positions.size() && r->cp_positions[r->cp_idx] > 0)
                                                  ? std::min(plen, r->cp_positions[r->cp_idx]) : plen;
-                            int tail_start = (df2_swa > 0) ? std::max(0, next_cp_target - df2_swa) : 0;
+                            int tail_start = prefill_df2_rows > 0 ? std::max(0, next_cp_target - prefill_df2_rows) : 0;
                             if (p + n > tail_start) {
                                 int skip = std::max(0, tail_start - p);
                                 model_.commit_dspark_context(n - skip, p + skip, r->slot_id, h_offsets[b] + skip);
-                                if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p + skip;
-                                slot_dspark_written[r->slot_id] = p + n;
-                                if (!slot_dspark_valid[r->slot_id] && df2_swa > 0 &&
-                                    (p + n - slot_dspark_start[r->slot_id]) >= std::min(p + n, df2_swa)) {
-                                    slot_dspark_valid[r->slot_id] = true;
-                                }
+                                note_dspark(r->slot_id, p + skip, p + n);
                                 r->dspark_ready = slot_dspark_valid[r->slot_id];
                             }
                         }
@@ -812,21 +871,9 @@ class OpenAIServer : public HttpServerBase {
                         if (next_cp > 0 && p == next_cp) {
                             r->cp_idx++;
                             int32_t sid = prefix_cache.alloc_snapshot();
-                            if (sid >= 0) {
-                                model_.save_boundary_snapshot(r->slot_id, sid);
-                                bool model_snaps_dspark = true;
-                                if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                                    model_snaps_dspark = model_.snapshots_include_dspark();
-                                }
-                                bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
-                                              slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
-                                if (sid < (int)snap_dspark_valid.size()) {
-                                    snap_dspark_valid[sid] = df2_ok;
-                                    snap_dspark_pos[sid] = df2_ok ? p : 0;
-                                }
-                            }
-                            int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                               slot_blocks[r->slot_id], sid);
+                            const int32_t attached_sid = save_snapshot(r, sid, p)
+                                ? prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize, slot_blocks[r->slot_id], sid)
+                                : -1;
                             metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                                      prefix_cache.total_blocks());
                             if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
@@ -948,21 +995,15 @@ class OpenAIServer : public HttpServerBase {
                         cvec.begin() + p + n);
                 }
                 if (r->can_commit_ds && !encoder_only) {
-                    // Pure sliding-window drafters (DFlash2) only attend to the last df2_swa
-                    // tokens; skip earlier rows unless needed for an upcoming prefix checkpoint.
-                    int df2_swa = model_.dspark_swa_window();
+                    // Keep the requested DF2 rewind slack for in-place slots. Otherwise
+                    // a single attention window suffices at each planned boundary.
                     int next_cp_target = (r->cp_idx < r->cp_positions.size() && r->cp_positions[r->cp_idx] > 0)
                                          ? std::min(plen, r->cp_positions[r->cp_idx]) : plen;
-                    int tail_start = (df2_swa > 0) ? std::max(0, next_cp_target - df2_swa) : 0;
+                    int tail_start = prefill_df2_rows > 0 ? std::max(0, next_cp_target - prefill_df2_rows) : 0;
                     if (p + n > tail_start) {
                         int skip = std::max(0, tail_start - p);
                         model_.commit_dspark_context(n - skip, p + skip, r->slot_id, skip);
-                        if (slot_dspark_start[r->slot_id] < 0) slot_dspark_start[r->slot_id] = p + skip;
-                        slot_dspark_written[r->slot_id] = p + n;
-                        if (!slot_dspark_valid[r->slot_id] && df2_swa > 0 &&
-                            (p + n - slot_dspark_start[r->slot_id]) >= std::min(p + n, df2_swa)) {
-                            slot_dspark_valid[r->slot_id] = true;
-                        }
+                        note_dspark(r->slot_id, p + skip, p + n);
                         r->dspark_ready = slot_dspark_valid[r->slot_id];
                     }
                 }
@@ -973,21 +1014,9 @@ class OpenAIServer : public HttpServerBase {
                 if (next_cp > 0 && p == next_cp) {
                     r->cp_idx++;
                     int32_t sid = prefix_cache.alloc_snapshot();
-                    if (sid >= 0) {
-                        model_.save_boundary_snapshot(r->slot_id, sid);
-                        bool model_snaps_dspark = true;
-                        if constexpr (requires(const ModelT& m) { m.snapshots_include_dspark(); }) {
-                            model_snaps_dspark = model_.snapshots_include_dspark();
-                        }
-                        bool df2_ok = model_snaps_dspark && !model_.dflash2_dir.empty() && r->can_commit_ds &&
-                                      slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == p;
-                        if (sid < (int)snap_dspark_valid.size()) {
-                            snap_dspark_valid[sid] = df2_ok;
-                            snap_dspark_pos[sid] = df2_ok ? p : 0;
-                        }
-                    }
-                    int32_t attached_sid = prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize,
-                                                                       slot_blocks[r->slot_id], sid);
+                    const int32_t attached_sid = save_snapshot(r, sid, p)
+                        ? prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize, slot_blocks[r->slot_id], sid)
+                        : -1;
                     metrics_.update_kv_usage(prefix_cache.total_blocks() - prefix_cache.free_block_count(),
                                              prefix_cache.total_blocks());
                     if (attached_sid >= 0 && model_.ssd_cache_enabled()) {
@@ -1294,7 +1323,7 @@ class OpenAIServer : public HttpServerBase {
                         verify_in + emitted);
                 }
                 model_.commit_dspark_context(emitted, r->pos);
-                slot_dspark_written[r->slot_id] = r->pos + emitted;
+                note_dspark(r->slot_id, r->pos, r->pos + emitted);
                 if (is_df2) {
                     double round_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t_vcap0).count();
@@ -1603,7 +1632,6 @@ class OpenAIServer : public HttpServerBase {
                         c_slots[c_n] = r->slot_id;
                         c_aux_offs[c_n] = b * L;
                         ++c_n;
-                        slot_dspark_written[r->slot_id] = r->pos + emitted;
                         bool done = false;
                         for (int j = 0; j < acc && !done && r->generated < r->max_tokens; ++j) {
                             r->think_tracker.on_token(drafts[b][j]);
@@ -1635,6 +1663,11 @@ class OpenAIServer : public HttpServerBase {
                     }
                     if (c_n > 0) {
                         model_.commit_dspark_context_batch(c_counts, c_starts, c_slots, c_aux_offs, c_n);
+                        for (int i = 0; i < c_n; ++i) {
+                            const int sid = c_slots[i];
+                            if (slot_used[sid] || (use_inplace_cache && !slot_inplace_toks[sid].empty()))
+                                note_dspark(sid, c_starts[i], c_starts[i] + c_counts[i]);
+                        }
                     }
                     if (is_df2) {
                         double round_ms = std::chrono::duration<double, std::milli>(
@@ -1687,6 +1720,7 @@ class OpenAIServer : public HttpServerBase {
                         r->dspark_ready = false;
                         slot_dspark_valid[r->slot_id] = false;
                         slot_dspark_start[r->slot_id] = -1;
+                        slot_dspark_written[r->slot_id] = 0;
                     }
                     if (r->grammar_constraining()) any_grammar = true;
                     if (r->temperature > 0.0f || r->think_tracker.end_message_bias() > 0.0f || r->dry_tracker.is_armed()) any_stochastic = true;
@@ -1762,7 +1796,7 @@ class OpenAIServer : public HttpServerBase {
                 for (int b = 0; b < B; ++b) {
                     if (keep_ds[b]) {
                         model_.commit_dspark_context(1, h_pos[b], h_slots[b], b);
-                        slot_dspark_written[h_slots[b]] = h_pos[b] + 1;
+                        note_dspark(h_slots[b], h_pos[b], h_pos[b] + 1);
                     }
                 }
 

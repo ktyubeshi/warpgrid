@@ -73,6 +73,24 @@ struct MuseGlimmerConfig {
         return num_hidden_layers - num_sliding_layers();
     }
 
+    static constexpr int kDefaultSwaSlack = 8192;
+
+    int sliding_kv_cap_for(int max_seq_len, int max_batch_tokens) const {
+        const int slack = std::max(max_batch_tokens, kDefaultSwaSlack);
+        return static_cast<int>(std::min<int64_t>(max_seq_len, static_cast<int64_t>(sliding_window) + slack));
+    }
+
+    int inplace_max_truncate_for(int max_seq_len, int max_batch_tokens) const {
+        const int cap = sliding_kv_cap_for(max_seq_len, max_batch_tokens);
+        return cap >= max_seq_len ? max_seq_len : std::max(0, cap - sliding_window);
+    }
+
+    static int dflash2_kv_cap_for(int df2_window) {
+        if (df2_window > INT32_MAX - kDefaultSwaSlack)
+            throw std::invalid_argument("DFlash2 sliding window exceeds ring capacity");
+        return std::max(df2_window, 2048) + kDefaultSwaSlack;
+    }
+
     static bool is_muse_glimmer_model_dir(const std::string& model_dir) {
         std::ifstream f(model_dir + "/config.json");
         if (!f) return false;
