@@ -5982,7 +5982,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     target_verify_capacity = 16;
     const auto route = parse_mg_w8_route_env(std::getenv("WARPGRID_MG_W8_ROUTE"));
     const auto width = parse_mg_w8_max_w_env(std::getenv("WARPGRID_MG_W8_MAX_W"));
-    if (max_slots == 1 && route.mode != MgW8RouteMode::Off && route.mode != MgW8RouteMode::Narrow && width.valid) {
+    if (max_slots == 1 && route.mode != MgW8RouteMode::Off && !mg_w8_is_narrow(route.mode) && width.valid) {
         for (int w : {32, 64}) {
             if (w <= width.max_w && w <= max_batch_tokens && w <= max_seq_len)
                 target_verify_capacity = w;

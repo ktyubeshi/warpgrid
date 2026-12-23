@@ -195,6 +195,24 @@ class OpenAIServer : public HttpServerBase {
 #if defined(WARPGRID_METAL)
         MgW8RouteController w8_route_s;
         uint64_t narrow_req_id = 0;
+        // Cumulative counters are attributable to a single request only with
+        // one slot. The optional probe samples them on the worker, after
+        // prefill and at release, without submitting or waiting on the GPU.
+        const char* mg_diag_env = std::getenv("WARPGRID_MG_SERVER_DIAG");
+        const bool mg_diag = max_slots == 1 && mg_diag_env && std::strcmp(mg_diag_env, "1") == 0 &&
+                             tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer;
+        struct DispatchCounts {
+            uint64_t chained = 0, target = 0, down = 0, out = 0;
+        } dispatch_start;
+        auto read_dispatch = [&]() -> DispatchCounts {
+            if constexpr (requires { model_.startup_diagnostics().int4_three_row; }) {
+                const auto d = model_.startup_diagnostics();
+                return {d.light_df2_chained_calls, d.light_target_verify_calls,
+                        d.light_int4_three_row_down_calls, d.light_int4_three_row_o_calls};
+            }
+            return {};
+        };
+        uint64_t dispatch_req_id = 0;
 #endif
 
         auto ensure_blocks = [&](int sid, int end_pos) -> bool {
@@ -248,14 +266,26 @@ class OpenAIServer : public HttpServerBase {
         };
         auto release_slot = [&](int sid, bool keep_inplace = true) {
 #if defined(WARPGRID_METAL)
+            if (sid == 0 && dispatch_req_id) {
+                const auto end = read_dispatch();
+                fprintf(stderr, "[mg-dispatch] req=%llu light_df2_chained_calls=%llu "
+                        "light_target_verify_calls=%llu light_int4_three_row_down_calls=%llu "
+                        "light_int4_three_row_o_calls=%llu\n", (unsigned long long)dispatch_req_id,
+                        (unsigned long long)(end.chained - dispatch_start.chained),
+                        (unsigned long long)(end.target - dispatch_start.target),
+                        (unsigned long long)(end.down - dispatch_start.down),
+                        (unsigned long long)(end.out - dispatch_start.out));
+                dispatch_req_id = 0;
+            }
             // Include cancellation, but never attribute the last request's
             // counters to an admission that failed before prefill completed.
             if (sid == 0 && narrow_req_id != 0) {
                 const auto& s = w8_route_s.stats();
-                fprintf(stderr, "[warpgrid] req=%llu w8_route=narrow w8_suffix_rounds=%llu "
+                fprintf(stderr, "[warpgrid] req=%llu w8_route=%s w8_suffix_rounds=%llu "
                         "w8_suffix_accepted=%llu w8_df2_rounds=%llu w8_df2_accepted=%llu "
                         "w8_prompt_unavailable=%llu\n",
-                        (unsigned long long)narrow_req_id, (unsigned long long)s.suffix_rounds,
+                        (unsigned long long)narrow_req_id, mg_w8_route_mode_name(w8_route_s.mode()),
+                        (unsigned long long)s.suffix_rounds,
                         (unsigned long long)s.suffix_accepted, (unsigned long long)s.df2_rounds,
                         (unsigned long long)s.df2_accepted, (unsigned long long)s.prompt_unavailable);
                 narrow_req_id = 0;
@@ -382,8 +412,16 @@ class OpenAIServer : public HttpServerBase {
                 if (!w8_route_s.init(w8_res_s.effective, w8_res_s.max_w, MgDynamicEngramConfig{}, scfg, calibrated)) {
                     fprintf(stderr, "[warpgrid] CPU history route disabled (%s)\n", mg_w8_init_failure(w8_res_s.effective));
                 }
-            } else if (w8_env_s.mode == MgW8RouteMode::Narrow) {
+            } else if (mg_w8_is_narrow(w8_env_s.mode)) {
                 fprintf(stderr, "[warpgrid] CPU history route disabled (%s)\n", w8_res_s.reason.c_str());
+            }
+        }
+        if constexpr (requires { model_.startup_diagnostics().int4_three_row; }) {
+            if (mg_diag) {
+                const auto d = model_.startup_diagnostics();
+                fprintf(stderr, "[mg-startup] w8_route=%s w8_max_w=%d draft_k=%d "
+                        "int4_three_row=%s quant_format=%s\n", mg_w8_route_mode_name(w8_route_s.mode()),
+                        w8_route_s.max_w(), model_.draft_k, d.int4_three_row.c_str(), d.quant_format.c_str());
             }
         }
         (void)eff_mg_spec_policy;
@@ -393,10 +431,14 @@ class OpenAIServer : public HttpServerBase {
 
         auto reset_history = [&](const std::shared_ptr<RequestState>& r) {
 #if defined(WARPGRID_METAL)
+            if (mg_diag && r->slot_id == 0) {
+                dispatch_req_id = r->req_id;
+                dispatch_start = read_dispatch();
+            }
             if (w8_route_s.active() && r->slot_id == 0) {
                 if (r->temperature <= 0.0f) w8_route_s.reset_prompt(r->prompt_ids);
                 else w8_route_s.reset();
-                if (w8_route_s.mode() == MgW8RouteMode::Narrow && r->temperature <= 0.0f)
+                if (mg_w8_is_narrow(w8_route_s.mode()) && r->temperature <= 0.0f)
                     narrow_req_id = r->req_id;
             }
 #endif

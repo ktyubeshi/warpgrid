@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -37,11 +38,11 @@ k = int(arg('--draft-k', 0))
 assert bool(k) == bool(arg('--dflash2'))
 rid, case, pair = arg('--bench-run-id'), arg('--bench-case-id'), int(arg('--bench-pair-id'))
 route = env["WARPGRID_MG_W8_ROUTE"]
-suffix = route == "narrow" and case == "copy"
+suffix = (route == "narrow" and case == "copy") or (route == "edit" and case == "edit_cpp")
 flags = dict(draft_k=k, dflash2_loaded=bool(k), env=env, quant_format='int4',
              opt_profile_req='m3_ultra', opt_profile='m3_ultra', trace_diag=False,
              max_slots=1, max_chunk=int(arg('--max-chunk')), max_seq_len=int(arg('--max-seq-len')),
-             w8_route_req=route, w8_route_eff=route, w8_max_w=3 if route == 'narrow' else 8,
+             w8_route_req=route, w8_route_eff=route, w8_max_w=3 if route in ('narrow', 'edit') else 8,
              lookup_req='off', lookup_eff='off',
              attn_split_kv=env.get('WARPGRID_MG_ATTN_SPLIT_KV', 'auto'))
 folder = Path(arg('--bench-dump-tokens-dir'))
@@ -182,6 +183,31 @@ class TestParityScreen(unittest.TestCase):
         for r in rows:
             if r["variant"] == "k2_narrow":
                 self.assertEqual(r["counters"]["w8_suffix_rounds"], int(r["case"] == "copy"))
+
+    def test_edit_preset_and_named_variant(self):
+        status, manifest, summary, rows = self.run_screen(
+            "--assistant", "$TMP", "--cases", "edit_cpp", "story_clock", "--variants", "k2_edit", "custom:2",
+            "--env", "custom:W8_ROUTE=edit", "--env", "custom:ATTN_SPLIT_KV=decode",
+            "--env", "custom:W8_MAX_W=64")
+        self.assertEqual(status, 0)
+        self.assertNotIn("WARPGRID_MG_W8_MAX_W", manifest["variants"]["k2_edit"]["env"])
+        for name in ("k2_edit", "custom"):
+            v = manifest["variants"][name]
+            self.assertEqual(v["env"]["WARPGRID_MG_W8_ROUTE"], "edit")
+            self.assertEqual(v["env"]["WARPGRID_MG_ATTN_SPLIT_KV"], "decode")
+            self.assertEqual(v["flags"]["w8_max_w"], "3")
+            self.assertEqual(summary["suites"]["validation"][name]["complete_prompts"], 2)
+            for r in rows:
+                if r["variant"] == name:
+                    self.assertEqual(r["counters"]["w8_suffix_rounds"], int(r["case"] == "edit_cpp"))
+
+    def test_edit_requires_k2_decode_and_valid_cap(self):
+        for k, split, cap in ((7, "decode", "8"), (2, "auto", "8"), (2, "decode", "3")):
+            args = SimpleNamespace(binary=Path(sys.executable), variants=[f"custom:{k}"], binary_for=[],
+                                   env=["custom:W8_ROUTE=edit", f"custom:ATTN_SPLIT_KV={split}",
+                                        f"custom:W8_MAX_W={cap}"], expect=[], require=[], forbid=[])
+            with self.subTest(k=k, split=split, cap=cap), self.assertRaisesRegex(ValueError, "edit requires"):
+                screen.variants(args)
 
     def test_narrow_rejects_wrong_width_source_or_counter(self):
         row = dict(draft_k=2, verify_k=2, verify_m=3, round_idx=0, source="w8_suffix",

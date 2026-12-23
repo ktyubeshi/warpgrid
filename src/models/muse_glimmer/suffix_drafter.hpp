@@ -10,6 +10,8 @@
 // and eviction counters, snapshot/restore, optional hash-override hook for
 // collision tests, and route telemetry. Upstream exp_race_* helpers are omitted.
 
+#include "models/muse_glimmer/edit_prompt.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -22,11 +24,12 @@ namespace ink {
 struct MgSuffixConfig {
     bool upstream_compat = true;     // true => exact Strata v0.2.38 scan/score/cooldown rules
     size_t max_keys_per_table = 0;   // 0 => unbounded (upstream_compat); >0 => bounded LRU-ish FIFO eviction
-    int max_width = 64;              // target verify width cap in {4, 8, 16, 32, 64}
+    int max_width = 64;              // target verify width cap in {3, 4, 8, 16, 32, 64}
     int max_occ_4gram = 16;          // Strata kMaxOcc = 16
     int max_occ_3gram = 12;          // Strata Table B 3-gram cap = 12
     uint64_t (*hash4_override)(int32_t, int32_t, int32_t, int32_t) = nullptr;
     uint64_t (*hash3_override)(int32_t, int32_t, int32_t) = nullptr;
+    bool index_ngrams = true;       // Edit scans raw history and needs no hash tables.
 };
 
 struct MgSuffixSnapshot {
@@ -44,12 +47,12 @@ struct MgSuffixSnapshot {
 struct MgSuffixProposal {
     bool hit = false;
     std::vector<int32_t> draft_tokens;
-    int matched_n = 0;          // backward match length (>= 3 for Table B 3-gram, >= 4 for 4-gram)
+    int matched_n = 0;          // exact suffix length, possibly only the anchor on Edit
     int cont_len = 0;           // total unpadded continuation tokens available in history
-    int cont_pos = -1;          // history index of draft_tokens[0] (= tentative_cursor + 1)
-    int key_start = -1;         // tentative_cursor - matched_n + 1
-    int tentative_cursor = -1;  // anchor index in history for this match
-    int recommended_w = 0;      // adaptive width W in {0, 1, 2, 4, 8, 16, 32, 64}
+    int cont_pos = -1;          // history index of draft_tokens[0]
+    int key_start = -1;         // cont_pos - matched_n
+    int tentative_cursor = -1;  // anchor index in history, or -1 to force a fresh lookup
+    int recommended_w = 0;      // proposed verify width, including the anchor
     int support = 1;            // matching occurrence count scanned (1+)
     bool from_cursor = false;   // served from O(1) locked continuation cursor
     bool from_gen = false;      // matched in Table B (generated output)
@@ -219,6 +222,26 @@ public:
             return res;
         }
         return build_result(best_end, best_len, best_cont, from_cur, from_gen, hlen + 1, true, anchor_tok, eff_max_w);
+    }
+
+    // Edit always realigns against the original prompt. A previous cursor
+    // cannot bypass the edit veto or the tied-continuation checks.
+    template<class Stop>
+    MgSuffixProposal peek_edit_prompt(int32_t anchor, Stop&& stop) const {
+        const std::span<const int32_t> history(hist_);
+        const auto hit = mg_edit_prompt(history.first(gen_start_), history.subspan(gen_start_), anchor, stop);
+        if (!hit.hit()) return {};
+        MgSuffixProposal res;
+        res.hit = true;
+        res.matched_n = hit.exact_suffix;
+        res.cont_pos = hit.next;
+        res.key_start = hit.next - hit.exact_suffix;
+        res.support = hit.support;
+        res.history_epoch = history_epoch_;
+        res.draft_tokens.assign(hit.drafts.begin(), hit.drafts.end());
+        res.cont_len = 2;
+        res.recommended_w = 3;
+        return res;
     }
 
     // Cost/Adaptive cannot use generated candidates. Filter each occurrence
@@ -472,6 +495,7 @@ private:
     void push_one(int32_t t, bool is_gen) {
         const int pos = static_cast<int>(hist_.size());
         hist_.push_back(t);
+        if (!cfg_.index_ngrams) return;
         if (pos >= 3) {
             const uint64_t key4 = gram4_key(hist_[static_cast<size_t>(pos - 3)],
                                             hist_[static_cast<size_t>(pos - 2)],

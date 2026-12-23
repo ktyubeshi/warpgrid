@@ -36,7 +36,8 @@ VALIDATION = {
     "story_clock": "Write a dialogue between a town clock and a crow about the missing hour of spring.",
     "story_cave": "Write a cave explorer's field journal. Start on day four, when the echoes start lying.",
 }
-PRESETS = {"k2": 2, "k7": 7, "k2_decode": 2, "k7_decode": 7, "k2_narrow": 2}
+NARROW_PRESETS = {"k2_narrow": "narrow", "k2_edit": "edit"}
+PRESETS = {"k2": 2, "k7": 7, "k2_decode": 2, "k7_decode": 7, **dict.fromkeys(NARROW_PRESETS, 2)}
 PREFIX = "WARPGRID_MG_"
 TIMES = ("request_total_ms", "decode_ms", "ttft_ms")
 BAD_DATA = (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, OSError)
@@ -60,10 +61,10 @@ def variants(args):
                 and name not in result, f"invalid or duplicate variant {name}")
         if spec in PRESETS:
             result[name] = Variant(PRESETS[spec], args.binary)
-            if spec.endswith("_decode") or spec == "k2_narrow":
+            if spec.endswith("_decode") or spec in NARROW_PRESETS:
                 result[name].env[PREFIX + "ATTN_SPLIT_KV"] = "decode"
-            if spec == "k2_narrow":
-                result[name].env[PREFIX + "W8_ROUTE"] = "narrow"
+            if spec in NARROW_PRESETS:
+                result[name].env[PREFIX + "W8_ROUTE"] = NARROW_PRESETS[spec]
         else:
             require(name not in PRESETS and re.fullmatch("[0-7]", k), f"expected NAME:K for {spec}")
             result[name] = Variant(int(k), args.binary)
@@ -98,11 +99,12 @@ def variants(args):
     for v in result.values():
         v.env.setdefault(PREFIX + "OPT_PROFILE", "m3_ultra")
         v.env.setdefault(PREFIX + "W8_ROUTE", "off")
-        if v.env[PREFIX + "W8_ROUTE"] == "narrow":
+        route = v.env[PREFIX + "W8_ROUTE"]
+        if route in NARROW_PRESETS.values():
             require(v.k == 2 and v.env.get(PREFIX + "W8_MAX_W", "8") in ("8", "16", "32", "64")
                     and v.env.get(PREFIX + "ATTN_SPLIT_KV") == "decode",
-                    "narrow requires k=2, a valid W8 cap and ATTN_SPLIT_KV=decode")
-            require(v.flags.setdefault("w8_max_w", "3") == "3", "narrow always verifies three rows")
+                    f"{route} requires k=2, a valid W8 cap and ATTN_SPLIT_KV=decode")
+            require(v.flags.setdefault("w8_max_w", "3") == "3", f"{route} always verifies three rows")
         v.binary = v.binary.resolve()
         require(v.binary.is_file() and os.access(v.binary, os.X_OK), f"not executable: {v.binary}")
         v.sha256 = hashlib.sha256(v.binary.read_bytes()).hexdigest()
@@ -137,7 +139,7 @@ def check_startup(st, v, run, args, fingerprints):
     require(f["w8_route_req"] == f["w8_route_eff"] == v.env[PREFIX + "W8_ROUTE"], "wrong W8 route")
     require(f["opt_profile_req"] == f["opt_profile"] == v.env[PREFIX + "OPT_PROFILE"], "wrong profile")
     for key in ("attn_split_kv", "linear_multi_m_max", "sg8_verify", "w8_max_w"):
-        if key == "w8_max_w" and f["w8_route_eff"] == "narrow":
+        if key == "w8_max_w" and f["w8_route_eff"] in NARROW_PRESETS.values():
             continue
         expected = v.env.get(PREFIX + key.upper())
         if expected is not None:
@@ -151,27 +153,27 @@ def check_startup(st, v, run, args, fingerprints):
             require(st[key] and fingerprints.setdefault(key, st[key]) == st[key], f"different {key}")
 
 
-def audit_narrow(rounds, diag, trial):
+def audit_narrow(rounds, diag, trial, route="narrow"):
     """Wave 14's suffix validator deliberately accepts only widths 4 through 64."""
-    require(len(rounds) == count(trial, "spec_rounds") > 0, "missing narrow rounds")
+    require(len(rounds) == count(trial, "spec_rounds") > 0, f"missing {route} rounds")
     suffix = accepted = total = 0
     for i, r in enumerate(rounds):
         require(count(r, "round_idx") == i and r["source"] in ("df2_chained", "w8_suffix"),
-                "unexpected narrow round")
+                f"unexpected {route} round")
         require(count(r, "draft_k") == count(r, "verify_k") == 2 and count(r, "verify_m") == 3,
-                "wrong narrow width")
+                f"wrong {route} width")
         emitted = count(r, "emitted")
         require(0 < emitted <= count(r, "accepted") + 1 <= 3 and emitted == count(r, "committed_inputs"),
-                "narrow commit")
+                f"{route} commit")
         total += emitted
         if r["source"] == "w8_suffix":
             suffix += 1
             accepted += r["accepted"]
-    require(total == count(trial, "emitted"), "incomplete narrow output")
+    require(total == count(trial, "emitted"), f"incomplete {route} output")
     require(suffix == count(diag, "w8_suffix_rounds") == count(diag, "light_target_verify_calls")
             and accepted == count(diag, "w8_suffix_accepted")
             and len(rounds) - suffix == count(diag, "w8_df2_rounds") == count(diag, "light_df2_chained_calls"),
-            "narrow dispatch counts")
+            f"{route} dispatch counts")
 
 
 def check_trial(trial, diag, rounds, dump, v, uid, args):
@@ -197,8 +199,8 @@ def check_trial(trial, diag, rounds, dump, v, uid, args):
     if route == "off":
         require(count(diag, "w8_suffix_rounds") == count(diag, "w8_df2_rounds") == 0,
                 "unexpected history dispatch")
-    if route == "narrow":
-        audit_narrow(rounds, diag, trial)
+    if route in NARROW_PRESETS.values():
+        audit_narrow(rounds, diag, trial, route)
     elif v.k:
         audit(rounds, diag, trial, route, "df2" if route == "off" else "either")
         for r in rounds:

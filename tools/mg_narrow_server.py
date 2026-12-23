@@ -1,4 +1,4 @@
-"""Compare fresh loopback Muse Glimmer Metal servers using plain, aligned k=2 and Narrow."""
+"""Compare fresh loopback Muse Glimmer Metal servers using plain, aligned k=2 and Narrow or Edit."""
 import argparse
 import hashlib
 import http.client
@@ -10,15 +10,16 @@ import re
 import socket
 from statistics import median
 import subprocess
+import threading
 import time
 
 if __package__:
-    from .mg_parity_screen import schedule
+    from .mg_parity_screen import VALIDATION, schedule
     from .mg_wave9 import check_gpu_exclusive, prompt
     from .mg_wave11 import digest, source
     from .mg_wave14 import count, require
 else:
-    from mg_parity_screen import schedule
+    from mg_parity_screen import VALIDATION, schedule
     from mg_wave9 import check_gpu_exclusive, prompt
     from mg_wave11 import digest, source
     from mg_wave14 import count, require
@@ -26,6 +27,9 @@ else:
 
 HOST = "127.0.0.1"
 VARIANTS = ("plain", "k2_decode", "k2_narrow")
+ROUTES = {"k2_narrow": "narrow", "k2_edit": "edit"}
+THREE_ROW = ("off", "linear", "down")
+EDIT_CASES = ("edit_cpp", "edit_js")
 CASES = ("cold", "repeat", "nonstream", "edit", "json", "ja", "story", "eos",
          "sample", "cancel", "recovery")
 CONTROLS = ("sample", "cancel")
@@ -33,6 +37,8 @@ SAME_COPY = ("cold", "repeat", "nonstream", "recovery")
 SIGNATURE = ("prompt_sha", "prompt_tokens", "completion_tokens", "finish_reason",
              "content_sha", "reasoning_sha", "warning")
 ERRORS = (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, http.client.HTTPException)
+DISPATCH = ("light_df2_chained_calls", "light_target_verify_calls",
+            "light_int4_three_row_down_calls", "light_int4_three_row_o_calls")
 
 
 def payload(case, tokens):
@@ -42,6 +48,8 @@ def payload(case, tokens):
         text, tokens = prompt("copy"), 512
     elif case == "sample":
         text, tokens = prompt("edit"), 64
+    elif case in EDIT_CASES:
+        text = VALIDATION[case]
     else:
         text = prompt("copy" if case in SAME_COPY else case)
     return dict(model="Muse-Glimmer-1.5", messages=[dict(role="user", content=text)],
@@ -191,8 +199,56 @@ def telemetry(row, before, after):
     for key in ("steps", "drafted", "accepted"):
         row[key] = count(after["speculative"], key) - count(before["speculative"], key)
     require(0 <= row["accepted"] <= row["drafted"] == 2 * row["steps"], "bad speculative counters")
-    if row["case"] != "sample":
-        require((row["steps"] > 0) == (row["variant"] != "plain"), "wrong speculative path")
+    require((row["steps"] > 0) == (row["variant"] != "plain"), "wrong speculative path")
+
+
+def fields(line):
+    """Read key=value diagnostics. Ignore extra fields, reject duplicate keys."""
+    pairs = re.findall(r"(?:^|\s)(\w+)=(\S+)", line)
+    require(len(pairs) == len(dict(pairs)), "duplicate diagnostic field")
+    return dict(pairs)
+
+
+def startup(log, name, config):
+    lines = log.splitlines()
+    require("history route disabled" not in log, "history route disabled")
+    pipeline, = [fields(line.partition(" optional=")[0]) for line in lines
+                 if line.startswith("[warpgrid] MuseGlimmer Metal pipelines:")]
+    actual, = [fields(line) for line in lines if line.startswith("[mg-startup] ")]
+    route = config["WARPGRID_MG_W8_ROUTE"]
+    mode = config.get("WARPGRID_MG_INT4_THREE_ROW", "off")
+    expected = dict(quant_format="int4", draft_k="0" if name == "plain" else "2",
+                    w8_route=route, w8_max_w="8" if route == "off" else "3", int4_three_row=mode)
+    profile = dict(opt_profile="m3_ultra(req=m3_ultra)", attn_split_kv="auto" if name == "plain" else "decode",
+                   gpu_df2_verify="chained", attn_t1_gqa="off", resident_bf16="off", int4_fast="on",
+                   int4_subnorm="on", linear_multi_m_max="3", trace="0")
+    for observed, wanted in ((actual, expected), (pipeline, profile)):
+        for key, value in wanted.items():
+            require(observed.get(key) == value, f"missing or incorrect startup {key}")
+    psos = [fields(line) for line in lines if line.startswith("[warpgrid] INT4 three-row projections ")]
+    require(len(psos) == int(mode != "off") and all(p.get("requested") == p.get("effective") == mode
+                                                   for p in psos), "three-row projection fallback")
+    return {**expected, **profile}
+
+
+def req_key(values):
+    require(re.fullmatch(r"[1-9]\d*", values.get("req", "")), "missing or invalid diagnostic request")
+    return "req-" + values["req"]
+
+
+def dispatch_counters(log):
+    result = {}
+    for line in log.splitlines():
+        if not line.startswith("[mg-dispatch] "):
+            continue
+        values = fields(line)
+        key = req_key(values)
+        require(key not in result, "duplicate dispatch log")
+        calls = {k: v for k, v in values.items() if re.fullmatch(r"light_\w+_calls", k)}
+        require(set(DISPATCH) <= calls.keys() and all(v.isdecimal() for v in calls.values()),
+                "missing or invalid dispatch counter")
+        result[key] = {k: int(v) for k, v in calls.items()}
+    return result
 
 
 def id_digests(log):
@@ -212,32 +268,55 @@ def id_digests(log):
 def route_counters(log):
     result = {}
     for line in log.splitlines():
-        if " w8_route=narrow " not in line:
+        if " w8_route=" not in line or not line.startswith(("[warpgrid] req=", "req=")):
             continue
-        fields = dict(re.findall(r"(\w+)=(\S+)", line))
-        req_id = "req-" + fields["req"]
+        values = fields(line)
+        req_id = req_key(values)
         require(req_id not in result, f"duplicate route log {req_id}")
-        result[req_id] = {k: int(v) for k, v in fields.items() if k.startswith("w8_") and k != "w8_route"}
+        keys = ("w8_suffix_rounds", "w8_suffix_accepted", "w8_df2_rounds", "w8_df2_accepted",
+                "w8_prompt_unavailable")
+        require(values.get("w8_route") in ROUTES.values() and all(values.get(k, "").isdecimal() for k in keys),
+                "missing or invalid route counters")
+        result[req_id] = dict(w8_route=values["w8_route"], **{k: int(values[k]) for k in keys})
     return result
 
 
 def check_route(row, counters):
-    expected = row["variant"] == "k2_narrow" and row["case"] != "sample"
-    require((row["req_id"] in counters) == expected, "missing or unexpected Narrow dispatch log")
+    name = ROUTES.get(row["variant"])
+    expected = name is not None and row["case"] != "sample"
+    require((row["req_id"] in counters) == expected, "missing or unexpected history dispatch log")
     if not expected:
         return
     r = counters[row["req_id"]]
-    row["route"] = r
+    require(r["w8_route"] == name, "incorrect history route")
+    row["route"] = {k: v for k, v in r.items() if k != "w8_route"}
     suffix = count(r, "w8_suffix_rounds")
     require(suffix + count(r, "w8_df2_rounds") == row["steps"]
             and count(r, "w8_suffix_accepted") + count(r, "w8_df2_accepted") == row["accepted"],
-            "Narrow log disagrees with /status")
+            "history log disagrees with /status")
     require(r["w8_suffix_accepted"] <= 2 * suffix and r["w8_df2_accepted"] <= 2 * r["w8_df2_rounds"],
             "impossible accepted draft count")
-    if row["case"] in (*SAME_COPY, "edit", "json"):
+    if row["case"] in (*SAME_COPY, "edit", "json") or (name == "edit" and row["case"] in EDIT_CASES):
         require(suffix > 0, "expected a suffix dispatch")
     elif row["case"] in ("ja", "story"):
         require(suffix == 0, "unexpected suffix dispatch")
+
+
+def check_dispatch(row, dispatch, mode):
+    require(row["req_id"] in dispatch, "missing request dispatch")
+    calls = row["dispatch"] = dispatch[row["req_id"]]
+    suffix = row.get("route", {}).get("w8_suffix_rounds", 0)
+    # Sampled requests run all-logit verification, with no greedy chain or bypass.
+    greedy = 0 if row["case"] == "sample" else row["steps"]
+    require(count(calls, "light_target_verify_calls") == suffix
+            and count(calls, "light_df2_chained_calls") == greedy - suffix,
+            "observed verification disagrees with history or speculative steps")
+    # Muse Glimmer 1.5 INT4 has one down and one O projection per layer.
+    total = 52 * row["steps"]
+    require(count(calls, "light_int4_three_row_down_calls") == (total if mode != "off" else 0)
+            and count(calls, "light_int4_three_row_o_calls") == (total if mode == "linear" else 0),
+            "unexpected three-row projection calls")
+    row["skipped_draft_rounds"] = suffix
 
 
 def signature(row):
@@ -257,30 +336,50 @@ def validate(row, cold, counters):
                 "expected exact integer and EOS")
 
 
-def settings(name):
-    env = dict(WARPGRID_MG_OPT_PROFILE="m3_ultra", WARPGRID_MG_W8_ROUTE="off")
+def settings(name, three_row="off", baseline_three_row=None):
+    env = dict(WARPGRID_MG_OPT_PROFILE="m3_ultra", WARPGRID_MG_W8_ROUTE=ROUTES.get(name, "off"),
+               WARPGRID_MG_SERVER_DIAG="1")
     if name != "plain":
         env["WARPGRID_MG_ATTN_SPLIT_KV"] = "decode"
-    if name == "k2_narrow":
-        env["WARPGRID_MG_W8_ROUTE"] = "narrow"
+        mode = baseline_three_row if name == "k2_decode" and baseline_three_row else three_row
+        if mode != "off":
+            env["WARPGRID_MG_INT4_THREE_ROW"] = mode
     return env
 
 
-def run_server(args, run):
+def save_log(path, header, dispatch, counters, digests):
+    """Persist only parsed settings, counters and optional hashes, never raw process output."""
+    with path.open("x") as log:
+        def write(prefix, values):
+            print(prefix, *(f"{k}={v}" for k, v in values.items()), file=log)
+
+        write("[mg-startup]", header)
+        for prefix, records in (("[mg-dispatch]", dispatch), ("[warpgrid]", counters)):
+            for key, values in records.items():
+                write(f"{prefix} req={key[4:]}", values)
+        for key, (n, sha) in digests.items():
+            print(f"[mg-parity] req={key[4:]} consumed={n} ids_sha256={sha}", file=log)
+
+
+def run_server(args, run, cases=CASES):
     name = run["variant"]
     folder = args.out / run["run_id"]
     folder.mkdir()
     path = folder / "run.log"
-    rows = [dict(run, case=case) for case in CASES]
+    rows = [dict(run, case=case) for case in cases]
     cmd = [args.binary, "--model", args.model, "--host", HOST, "--port", str(args.port),
            "--max-slots", "1", "--max-seq-len", "65536", "--max-chunk", "2048"]
     if name != "plain":
         cmd += ["--dflash2", args.assistant, "--draft-k", "2"]
     env = {k: v for k, v in os.environ.items() if not k.startswith("WARPGRID_")}
-    env.update(settings(name))
+    config = settings(name, args.three_row, args.baseline_three_row)
+    env.update(config)
     try:
-        with path.open("x") as log:
-            proc = subprocess.Popen(cmd, stdout=log, stderr=log, env=env)
+        with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env,
+                              text=True, errors="replace") as proc:
+            lines = []
+            reader = threading.Thread(target=lines.extend, args=(proc.stderr,))
+            reader.start()
             try:
                 before = ready(proc, args, name)
                 for row in rows:
@@ -306,22 +405,29 @@ def run_server(args, run):
                     proc.kill()
                     proc.wait()
                     raise TimeoutError("server failed to drain")
+                finally:
+                    reader.join()
         require(proc.returncode == 0, f"server exited with {proc.returncode}")
-        text = path.read_text(errors="replace")
-        split = "auto" if name == "plain" else "decode"
-        require("opt_profile=m3_ultra(req=m3_ultra)" in text and "int4_fast=on" in text
-                and f"attn_split_kv={split} " in text and "history route disabled" not in text,
-                "unexpected startup profile or disabled route")
+        text = "".join(lines)
+        header = startup(text, name, config)
+        dispatch = dispatch_counters(text)
         counters = route_counters(text)
         digests = id_digests(text)
+        save_log(path, header, dispatch, counters, digests)
+        ids = {r["req_id"] for r in rows if "req_id" in r}
+        if all("error" not in r for r in rows):
+            require(len(ids) == len(rows) and (dispatch.keys() | counters.keys() | digests.keys()) <= ids,
+                    "duplicate or orphan request")
         for row in rows:
             if "error" not in row:
                 try:
+                    row.update(w8_route=header["w8_route"], int4_three_row=header["int4_three_row"])
                     if (args.require_token_ids or digests) and row["case"] != "cancel":
                         require(row["req_id"] in digests, "missing server token digest")
                         consumed, row["ids_sha256"] = digests[row["req_id"]]
                         require(consumed == row["completion_tokens"], "server token count mismatch")
                     validate(row, rows[0], counters)
+                    check_dispatch(row, dispatch, header["int4_three_row"])
                 except ERRORS as exc:
                     row["error"] = str(exc)
     except ERRORS as exc:
@@ -333,12 +439,12 @@ def run_server(args, run):
     return rows
 
 
-def summarize(rows):
+def summarize(rows, variants=VARIANTS, cases=CASES):
     """Separate reasoning-only continuations, transport controls, and exact visible answers."""
     result = {}
-    for case in CASES:
+    for case in cases:
         group = {name: [r for r in rows if r["case"] == case and r["variant"] == name]
-                 for name in VARIANTS}
+                 for name in variants}
         refs = group["plain"]
         unstable = case not in CONTROLS and len({signature(r) for r in refs if "error" not in r}) > 1
         result[case] = {}
@@ -354,6 +460,10 @@ def summarize(rows):
                 row["reasoning_only"] = not row["visible"]
             valid = [r for r in trials if "error" not in r]
             stats = dict(trials=len(trials), errors=len(trials) - len(valid))
+            if valid and all("skipped_draft_rounds" in r for r in valid):
+                stats["skipped_draft_rounds"] = sum(r["skipped_draft_rounds"] for r in valid)
+                stats["steps"] = sum(r["steps"] for r in valid)
+                stats["dispatch"] = {k: sum(r["dispatch"][k] for r in valid) for k in DISPATCH}
             result[case][name] = stats
             if case not in CONTROLS:
                 stats.update(matches=sum(r["matches"] for r in valid),
@@ -363,9 +473,10 @@ def summarize(rows):
                         "server_ms", "decode_tps")
                 stats["median"] = {k: median(r[k] for r in valid) for k in keys
                                    if valid and all(r[k] is not None for r in valid)}
-                for base in VARIANTS[:VARIANTS.index(name)]:
+                for base in variants[:variants.index(name)]:
                     paired = list(zip(group[base], trials))
-                    if all(a.get("matches") and b.get("matches")
+                    if paired and len(group[base]) == len(trials) and all(
+                           a["pair"] == b["pair"] and a.get("matches") and b.get("matches")
                            and a["cached_tokens"] == b["cached_tokens"] for a, b in paired):
                         stats["speedup"][base] = median(a["client_ms"] / b["client_ms"] for a, b in paired)
     return result
@@ -375,6 +486,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("binary", "model", "assistant", "out"):
         parser.add_argument("--" + key, type=Path, required=True)
+    parser.add_argument("--route", choices=tuple(ROUTES.values()), default="narrow",
+                        help="candidate prompt route, default narrow")
+    parser.add_argument("--three-row", choices=THREE_ROW, default="off",
+                        help="projection mode for both aligned k=2 servers, default off. Plain stays unchanged.")
+    parser.add_argument("--baseline-three-row", choices=THREE_ROW,
+                        help="override only k2_decode, e.g. off for a combined route and kernel change")
+    parser.add_argument("--include-edits", action="store_true",
+                        help="include C++ and JavaScript edit prompts (automatic with --route edit)")
     parser.add_argument("--require-token-ids", action="store_true", help="require tools/mg_server_probe ID hashes")
     parser.add_argument("--pairs", type=int, default=1, help="fresh starts per variant")
     parser.add_argument("--tokens", type=int, default=128, help="greedy generation limit")
@@ -396,20 +515,24 @@ def main(argv=None):
         args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     except (RuntimeError, OSError) as exc:
         parser.error(str(exc))
-    plan = list(schedule(["server"], VARIANTS, args.pairs))
+    variants = ("plain", "k2_decode", "k2_" + args.route)
+    cases = CASES
+    if args.include_edits or args.route == "edit":
+        cases = (*CASES[:-4], *EDIT_CASES, *CASES[-4:])
+    plan = list(schedule(["server"], variants, args.pairs))
     sha = hashlib.sha256(args.binary.read_bytes()).hexdigest()
-    manifest = dict(options=vars(args), binary_sha256=sha, cases=CASES, schedule=plan,
-                    variants={k: settings(k) for k in VARIANTS})
+    manifest = dict(options=vars(args), binary_sha256=sha, cases=cases, schedule=plan,
+                    variants={k: settings(k, args.three_row, args.baseline_three_row) for k in variants})
     (args.out / "manifest.json").write_text(json.dumps(manifest, default=str, indent=2))
     rows = []
     for i, run in enumerate(plan, 1):
         print(f"[{i}/{len(plan)}] pair={run['pair']} {run['variant']}", flush=True)
         require(hashlib.sha256(args.binary.read_bytes()).hexdigest() == sha, "binary changed")
-        batch = run_server(args, run)
+        batch = run_server(args, run, cases)
         raw = args.out / run["run_id"] / "requests.jsonl"
         raw.write_text("".join(json.dumps(r) + "\n" for r in batch))
         rows.extend(batch)
-    summary = summarize(rows)
+    summary = summarize(rows, variants, cases)
     with (args.out / "trials.jsonl").open("x") as log:
         for r in rows:
             print(json.dumps(r), file=log)

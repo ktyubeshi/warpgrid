@@ -3548,6 +3548,9 @@ int main(int argc, char** argv) {
                             w8_reason_str = ink::mg_w8_init_failure(w8_res.effective);
                         }
                     }
+                    if (w8_env.mode == ink::MgW8RouteMode::Edit && !w8_route.active()) {
+                        fprintf(stderr, "[warpgrid] WARPGRID_MG_W8_ROUTE=edit disabled (%s)\n", w8_reason_str.c_str());
+                    }
                     emit_startup_jsonl(jf, eff_run_id,
                                        ink::mg_lookup_mode_name(lookup_env.mode),
                                        lookup_eff_str,

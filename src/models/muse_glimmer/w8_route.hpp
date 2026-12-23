@@ -29,7 +29,12 @@ enum class MgW8RouteMode : uint8_t {
     Cost = 5,
     Adaptive = 6,
     Narrow = 7,
+    Edit = 8,
 };
+
+inline constexpr bool mg_w8_is_narrow(MgW8RouteMode mode) noexcept {
+    return mode == MgW8RouteMode::Narrow || mode == MgW8RouteMode::Edit;
+}
 
 inline const char* mg_w8_route_mode_name(MgW8RouteMode m) {
     switch (m) {
@@ -38,6 +43,7 @@ inline const char* mg_w8_route_mode_name(MgW8RouteMode m) {
         case MgW8RouteMode::Suffix: return "suffix";
         case MgW8RouteMode::Adaptive: return "adaptive";
         case MgW8RouteMode::Narrow: return "narrow";
+        case MgW8RouteMode::Edit: return "edit";
         case MgW8RouteMode::Cost: return "cost";
         case MgW8RouteMode::Engram: return "engram";
         case MgW8RouteMode::Hybrid: return "hybrid";
@@ -84,6 +90,7 @@ inline MgW8EnvParse parse_mg_w8_route_env(const char* raw) {
     else if (s == "suffix") r.mode = MgW8RouteMode::Suffix;
     else if (s == "adaptive") r.mode = MgW8RouteMode::Adaptive;
     else if (s == "narrow") r.mode = MgW8RouteMode::Narrow;
+    else if (s == "edit") r.mode = MgW8RouteMode::Edit;
     else if (s == "cost") r.mode = MgW8RouteMode::Cost;
     else if (s == "engram") r.mode = MgW8RouteMode::Engram;
     else if (s == "hybrid") r.mode = MgW8RouteMode::Hybrid;
@@ -144,9 +151,10 @@ inline MgW8RouteResolution resolve_mg_w8_route(
     if (logits_override) return {MgW8RouteMode::Off, max_w_env.max_w, "logits_override"};
     if (max_slots != 1) return {MgW8RouteMode::Off, max_w_env.max_w, "multi_slot"};
     if (draft_k <= 0) return {MgW8RouteMode::Off, max_w_env.max_w, "draft_k_disabled"};
-    if (route_env.mode == MgW8RouteMode::Narrow) {
-        if (draft_k != 2) return {MgW8RouteMode::Off, max_w_env.max_w, "narrow_requires_k2"};
-        // MAX_W still has to parse. Narrow always uses one anchor and two drafts.
+    if (mg_w8_is_narrow(route_env.mode)) {
+        if (draft_k != 2) return {MgW8RouteMode::Off, max_w_env.max_w,
+                                  route_env.mode == MgW8RouteMode::Edit ? "edit_requires_k2" : "narrow_requires_k2"};
+        // MAX_W still has to parse. Both routes use one anchor and two drafts.
         return {route_env.mode, 3, "ok"};
     }
     return {route_env.mode, max_w_env.max_w, "ok"};
@@ -158,7 +166,7 @@ struct MgW8Candidate {
     int stable_rank = 99;
     std::array<int32_t, kMgW8MaxVerifyWidth - 1> tokens{};
     int len = 0;                 // unpadded continuation tokens available after clamping
-    int verify_w = 0;            // 3 for Narrow, otherwise W in {4, 8, 16, 32, 64}
+    int verify_w = 0;            // 3 for Narrow and Edit, otherwise W in {4, 8, 16, 32, 64}
     int match_len = 0;
     int support = 0;
     MgMatchOrigin origin = MgMatchOrigin::None;
@@ -185,7 +193,7 @@ inline MgRoundPlan mg_history_plan(int pos, int seq, int remaining, int width,
                                    int slots, Budget&& trigger, MgW8RouteMode mode = MgW8RouteMode::Off) {
     MgRoundPlan p;
     if (slots != 1) p.fallback_reason = "slots";
-    else if ((mode == MgW8RouteMode::Narrow ? width != 3 : width < 4) ||
+    else if ((mg_w8_is_narrow(mode) ? width != 3 : width < 4) ||
              width > kMgW8MaxVerifyWidth || width > capacity) p.fallback_reason = "capacity";
     else if (width > tap_stride) p.fallback_reason = "taps";
     else if (width > swa_padding) p.fallback_reason = "swa";
@@ -263,13 +271,14 @@ template<class Diagnostics>
 inline bool mg_w8_calibrated(const Diagnostics& d, int draft_k, MgW8RouteMode mode) {
     if (d.quant_format != "int4" || d.opt_profile != "m3_ultra" ||
         d.resident_bf16 != "off" || d.prepack_eff != "off" || d.gpu_df2_verify != "chained") return false;
-    if (mode == MgW8RouteMode::Narrow) {
+    if (mg_w8_is_narrow(mode)) {
         return draft_k == 2 && d.linear_multi_m_max >= 3 && d.attn_split_kv == "decode" && d.attn_t1_gqa == "off";
     }
     return draft_k == 7 && (mode == MgW8RouteMode::Cost || mode == MgW8RouteMode::Adaptive);
 }
 
 inline const char* mg_w8_init_failure(MgW8RouteMode mode) {
+    if (mode == MgW8RouteMode::Edit) return "edit_uncalibrated";
     if (mode == MgW8RouteMode::Narrow) return "narrow_uncalibrated";
     if (mode == MgW8RouteMode::Adaptive) return "adaptive_uncalibrated";
     return "w8_init_failed";
@@ -336,17 +345,18 @@ public:
               const MgSuffixConfig& suffix_cfg = MgSuffixConfig{}, bool calibrated = false) {
         calibrated_ = calibrated;
         mode_ = mode;
-        max_w_ = mode == MgW8RouteMode::Narrow ? 3 : std::clamp(max_w, 4, kMgW8MaxVerifyWidth);
+        max_w_ = mg_w8_is_narrow(mode) ? 3 : std::clamp(max_w, 4, kMgW8MaxVerifyWidth);
         stats_ = MgW8RouteStats{};
         adaptive_ = {};
         initialized_ = false;
         if (mode_ == MgW8RouteMode::Off) return true;
-        if ((mode_ == MgW8RouteMode::Adaptive || mode_ == MgW8RouteMode::Narrow) && !calibrated_) {
+        if ((mode_ == MgW8RouteMode::Adaptive || mg_w8_is_narrow(mode_)) && !calibrated_) {
             mode_ = MgW8RouteMode::Off;
             return false;
         }
         MgSuffixConfig sc = suffix_cfg;
         sc.max_width = max_w_;
+        sc.index_ngrams = mode_ != MgW8RouteMode::Edit;
         suffix_.configure(sc);
         if (mode_ == MgW8RouteMode::Shadow || mode_ == MgW8RouteMode::Hybrid || mode_ == MgW8RouteMode::Engram) {
             MgDynamicEngramConfig ec = engram_cfg;
@@ -397,7 +407,7 @@ public:
         int pos = -1,
         int round_k = -1) const {
         MgW8RoundDecision dec;
-        const bool narrow = mode_ == MgW8RouteMode::Narrow;
+        const bool narrow = mg_w8_is_narrow(mode_);
         if (narrow && (round_k != 2 || pos != history_size())) return dec;
         const int min_w = narrow ? 3 : 4;
         if (!active() || ctx_rem < min_w - 1 || rem_out < min_w || model_max_verify_w < min_w) return dec;
@@ -430,7 +440,10 @@ public:
         };
 
         MgSuffixProposal sp;
-        if (narrow) {
+        if (mode_ == MgW8RouteMode::Edit) {
+            sp = suffix_.peek_edit_prompt(anchor_tok, is_stop);
+            dec.prompt_unavailable = !sp.has_draft();
+        } else if (narrow) {
             sp = suffix_.peek_prompt(anchor_tok, 2, 2, is_stop);
             // Require a full match even when a cursor points at this occurrence.
             if (sp.matched_n < 16) sp = {};
