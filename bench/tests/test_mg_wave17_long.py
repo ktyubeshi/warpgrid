@@ -490,6 +490,60 @@ class LongContext(unittest.TestCase):
         with self.assertRaises(ValueError):
             observer.diagnostics()
 
+    def test_audit_previous_greedy_verifier(self):
+        n = 131072
+        args = long.options(["--model", "m", "--dflash2", "a", "--out", "p",
+                             "--inplace-reuse", "exact+tiled"])
+        obs = long.Progress(args)
+        list(obs.capture([
+            b"[mg-startup] inplace_reuse=exact+tiled requested=exact+tiled",
+            b"[warpgrid] MuseGlimmer DFlash2 loaded: draft_k=7",
+            b"[mg-width] requested=7 selected=7 configured=7 limit=none block=16 scratch_rows=16 source=df2",
+            b"[mg-round] req=1 slot=0 i=0 pos=131072 remaining=127 planned=7 actual=7 verified=7 "
+            b"rows=8 accepted=0 committed=1 source=chained limit=none end=eos",
+            b"[mg-id-range] req=1 count=2 vocab=202048 invalid=0"]))
+        prior = dict(req=1, slot=0, prompt_count=n, generated=2, spec_steps=1, cached=0,
+                     cache=dict(hwm=0), total_ms=10, ttft_ms=5, finish="stop")
+        totals = dict(steps=1, drafted=7, accepted=0)
+        obs.verify_request(prior, totals, args, 202048)
+        previous = long.cache.Turn(dict(temperature=0), ()), prior
+        list(obs.capture([b"[mg-id-range] req=2 count=1 vocab=202048 invalid=0"]))
+        state = dict(hwm=n+8, committed=n+1, ds_start=n+1-10240, ds_end=n+1)
+        row = dict(prior, req=2, generated=1, spec_steps=0, cached=n-40)
+        for wrong in (dict(hwm=n+1), dict(ds_end=n), dict(ds_end=n+2)):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                obs.verify_request(dict(row, cache=state | wrong), totals, args, 202048, previous)
+        obs.verify_request(dict(row, cache=state), totals, args, 202048, previous)
+
+    def test_audit_replay_and_scalar_tail(self):
+        n = 16384
+        prior = dict(req=3, prompt_count=n, generated=1, cached=n, spec_steps=0, cache=dict(hwm=n+141))
+        state = dict(hwm=n+141, committed=n, ds_start=n+141-10240, ds_end=n)
+
+        def check(rounds=(), **change):
+            long.verify_previous_writes(dict(req=4, cache=state | change), prior, rounds)
+
+        check()  # Zero prefill, first-token stop, older physical writes survive.
+        with self.assertRaises(ValueError):
+            check(hwm=n)
+        prior.update(cached=0, generated=4, spec_steps=2)
+        # A miss resets the inherited high water. The first full round wrote
+        # beyond a shorter last round and the trailing scalar input.
+        rounds = [dict(pos=n, rows=8, committed=1), dict(pos=n+1, rows=2, committed=1)]
+        state.update(hwm=n+8, committed=n+3, ds_start=n+3-10240, ds_end=n+3)
+        check(rounds)
+        check(rounds, ds_start=-1, ds_end=0)  # Explicit invalidation on scalar fallback.
+        with self.assertRaises(ValueError):
+            check(rounds, hwm=n+3)
+        with self.assertRaises(ValueError):
+            check(rounds, ds_end=n+2)
+        with self.assertRaises(ValueError):
+            check(rounds[:1])
+        prior.update(generated=3)
+        check(rounds, committed=n+2, ds_end=n+2)  # Last output is never a required input.
+        with self.assertRaises(ValueError):
+            check(rounds, ds_start=-1, ds_end=0)
+
     def test_verify_near_limit(self):
         def run(*, budget=128, k=7, end="eos", req=1, invalid=0, count=7, dirty=False,
                 slot=0, extra="", draft=True, emit=True, hwm=0, mode="exact", effective=None):

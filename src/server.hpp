@@ -1539,6 +1539,16 @@ class OpenAIServer : public HttpServerBase {
                 if (!is_tiny) ++heavy_chunks_done;
 
                 if (last) {
+#ifdef WARPGRID_MG_SERVER_PARITY
+                    // A terminal first token has no decode call to encode the
+                    // deferred assistant projection. Keep its dispatch evidence
+                    // with this request, before the token can reach the client.
+                    if constexpr (requires { model_.flush_pending_dspark_commit(); }) {
+                        if (cache_probe.trace && short_tiles && committed_rows > 0 &&
+                            (r->max_tokens == 1 || tok_.is_stop_token(first_tok)))
+                            model_.flush_pending_dspark_commit();
+                    }
+#endif
                     r->prefill_done = true;
                     r->last_tok = first_tok;
                     r->think_tracker.on_token(first_tok);

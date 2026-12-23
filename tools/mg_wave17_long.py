@@ -271,6 +271,28 @@ class ShortTiles:
             row["fine_edit_rows"] = edit_rows
 
 
+def verify_previous_writes(row, prior, rounds):
+    """Check the previous greedy request against the next admission on this slot."""
+    if prior["req"] + 1 != row["req"] or len(rounds) != prior["spec_steps"]:
+        raise ValueError("missing or late verifier history")
+    c = row["cache"]
+    # A miss cleared the old high water. A hit, even an exact replay, preserved it.
+    high = prior["cache"]["hwm"] if prior["cached"] else 0
+    committed = prior["prompt_count"]
+    for rd in rounds:
+        high = max(high, rd["pos"] + rd["rows"])  # Includes rejected verifier inputs.
+        committed = max(committed, rd["pos"] + rd["committed"])
+    if c["hwm"] < max(high, c["committed"]):
+        raise ValueError("lost physical verifier writes")
+    # The last generated ID need not have been fed back. A trailing scalar
+    # fallback can invalidate the assistant, but cannot leave a partial interval.
+    end = prior["prompt_count"] + prior["generated"] - 1
+    if committed < end and (c["ds_start"], c["ds_end"]) == (-1, 0):
+        return  # cache.verify independently forbids reuse requiring this interval.
+    if c["ds_start"] < 0 or not max(end, committed) <= c["ds_end"] <= c["committed"]:
+        raise ValueError("inconsistent DF2 commit end")
+
+
 class Progress:
     def __init__(self, args):
         self.cfg = dict(policy="fixed" if args.dflash2 else "plain", legacy=False,
@@ -337,7 +359,7 @@ class Progress:
     def diagnostics(self):
         return server.parse_lines(self.lines, self.cfg)
 
-    def verify_request(self, row, totals, args, vocab):
+    def verify_request(self, row, totals, args, vocab, previous=None):
         cap, rounds, _ = self.diagnostics()
         i, n = row["req"], row["generated"]
         if (row["slot"] != 0 or row["cache"]["hwm"] > args.max_seq_len or
@@ -354,6 +376,8 @@ class Progress:
                 len(self.ranges) != i or
                 self.ranges[-1] != f"[mg-id-range] req={i} count={n} vocab={vocab} invalid=0"):
             raise ValueError("missing exact replay or valid ID range evidence")
+        if cap == 7 and previous and previous[0].body.get("temperature") == 0:
+            verify_previous_writes(row, previous[1], rounds[i-1])
         if any(req < 1 or req > i for req in rounds):
             raise ValueError("unexpected verification request")
         widths = dict(prompt_tokens=row["prompt_count"], completion_tokens=n, finish_reason=row["finish"])
@@ -593,7 +617,7 @@ def measured(args, emit, vocab, geo, *, growing=False, label="server"):
             cache.verify(row, turn, previous, geo, allow_reply_prefix=growing)
             observer.commands.check(row)
             observer.tiles.check(row)
-            widths = observer.verify_request(row, totals, args, vocab)
+            widths = observer.verify_request(row, totals, args, vocab, previous)
             row.update(transport.stats, verification=widths, id_range_valid=True)
             steps += row["spec_steps"]
             previous = turn, row
