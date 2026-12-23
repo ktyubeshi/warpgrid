@@ -6,9 +6,9 @@ claims. Run without --trace for timing. Plain and chained K=7 are always
 controls. --baseline-binary adds the previous plain and K=7 builds.
 --canonical-gqa and --eight-row apply to current K=7 draft variants including
 the chain control. Both leave plain and previous binaries unchanged and exclude
-N=15. The eight-row check confirms startup enablement only. --pair-eight-row
-adds the same drafts with EIGHT_ROW unset. It checks matching work, including
-M=8 verifier rows (not individual kernel dispatches), and reports off/on times.
+N=15. --pair-eight-row adds the same drafts with EIGHT_ROW unset and checks
+matching work. With --trace it also audits the complete dispatch sequence for
+each M=8 round. Timing runs check enablement and report off/on time ratios.
 Pair tree7-single or tree15-single with its matching -gpu control to audit
 the device walk, committed path and reduction in command buffer waits.
 """
@@ -134,11 +134,12 @@ def prepare(args):
 def configurations(args):
     require({"plain", "chain7"} <= set(args.variants), "include plain and chain7")
     require(len(args.variants) == len(set(args.variants)), "duplicate variant")
-    require(not args.trace or any(MODES[n][0] != "off" for n in args.variants), "trace requires a live route")
     canonical = getattr(args, "canonical_gqa", False)
     eight_row = getattr(args, "eight_row", False)
     pair_eight = getattr(args, "pair_eight_row", False)
     require(not pair_eight or eight_row, "--pair-eight-row requires --eight-row")
+    require(not args.trace or pair_eight or any(MODES[n][0] != "off" for n in args.variants),
+            "trace requires a live route or --pair-eight-row")
     require(not canonical or all(MODES[n][1] == 7 for n in args.variants),
             "--canonical-gqa does not support N=15")
     require(not eight_row or all(MODES[n][1] == 7 for n in args.variants),
@@ -177,6 +178,8 @@ def configurations(args):
             if PREFIX+"EIGHT_ROW" in cfg["env"]:
                 # Audit waits and trace hashes even on non-walk routes.
                 cfg.setdefault("walk", False)
+                if args.trace:
+                    cfg["trace_diag"] = True  # both arms, including chain7 without a tree trace
                 env = cfg["env"].copy()
                 del env[PREFIX+"EIGHT_ROW"]
                 result["off-"+name] = dict(cfg, env=env)
@@ -226,8 +229,10 @@ def startup(st, cfg, run, args, identities):
     f = st["flags"]
     require(st["run_id"] == run["run_id"] and st["variant"] == run["variant"]
             and st["binary_sha256"] == cfg["binary_sha"], "wrong startup identity")
+    trace_ok = (f["trace_diag"] is cfg.get("trace_diag", False)
+                if getattr(args, "pair_eight_row", False) else not f["trace_diag"])
     require("M3 Ultra" in st["gpu"] and st["metal_std"] == "metal4.0"
-            and st["fallback_reason"] == "none" and not f["trace_diag"], "wrong host, trace or fallback")
+            and st["fallback_reason"] == "none" and trace_ok, "wrong host, trace or fallback")
     require(f["env"] == cfg["env"] and f["opt_profile_req"] == f["opt_profile"] == "m3_ultra"
             and f["quant_format"] == "int4" and f["prefix_snaps"] == "off"
             and f["prepack_eff"] == "off" and count(st, "resident_bf16_bytes") == 0,
@@ -453,21 +458,54 @@ def audit_trial(cfg, run, args, trial, group, dump, warmup):
                 scalar=scalar, rounds=stats, observations=observations, _gen=gen, _prefix=initial, **counters)
 
 
+# Five assistant gates and 52 target layers. The final down projection
+# has no following layer to preload, so the last two markers are absent.
+EIGHT_LAYER = ("[mg-eight-dispatch] qkvg", "[mg-eight-dispatch] o",
+               "[mg-eight-norm] reduce=4", "[mg-eight-norm] preload",
+               "[mg-eight-dispatch] gate", "[mg-eight-dispatch] down",
+               "[mg-eight-norm] reduce=8", "[mg-eight-norm] preload")
+EIGHT_ROUND = ("[mg-df2-eight-dispatch] gate",)*5 + (EIGHT_LAYER*52)[:-2]
+
+
+def audit_dispatch(lines, cfg, paired, trials):
+    eight = PREFIX+"EIGHT_ROW" in cfg["env"]
+    trace = cfg.get("trace_diag", False)
+    # Only measured trials set trace_dispatch. Warmups and narrow tails
+    # contribute no markers. One file covers all repeats of the process.
+    rounds = sum(r["rows"] == 8 for t in trials for r in t["rounds"]) if trace else 0
+    require(not trace or (paired and rounds), "no paired M=8 rounds to trace")
+    expected = rounds * len(EIGHT_ROUND) if eight else 0
+    started, count, walk = False, 0, []
+    tags = ("[mg-eight-", "[mg-df2-eight-")
+    if paired:
+        tags += ("[mg-head-eight",)
+    for line in lines:
+        s = line.strip()
+        if paired:
+            require(not re.search(r"MTLDebug.*error|CommandBufferError|shader validation error|"
+                                  r"invalid buffer access|failed to encode", s, re.I), "Metal validation error")
+            if s.startswith("[mg-tree-walk-round"):
+                require(trace and cfg.get("walk"), "unexpected walk dispatch trace")
+        if s.startswith("[mg-tree-gpu-walk]"):
+            walk.append(s)
+        if not (eight or paired) or not s.startswith(tags):
+            continue
+        if eight and not started:
+            require(s == "[mg-eight-row] requested=1 enabled=1 reason=ok", "unexpected eight-row startup")
+            started = True
+        else:
+            require(count < expected and s == EIGHT_ROUND[count % len(EIGHT_ROUND)],
+                    f"unexpected eight-row marker at dispatch {count}")
+            count += 1
+    if paired or "walk" in cfg:
+        check_walk_startup(walk, cfg.get("walk", False))
+    require(started == eight and count == expected, f"incomplete eight-row trace ({count}/{expected})")
+    return count
+
+
 def audit_file(cfg, run, args, folder, identities):
     st, trials, rows = read(folder / "bench.jsonl")
     info = startup(st, cfg, run, args, identities)
-    eight = PREFIX+"EIGHT_ROW" in cfg["env"]
-    if eight or "walk" in cfg:
-        # --trace only records the tree. Dispatch tracing must stay off.
-        with (folder/"run.log").open(errors="replace") as lines:
-            markers = [line.strip() for line in lines if line.startswith(
-                ("[mg-tree-gpu-walk]", "[mg-eight-", "[mg-df2-eight-"))]
-        if "walk" in cfg:
-            check_walk_startup(markers, cfg["walk"])
-        if eight or getattr(args, "pair_eight_row", False):
-            require([s for s in markers if not s.startswith("[mg-tree-gpu-walk]")] ==
-                    (["[mg-eight-row] requested=1 enabled=1 reason=ok"] if eight else []),
-                    "unexpected eight-row startup or dispatch trace")
     require([t["trial_idx"] for t in trials] == list(range(args.repeat)), "incomplete trials")
     for row in rows:
         if row["type"] == "startup":
@@ -485,6 +523,12 @@ def audit_file(cfg, run, args, folder, identities):
         result.append(audit_trial(cfg, run, args, trial, group, dump, warmup))
     require(len(set(warmup)) <= 1, "inconsistent batch warmup")
     info["warmup_ms"] = warmup[0] if warmup else None
+    paired = getattr(args, "pair_eight_row", False)
+    if paired or "walk" in cfg or PREFIX+"EIGHT_ROW" in cfg["env"]:
+        with (folder/"run.log").open(errors="replace") as lines:
+            observed = audit_dispatch(lines, cfg, paired, result)
+        if cfg.get("trace_diag"):
+            info["eight_dispatches"] = observed
     return result, info
 
 
@@ -759,6 +803,8 @@ def launch(args, cfg, run, folder):
            "--bench-jsonl", folder / "bench.jsonl", "--bench-dump-tokens-dir", folder / "tokens"]
     if cfg["draft"]:
         cmd += ["--dflash2", args.assistant, "--draft-k", str(cfg["draft"])]
+    if cfg.get("trace_diag"):
+        cmd.append("--bench-trace-diag")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("WARPGRID_", "MTL_", "METAL_"))}
     env.update(cfg["env"])
     before = state()
@@ -838,7 +884,8 @@ def main(argv=None):
     choices = p.add_mutually_exclusive_group()
     choices.add_argument("--cases", nargs="+", choices=CASES)
     choices.add_argument("--suite", choices=("smoke", "code-holdout", "long", "prefix"), default="smoke")
-    p.add_argument("--trace", action="store_true", help="replay node and path evidence, suppress timing comparisons")
+    p.add_argument("--trace", action="store_true",
+                   help="replay trees, check paired eight-row dispatches and suppress timing comparisons")
     p.add_argument("--strict", action="store_true", help="also fail on any difference from plain")
     p.add_argument("--draft-depth", type=int, choices=(7,), default=7)
     p.add_argument("--max-seq-len", type=int)

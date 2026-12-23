@@ -65,8 +65,17 @@ run_eight_row_comparison --warmup 1 --repeat 2 --pairs 10 \
 
 The driver requires at least one eight-row round for each paired
 trial. It compares token IDs, stop reasons, round shapes, committed
-paths and wait counts. The diagnostic run provides additional trace
-evidence. Keep those timings out of speed comparisons. Inspect
+paths and wait counts. With all three options (`--trace`, `--eight-row` and
+`--pair-eight-row`), it also checks the ordered host dispatch markers
+for the five-layer assistant and 52-layer target. There are 419 markers
+for each full round. Five assistant gates precede the target layers,
+which produce eight markers each except the last with six. The driver
+checks the entire process log and records the count in
+`processes.jsonl`. Use one repeat for attribution to a single trial.
+Each diagnostic control must emit zero specialized markers. The
+ordinary timing runs must be free of dispatch traces.
+
+Keep diagnostic timings out of speed comparisons. Inspect
 `candidate_consistent`, `plain_exact` and `issues` in `summary.json`.
 Check every difference before interpreting a speed ratio. A match
 against a route's own control cannot establish equivalence across

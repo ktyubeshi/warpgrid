@@ -12,6 +12,17 @@ from unittest.mock import patch
 from tools import mg_tree_bench as bench
 
 
+def eight_round():
+    events = ["[mg-df2-eight-dispatch] gate"]*5
+    for i in range(52):
+        events += ["[mg-eight-dispatch] qkvg", "[mg-eight-dispatch] o",
+                   "[mg-eight-norm] reduce=4", "[mg-eight-norm] preload",
+                   "[mg-eight-dispatch] gate", "[mg-eight-dispatch] down"]
+        if i < 51:
+            events += ["[mg-eight-norm] reduce=8", "[mg-eight-norm] preload"]
+    return events
+
+
 def fixture(cmd, env, mutate=None):
     """Synthesize chain, split and forked requests without calling the replay oracle."""
     arg = lambda k: cmd[cmd.index(k)+1]
@@ -31,7 +42,8 @@ def fixture(cmd, env, mutate=None):
                  opt_profile_req="m3_ultra", opt_profile="m3_ultra", prefix_snaps="off",
                  gpu_df2_verify="chained", draft_k_requested=k or None,
                  prepack_eff="off", lookup_eff="off", lookup_req="off", max_slots=1, max_chunk=chunk,
-                 quant_format="int4", trace_diag=False, draft_k=k, dflash2_loaded=bool(k), max_seq_len=cap,
+                 quant_format="int4", trace_diag="--bench-trace-diag" in cmd,
+                 draft_k=k, dflash2_loaded=bool(k), max_seq_len=cap,
                  w8_route_req="off", w8_route_eff="off")
     if not old:
         flags.update(tree_req=mode, tree_eff=mode, tree_nodes=size, tree_trace=trace,
@@ -112,6 +124,7 @@ def fixture(cmd, env, mutate=None):
         (folder / (uid.replace(":", "_")+".json")).write_text(json.dumps(dump))
         rows += [trial, diag] + trial_rows
     Path(arg("--bench-jsonl")).write_text("".join(json.dumps(r)+"\n" for r in rows))
+    return sum(r["type"] == "spec_round" and r["verify_m"] == 8 for r in rows)
 
 
 class TreeBench(unittest.TestCase):
@@ -126,12 +139,17 @@ class TreeBench(unittest.TestCase):
                 self.assertNotIn("MTL_SHADER_VALIDATION", env)
                 self.assertNotIn("WARPGRID_TEST", env)
                 self.assertEqual("--dflash2" in cmd, "--draft-k" in cmd)
-                self.assertNotIn("--bench-trace-diag", cmd)
+                name = cmd[cmd.index("--bench-variant")+1]
+                traced = ("--pair-eight-row" in extra and "--trace" in extra
+                          and "--draft-k" in cmd and not name.startswith("previous-"))
+                self.assertEqual(cmd.count("--bench-trace-diag"), int(traced))
                 if bench.PREFIX+"EIGHT_ROW" in env:
                     kwargs["stderr"].write("[mg-eight-row] requested=1 enabled=1 reason=ok\n")
                 if bench.PREFIX+"TREE_GPU_WALK" in env:
                     kwargs["stderr"].write("[mg-tree-gpu-walk] requested=1 enabled=1 reason=ok\n")
-                fixture(cmd, env, mutate)
+                rounds = fixture(cmd, env, mutate)
+                if traced and bench.PREFIX+"EIGHT_ROW" in env:
+                    kwargs["stderr"].write(("\n".join(eight_round())+"\n")*rounds)
             with (patch.dict("os.environ", WARPGRID_MG_W14_TREE="shadow", MTL_SHADER_VALIDATION="1", WARPGRID_TEST="1"),
                   patch.object(bench, "exclusive", nullcontext), patch.object(bench, "check_idle"),
                   patch.object(bench, "state", return_value={}), patch.object(bench, "local", return_value="mock"),
@@ -365,7 +383,7 @@ class TreeBench(unittest.TestCase):
 
     def test_eight_row_provenance(self):
         # A command with a valid JSON declaration still needs exactly one
-        # success marker. --trace does not authorize PSO dispatch logging.
+        # success marker. Unpaired --trace does not authorize dispatch logging.
         launch = bench.launch
         def enable(mode, flags, t, *unused):
             if bench.PREFIX+"EIGHT_ROW" in flags["env"]:
@@ -470,6 +488,45 @@ class TreeBench(unittest.TestCase):
             d["wait_count"] += t["trial_idx"]
         with self.assertRaises(SystemExit):
             self.run_mock([*opts, "--repeat", "2"], drift)
+
+    def test_eight_row_dispatch_trace(self):
+        opts = ["--eight-row", "--variants", "plain", "chain7", "--repeat", "2"]
+        with self.assertRaises(SystemExit):
+            self.run_mock([*opts, "--trace"])
+        opts.append("--pair-eight-row")
+
+        def enable(mode, flags, t, *unused):
+            if t["variant"] == "chain7":
+                flags["eight_row"] = True
+        diag = self.run_mock([*opts, "--trace"], enable)
+        self.assertEqual(diag["aggregate"]["chain7"]["vs_eight_row_off"]["cases"]["copy"]["m8_rounds"], 2)
+        for args, name, wrong in (([*opts, "--trace"], "chain7", False),
+                                  ([*opts, "--trace"], "off-chain7", 1), (opts, "chain7", True)):
+            def corrupt(mode, flags, t, *unused):
+                enable(mode, flags, t)
+                if t["variant"] == name:
+                    flags["trace_diag"] = wrong
+            with self.subTest(name=name, wrong=wrong), self.assertRaises(SystemExit):
+                self.run_mock(args, corrupt)
+
+    def test_eight_row_dispatch_order(self):
+        cfg = dict(env={bench.PREFIX+"EIGHT_ROW": "1"}, trace_diag=True)
+        trials = [dict(rounds=[dict(rows=8), dict(rows=3)])]*2
+        startup = "[mg-eight-row] requested=1 enabled=1 reason=ok"
+        seq = eight_round()
+        log = [startup] + seq*2
+        self.assertEqual(bench.audit_dispatch(log, cfg, True, trials), 838)
+        reordered = log.copy()
+        reordered[6], reordered[7] = reordered[7], reordered[6]
+        for bad in (log[1:], log[:-1], log+[seq[0]], [startup]+log, reordered,
+                    [startup.replace("enabled=1", "enabled=0")]+seq*2,
+                    log+["[mg-head-eight] target"], log+["MTLDebugCommandBuffer Error"]):
+            with self.assertRaises(ValueError):
+                bench.audit_dispatch(bad, cfg, True, trials)
+        for control, extra in ((dict(cfg, env={}), seq), (dict(cfg, trace_diag=False), log),
+                               (dict(env={}), ["[mg-tree-walk-round] seq=1"])):
+            with self.assertRaises(ValueError):
+                bench.audit_dispatch(extra, control, True, trials)
 
     def test_off_speed_rejects_changed_work(self):
         def drift(mode, f, t, d, r, dump):
