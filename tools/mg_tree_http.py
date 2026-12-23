@@ -3,6 +3,8 @@
 First use --probe with tools/mg_server_probe. Then use --reference <probe output>
 with the ordinary server. The probe evaluates every successful edit again on a
 new server. Each timing pair uses an independent process for every condition.
+Pair tree7-single with tree7-gpu to compare the device walk on identical edits.
+The CLI audit separately checks the number of command buffer waits.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -30,6 +32,8 @@ else:
 
 check = rel.check
 MODES = {"chain7": "off", "tree7-cpu": "cpu", "tree7-gpu": "gpu"}
+DEFAULT_MODES = tuple(MODES)
+MODES["tree7-single"] = "gpu"
 # A timed run has access to these observations, excluding raw IDs and logits.
 WIRE = ("request_sha256", "prompt_sha256", "prompt_count", "generated", "finish",
         "content_sha256", "reasoning_content_sha256", "cached", "spec")
@@ -84,13 +88,16 @@ def configuration(binary_sha, engine, fine, probe, direct=False):
     env = dict(PREFIX_SNAPS="off", OPT_PROFILE="m3_ultra", SPEC_POLICY="fixed", W8_ROUTE="off",
                PREPACK="off", INPLACE_REUSE="exact+tiled", TREE_MODE=MODES[engine], TREE_NODES="7")
     env.update({k.upper(): "1" for k in TILES})
+    if engine == "tree7-single":
+        env["TREE_GPU_WALK"] = "1"
     if fine:
         env["FINE_APPEND"] = "1"
     if direct:
         env.update(DIRECT32_APPEND="1", DIRECT64_APPEND="1")
     if probe:
         env.update(WIDTH_TRACE="1", PROBE_PREFILL_TRACE="1", TRACE_DISPATCH="1", SERVER_DIAG="1")
-    return dict(binary_sha256=binary_sha, mode=MODES[engine], fine=fine, direct=direct,
+    return dict(binary_sha256=binary_sha, mode=MODES[engine], walk=engine == "tree7-single",
+                fine=fine, direct=direct,
                 env={srv.PREFIX+k: v for k, v in env.items()})
 
 
@@ -210,6 +217,7 @@ def fields(line):
 
 
 def evidence(lines, cfg, probe, size):
+    bench.check_walk_startup(lines, cfg.get("walk", False))
     startup = [fields(s) for s in lines if s.startswith("[mg-tree-startup]")]
     check(len(startup) == 1, "tree_startup_count")
     header = startup[0]
@@ -235,8 +243,16 @@ def evidence(lines, cfg, probe, size):
                                 dict(requested_k=7, legacy=False, policy="fixed"))
     check(cap == 7, "startup_width")
     grouped = [defaultdict(list) for _ in range(size)]
-    active = 0
+    active = sequence = 0
     for s in lines:
+        if s.startswith("[mg-tree-walk-round]"):
+            check(probe and cfg.get("walk") and active and not grouped[active-1]["dispatch"], "unbound_walk")
+            event = {k: int(v) for k, v in fields(s).items()}
+            check(sequence < event["seq"] <= 0xffffffff and event["gpu"] == 1
+                  and 1 <= event["count"] <= 8 and event["deferred"] in (0, 1), "bad_walk")
+            sequence = event["seq"]
+            grouped[active-1]["walk"].append(event)
+            continue
         if s.startswith(("[mg-short-", "[mg-fine-append]", "[mg-direct-append]")):
             check(probe and active, "unbound_tile")
             grouped[active-1]["tiles"].append(s.strip().encode())
@@ -321,6 +337,20 @@ def rounds(row, case, log, mode, context):
     return [dict(r, rows=r["committed"]) if r["source"].startswith("tree_") else r for r in items]
 
 
+def audit_walk(row, log):
+    trees = [r for r in log["round"] if r["source"] == "tree_gpu"]
+    seen = log["walk"]
+    # rounds() has independently bounded the dispatch counter. A successful
+    # call may be discarded by the worker just after a disconnect.
+    check(len(seen) == row["counters"]["tree_gpu_calls"], "missing_walk")
+    for r, event in zip(trees, seen):
+        check((event["pos"], event["count"]) == (r["pos"], r["committed"])
+              and event["deferred"] == int(r["end"] == "none"), "wrong_walk_commit")
+    if len(seen) > len(trees):
+        check(row["discarded"] and seen[-1]["pos"] == log["round"][-1]["pos"], "wrong_discarded_walk")
+    row["walk_evidence"] = seen
+
+
 def audit(args, cfg, batch, rows, groups, lines):
     vocab, geo = long.layout(SimpleNamespace(model=args.model, dflash2=args.assistant, max_seq_len=args.context,
         max_chunk=2048, inplace_reuse="exact+tiled", short_tiles=True, append_tiles=True, partial_tiles=True,
@@ -342,6 +372,7 @@ def audit(args, cfg, batch, rows, groups, lines):
         row.update(ids_sha256=ids["sha256"], logits=dict(logits, argmax=srv.digest(logits["argmax"])), cache=c)
         cache.verify_prefill(row, log["prefill"], 2048, 0, tiled=True, exact=True)
         if prev and prev[1]["finish"] == "cancelled":
+            check(not cfg.get("walk") or not (c["committed"] or c["hwm"]), "retained_cancelled_slot")
             # A cancellation may have committed more rows than HTTP consumed.
             if not c["committed"]:
                 prev = None
@@ -361,6 +392,10 @@ def audit(args, cfg, batch, rows, groups, lines):
         tiles.check(row)
         row["fine_used"] = any(t.startswith(b"[mg-fine-append]") for t in log["tiles"])
         writes = rounds(row, case, log, cfg["mode"], args.context)
+        if cfg["mode"] == "gpu" and "tree7-single" in args.variants:
+            row["round_sha256"] = srv.digest(log["round"])
+        if cfg.get("walk"):
+            audit_walk(row, log)
         prev = case.turn, row
 
 
@@ -463,6 +498,10 @@ def probe_report(runs, count):
                 continue
             checks = dict(**row["cold"])
             checks.update({"control_"+k: v for k, v in cache.compare_outputs(row, control).items()})
+            if name.startswith("tree7-single-"):
+                eager = runs["tree7-gpu-"+name.rsplit("-", 1)[1]][0]["rows"][row["req"]-1]
+                checks["same_gpu_rounds"] = row["round_sha256"] == eager["round_sha256"]
+                checks["same_gpu_wire"] = signature(row) == signature(eager)
             if row["req"] <= count:
                 reference = runs["chain7-"+name.rsplit("-", 1)[1]][0]["rows"][row["req"]-1]
                 checks["same_cache_control"] = row["cached"] == reference["cached"]
@@ -507,6 +546,12 @@ def timing_report(runs, probe, args):
                             warm_vs_chain7=paired([b[1:] for b in rows["chain7-"+fine]],
                                                   [b[1:] for b in batches], args.seed),
                             vs_fine_off=paired(rows[engine+"-off"], batches, args.seed))
+        if engine == "tree7-single":
+            base = "tree7-gpu-"+fine
+            check(probe[name] == probe[base], "different_gpu_reference")
+            result[name].update(vs_gpu=paired(rows[base], batches, args.seed),
+                                warm_vs_gpu=paired([b[1:] for b in rows[base]],
+                                                   [b[1:] for b in batches], args.seed))
         if args.append_only and fine != "off":
             baseline = engine + ("-on" if fine == "direct" else "-off")
             result[name]["append"] = dict(baseline=baseline, **append_report(rows[baseline], batches, args.seed))
@@ -522,6 +567,7 @@ def schedule(names, args):
 
 
 def run(args):
+    check("tree7-single" not in args.variants or "tree7-gpu" in args.variants, "tree7-single_requires_tree7-gpu")
     check(not any(k.startswith(("MTL_", "METAL_")) for k in os.environ), "inherited_metal_settings")
     binary_sha = srv.sha(args.binary)
     with cache.tokenizer(args) as encode:
@@ -534,6 +580,8 @@ def run(args):
                    for p in (args.source_root/"src/models/muse_glimmer").glob("*.hpp"))
     files += ("src/tokenizer.hpp", "src/models/muse_glimmer/metal/model.hpp",
               "tools/mg_wave17_edits.py", "tools/mg_wave17_cache.py", "tools/mg_wave17_long.py")
+    # The benchmark helper checks device selection and supplies paired statistics.
+    files += ("tools/mg_tree_bench.py",)
     source = srv.digest({f: srv.sha(args.source_root/f) for f in files})
     identity = dict(source=source, model=srv.fingerprint(args.model), assistant=srv.fingerprint(args.assistant),
                     context=args.context, seed=args.seed, runner=srv.sha(Path(__file__)),
@@ -584,7 +632,8 @@ def main(argv=None):
     p.add_argument("--edits-only", action="store_true", help="omit probe-only recovery and unsupported routes")
     p.add_argument("--append-only", action="store_true",
                    help="just the growing edit sequence, no resend, revision or recovery tests")
-    p.add_argument("--variants", choices=MODES, nargs="+", default=list(MODES))
+    p.add_argument("--variants", choices=MODES, nargs="+", default=list(DEFAULT_MODES),
+                   help="include tree7-gpu when testing tree7-single")
     p.add_argument("--fine", choices=("off", "on", "direct"), nargs="+", default=["off", "on"],
                    help="direct adds both 32- and 64-row options to on, requires seeing both panels")
     p.add_argument("--pairs", type=int)

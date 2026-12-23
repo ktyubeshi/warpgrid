@@ -6,6 +6,8 @@ claims. Run without --trace for timing. Plain and chained K=7 are always
 controls. --baseline-binary adds the previous plain and K=7 builds.
 --canonical-gqa applies to current K=7 draft variants including the chain
 control. It leaves plain and previous binaries unchanged and excludes N=15.
+Pair tree7-single or tree15-single with its matching -gpu control to audit
+the device walk, committed path and reduction in command buffer waits.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -43,6 +45,8 @@ else:
 MODES = {"plain": ("off", 7), "chain7": ("off", 7), "chain7-split": ("split", 7),
          "tree7-cpu": ("cpu", 7), "tree7-gpu": ("gpu", 7),
          "tree15-cpu": ("cpu", 15), "tree15-gpu": ("gpu", 15)}
+WALK_CONTROLS = {"tree7-single": "tree7-gpu", "tree15-single": "tree15-gpu"}
+MODES.update({name: MODES[base] for name, base in WALK_CONTROLS.items()})
 SOURCES = {"off": "df2_chained", "split": "df2_split", "cpu": "tree_cpu", "gpu": "tree_gpu"}
 SMOKE = ("copy", "edit", "json", "ja", "story")
 HOLDOUT = {
@@ -131,6 +135,8 @@ def configurations(args):
     canonical = getattr(args, "canonical_gqa", False)
     require(not canonical or all(MODES[n][1] == 7 for n in args.variants),
             "--canonical-gqa does not support N=15")
+    for name, base in WALK_CONTROLS.items():
+        require(name not in args.variants or base in args.variants, f"{name} requires {base}")
     result = {}
     for old, binary in [(False, args.binary), (True, args.baseline_binary)]:
         if binary is None:
@@ -146,11 +152,22 @@ def configurations(args):
                 env["CANONICAL_GQA"] = "1"
             if not old and not (args.default_off and mode == "off"):
                 env.update(TREE_MODE=mode, TREE_NODES=str(nodes), TREE_TRACE=str(int(trace)))
+            if name in WALK_CONTROLS:
+                env["TREE_GPU_WALK"] = "1"
             result[("previous-" if old else "") + name] = dict(
                 binary=binary, binary_sha=binary_sha, old=old, mode=mode, nodes=nodes,
                 draft=0 if name == "plain" else 7, trace=trace,
                 env={PREFIX+k: v for k, v in env.items()})
+    for name, base in WALK_CONTROLS.items():
+        if name in result:
+            result[name]["walk"], result[base]["walk"] = True, False
     return result
+
+
+def check_walk_startup(lines, enabled):
+    events = [s.strip() for s in lines if s.startswith("[mg-tree-gpu-walk]")]
+    require(events == (["[mg-tree-gpu-walk] requested=1 enabled=1 reason=ok"] if enabled else []),
+            "unexpected GPU walk startup")
 
 
 def schedule(names, cases, pairs, seed):
@@ -212,6 +229,7 @@ def startup(st, cfg, run, args, identities):
     if opted_in or "canonical_gqa" in f:
         require(f.get("canonical_gqa") is (opted_in and bool(cfg["draft"])),
                 "missing or inconsistent canonical_gqa")
+    require(f.get("tree_gpu_walk", False) is cfg.get("walk", False), "wrong GPU walk flag")
     scratch = 0
     if not cfg["old"] or "tree_eff" in f:
         live = cfg["mode"] != "off"
@@ -279,6 +297,28 @@ def trace_round(t, r, mode, offset, prompt_len, gen, remaining, prefix):
 
 def packed(ids):
     return struct.pack(f"<{len(ids)}i", *ids)
+
+
+def walk_counts(enabled, diag, rounds, traces, scalar):
+    # Infer work from validated commits, independently of the device counters.
+    trees = [r for r in rounds if r["source"] == "tree_gpu"]
+    staged = sum(r["stop"] == "none" for r in trees) if enabled else 0
+    merged = int(enabled and scalar == 1 and bool(rounds) and rounds[-1]["source"] == "tree_gpu")
+    counters = {k: count(diag, k) for k in
+                ("wait_count", "tree_device_walks", "tree_deferred_commits", "tree_scalar_merges")}
+    require(counters["tree_device_walks"] == (len(trees) if enabled else 0)
+            and counters["tree_deferred_commits"] == staged
+            and counters["tree_scalar_merges"] == merged
+            and counters["wait_count"] >= 1 + len(rounds) + scalar + len(trees) - staged,
+            "wrong GPU walk, deferred, scalar or wait count")
+    for t in traces:
+        deferred = enabled and rounds[t["round_idx"]]["stop"] == "none"
+        require(t.get("gpu_walk", False) is enabled
+                and t.get("assistant_deferred", None if enabled else False) is deferred, "wrong GPU walk trace")
+    if traces:
+        fields = ("round_idx", "pos", "levels", "nodes", "stops", "target", "path", "output")
+        counters["tree_trace_sha256"] = hash_object([{k: t[k] for k in fields} for t in traces])
+    return counters
 
 
 def audit_trial(cfg, run, args, trial, group, dump, warmup):
@@ -372,16 +412,20 @@ def audit_trial(cfg, run, args, trial, group, dump, warmup):
             # W14's accounting covers speculative rows only. A final scalar
             # step still contributes to full request throughput and parity.
             audit_chain(rounds, diag, dict(trial, emitted=emitted-scalar), "off", "df2")
+    counters = walk_counts(cfg["walk"], diag, stats, traces, scalar) if "walk" in cfg else {}
     return dict(run, trial_idx=idx, prompt_tokens=len(ids), prompt_sha256=trial["prompt_sha256"],
                 output_sha256=trial["output_sha256"], stop=trial["stop_reason"], emitted=emitted,
                 generated=len(gen), ttft_ms=pre, decode_ms=decode, request_total_ms=wall,
                 tail_flush_ms=flush, decode_tok_s=1000*emitted/decode if emitted else None,
-                scalar=scalar, rounds=stats, observations=observations, _gen=gen, _prefix=initial)
+                scalar=scalar, rounds=stats, observations=observations, _gen=gen, _prefix=initial, **counters)
 
 
 def audit_file(cfg, run, args, folder, identities):
     st, trials, rows = read(folder / "bench.jsonl")
     info = startup(st, cfg, run, args, identities)
+    if "walk" in cfg:
+        with (folder/"run.log").open(errors="replace") as lines:
+            check_walk_startup(lines, cfg["walk"])
     require([t["trial_idx"] for t in trials] == list(range(args.repeat)), "incomplete trials")
     for row in rows:
         if row["type"] == "startup":
@@ -421,6 +465,9 @@ def difference(row, ref):
 
 
 def compare(rows, names):
+    def path(trial):
+        return [{k: v for k, v in r.items() if k != "wall_ms"} for r in trial["rounds"]]
+
     index = {(r["variant"], r["case_id"], r["pair_id"], r["trial_idx"]): r for r in rows}
     require(len(index) == len(rows), "duplicate trial")
     stable = {}
@@ -433,6 +480,14 @@ def compare(rows, names):
         row["unstable"] = stable.setdefault((case, name), signature) != signature
         row["vs_plain"] = difference(row, index[("plain", *key)])
         row["vs_chain7"] = difference(row, index[("chain7", *key)])
+        if name in WALK_CONTROLS:
+            base = index[(WALK_CONTROLS[name], *key)]
+            require(difference(row, base) is None, f"{name} output differs from eager GPU at {key}")
+            require(row["scalar"] == base["scalar"] and path(row) == path(base)
+                    and row.get("tree_trace_sha256") == base.get("tree_trace_sha256"),
+                    f"{name} path or trace differs from eager GPU at {key}")
+            require(base["wait_count"] - row["wait_count"] == row["tree_deferred_commits"],
+                    f"{name} wrong waits saved at {key}")
         if name.startswith("previous-"):
             row["off_regression"] = difference(row, index[(name[9:], *key)])
         if name.endswith("-gpu") and name[:-3]+"cpu" in names:
@@ -482,6 +537,34 @@ def off_speeds(groups, name, args):
         decode.append(rates if len(rates) == args.pairs else [])
         cold.append(times if len(times) == args.pairs else [])
     return dict(decode_speed=speed(decode, args.seed), first_ttft_speed=speed(cold, args.seed))
+
+
+def walk_comparison(groups, name, args):
+    """Equal weight per case, then per process pair. Trace runs only report counts."""
+    base, cases = WALK_CONTROLS[name], {}
+    measures = {"decode_speed": lambda t: t["decode_tok_s"],
+                "decode_with_flush_speed": lambda t: t["decode_ms"] + t["tail_flush_ms"],
+                "request_speed": lambda t: t["request_total_ms"]}
+    samples = defaultdict(list)
+    for case in args.cases:
+        eager, single = groups[case, base], groups[case, name]
+        info = cases[case] = dict(eager_waits=sum(t["wait_count"] for t in eager),
+                                  single_waits=sum(t["wait_count"] for t in single))
+        for key in ("tree_device_walks", "tree_deferred_commits", "tree_scalar_merges"):
+            info[key] = sum(t[key] for t in single)
+        if args.trace:
+            continue
+        for key, measure in measures.items():
+            ratios = []
+            if all(t["emitted"] and not t["unstable"] for t in eager+single):
+                for pair in range(args.pairs):
+                    a, b = [[t for t in data if t["pair_id"] == pair] for data in (eager, single)]
+                    require(len(a) == len(b) == args.repeat, "incomplete GPU walk pair")
+                    left, right = median(map(measure, a)), median(map(measure, b))
+                    ratios.append(right/left if key == "decode_speed" else left/right)
+            samples[key].append(ratios)
+            info[key] = speed([ratios], args.seed)
+    return dict(control=base, cases=cases, **{k: speed(v, args.seed) for k, v in samples.items()})
 
 
 def summarize(rows, configs, args):
@@ -556,6 +639,8 @@ def summarize(rows, configs, args):
             speed_vs_chain7=speed(exact, args.seed), same_length_diagnostic=speed(length_only, args.seed))
     if getattr(args, "canonical_gqa", False):
         report["canonical_gqa"] = True
+    for name in configs.keys() & WALK_CONTROLS.keys():
+        report["aggregate"][name]["vs_gpu"] = walk_comparison(groups, name, args)
     if not args.trace and "previous-plain" in configs:
         comparison = "canonical_vs_previous" if report.get("canonical_gqa") else "off_vs_previous"
         report[comparison] = dict(

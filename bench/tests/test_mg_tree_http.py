@@ -52,6 +52,8 @@ class Transport:
             f"[mg-tree-startup] requested={mode} effective={mode} nodes=7 depth=7 capacity=16 "
             + ("reason=off scratch_bytes=0" if mode == "off" else "reason=ok scratch_bytes=2048"),
             *[f"[mg-startup] {k}=1 requested=1" for k in h.TILES]]
+        if h.srv.PREFIX+"TREE_GPU_WALK" in cfg["env"]:
+            self.logs.append("[mg-tree-gpu-walk] requested=1 enabled=1 reason=ok")
         if cfg["fine"]:
             self.logs.append("[mg-startup] fine_append=1 requested=1")
         self.logs.append("[mg-startup] inplace_reuse=exact+tiled requested=exact+tiled")
@@ -108,6 +110,8 @@ class Transport:
                     self.logs += ["[mg-short-final] "+suffix+" need=last_greedy", "[mg-short-final-df2] "+suffix]
                 self.logs.append(f"[mg-prefill] req={req} slot=0 pos={pos} rows={size} prompt={n} hit={hit} "
                                  "cut=0 checkpoint=0 encoder=0")
+            if self.cfg["walk"] and tree:
+                self.logs.append(f"[mg-tree-walk-round] seq={2*req} pos={n} gpu=1 deferred={int(cancel)} count={g-1}")
             digest = h.srv.digest(ids)
             self.logs += [f"[mg-logits] req={req} count=256 sha256={digest} finite=1 argmax=42",
                           f"[mg-ids] req={req} prompt_count={n} prompt_sha256={h.cache.Turn(body, ids).digest} "
@@ -137,12 +141,12 @@ def layout(args):
 
 
 class TestHttp(unittest.TestCase):
-    def exercise(self, root, probe=True, transport=None, append_only=False, warmup=0):
+    def exercise(self, root, probe=True, transport=None, append_only=False, warmup=0, variants=h.DEFAULT_MODES):
         out = root/("audit" if probe else "timed")
         transport = transport or Transport()
         args = SimpleNamespace(probe=probe, reference=root/"audit", edits_only=False, binary=root/"warpgrid",
                                append_only=append_only, warmup_pairs=warmup,
-                               model=root, assistant=root, variants=h.MODES, fine=("off", "on"), revision="mock",
+                               model=root, assistant=root, variants=variants, fine=("off", "on"), revision="mock",
                                tokens=128, steps=2, lines=192, seed=1760, pairs=1 if probe else 2, out=out,
                                source_root=root, context=32768, max_seq_len=32768, timeout=1)
         with (patch.dict(h.os.environ, {}, clear=True), patch.object(h.cache, "tokenizer", return_value=nullcontext(encode)),
@@ -187,7 +191,7 @@ class TestHttp(unittest.TestCase):
             stats, samples = self.exercise(root, probe=False, append_only=True, warmup=2)
             self.assertEqual(sum(t["warmup"] for t in samples), 12)
             self.assertEqual(len(samples), 24)
-            for engine in h.MODES:
+            for engine in h.DEFAULT_MODES:
                 result = stats["variants"][engine+"-on"]
                 self.assertEqual(result["all"]["http_ms"]["n"], 4)
                 self.assertEqual(result["append"]["baseline"], engine+"-off")
@@ -220,7 +224,7 @@ class TestHttp(unittest.TestCase):
                 self.exercise(root, probe=False, append_only=True, warmup=2)
 
     def test_odd_warmup_preserves_counterbalance(self):
-        names, args = list(h.MODES), SimpleNamespace(warmup_pairs=1, pairs=2, seed=1760)
+        names, args = list(h.DEFAULT_MODES), SimpleNamespace(warmup_pairs=1, pairs=2, seed=1760)
         tasks = list(h.schedule(names, args))
         self.assertEqual(len({t["run_id"] for t in tasks}), 9)
         args.warmup_pairs = 0
@@ -250,6 +254,62 @@ class TestHttp(unittest.TestCase):
             h.validate_probe(args, cfg, dict(rows=rows), [], [])
         rows.append(dict(fine_used=False, direct_append_panel=64))
         h.validate_probe(args, cfg, dict(rows=rows), [], [])
+
+    def test_single_walk_probe_and_pairs(self):
+        modes = ("chain7", "tree7-gpu", "tree7-single")
+        self.assertNotIn("tree7-single", h.DEFAULT_MODES)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "requires_tree7-gpu"):
+                self.exercise(root, variants=("chain7", "tree7-single"))
+            probe, runs = self.exercise(root, variants=modes)
+            self.assertTrue(probe["passed"] and probe["recovery"])
+            name = "tree7-single-on"
+            single = next(t for t in runs if t["variant"] == name)
+            self.assertEqual(single["rows"][-2]["walk_evidence"][0]["deferred"], 1)
+            self.assertEqual(single["rows"][-1]["walk_evidence"][0]["deferred"], 0)
+            self.assertEqual(single["rows"][-1]["cached"], 0)
+            self.assertEqual(single["fallback"]["tail"]["walk_evidence"], [])
+            single["rows"][0]["round_sha256"] = "different"
+            bad = h.probe_report({r["variant"]: [r] for r in runs}, 5)
+            self.assertIn([name, "edit01", "same_gpu_rounds"], bad["issues"])
+            timed, _ = self.exercise(root, probe=False, variants=modes)
+            for key in ("vs_gpu", "warm_vs_gpu"):
+                self.assertEqual(timed["variants"][name][key]["visible_ms_speed"]["pairs"], 2)
+
+    def test_single_rejects_cancelled_slot_reuse(self):
+        class Stale(Transport):
+            def shutdown(self, status):
+                super().shutdown(status)
+                if self.cfg["walk"]:
+                    self.high = 1
+        with TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "retained_cancelled_slot"):
+            self.exercise(Path(tmp), variants=("chain7", "tree7-gpu", "tree7-single"), transport=Stale())
+
+    def test_walk_cancel_after_success(self):
+        tree = dict(source="tree_gpu", pos=100, committed=4, end="none")
+        event = dict(pos=100, count=4, deferred=1)
+        log = dict(round=[tree, dict(source="cancel", pos=104)], walk=[event, dict(event, pos=104)])
+        row = dict(counters=dict(tree_gpu_calls=2), discarded=True)
+        h.audit_walk(row, log)
+        with self.assertRaisesRegex(ValueError, "missing_walk"):
+            h.audit_walk(row, dict(log, walk=[event]))
+        with self.assertRaisesRegex(ValueError, "wrong_discarded_walk"):
+            h.audit_walk(row, dict(log, walk=[event, event]))
+
+    def test_walk_false_evidence(self):
+        class Fault(Transport):
+            def post(self, *args):
+                result = super().post(*args)
+                if self.cfg["walk"]:
+                    self.logs[:] = [s.replace(before, after) if s.startswith("[mg-tree-walk-round]") else s
+                                    for s in self.logs]
+                return result
+        for before, after in (("gpu=1", "gpu=0"), ("seq=4", "seq=2"), ("pos=", "pos=4"),
+                              ("deferred=0", "deferred=1"), ("deferred=1", "deferred=0"),
+                              ("count=3", "count=4"), ("[mg-tree-walk-round]", "[unrecognized]")):
+            with self.subTest(before=before), TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                self.exercise(Path(tmp), variants=("tree7-single", "tree7-gpu", "chain7"), transport=Fault())
 
     def test_reference_and_logits_are_binding(self):
         with TemporaryDirectory() as tmp:

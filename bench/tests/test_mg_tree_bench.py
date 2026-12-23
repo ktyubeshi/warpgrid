@@ -20,6 +20,7 @@ def fixture(cmd, env, mutate=None):
     mode = env.get(bench.PREFIX+"TREE_MODE", "off")
     size = int(env.get(bench.PREFIX+"TREE_NODES", 7))
     trace = env.get(bench.PREFIX+"TREE_TRACE") == "1"
+    walk = env.get(bench.PREFIX+"TREE_GPU_WALK") == "1"
     k = int(arg("--draft-k")) if "--draft-k" in cmd else 0
     budget = int(arg("--bench-tokens"))
     chunk = int(arg("--max-chunk"))
@@ -36,6 +37,8 @@ def fixture(cmd, env, mutate=None):
         flags.update(tree_req=mode, tree_eff=mode, tree_nodes=size, tree_trace=trace,
                      tree_reason="off" if mode == "off" else "ok", target_verify_capacity=16,
                      tree_scratch_bytes=0 if mode == "off" else 2048)
+    if walk:
+        flags["tree_gpu_walk"] = True
     assistant = "a" if k else None
     rows = [dict(type="startup", flags=flags, run_id=rid, variant=name, binary_sha256=bench.sha(Path(cmd[0])),
                  fallback_reason="none", model_fingerprint="m", tokenizer_revision="t", model_revision="r",
@@ -96,6 +99,14 @@ def fixture(cmd, env, mutate=None):
             trial["warmup_ms"] = float(arg("--bench-warmup"))
             for route in ("split", "cpu", "gpu"):
                 diag["tree_"+route+"_calls"] = sources.count(bench.SOURCES[route])
+        if mode == "gpu":
+            trees = sources.count("tree_gpu")
+            deferred = trees if walk else 0  # fixture ends with a chained tail
+            diag.update(tree_device_walks=deferred, tree_deferred_commits=deferred,
+                        tree_scalar_merges=0, wait_count=1+len(sources)+trees-deferred)
+            for row in trial_rows:
+                if walk and row["type"] == "tree_trace":
+                    row.update(gpu_walk=True, assistant_deferred=True)
         if mutate:
             mutate(mode, flags, trial, diag, trial_rows, dump)
         (folder / (uid.replace(":", "_")+".json")).write_text(json.dumps(dump))
@@ -115,6 +126,8 @@ class TreeBench(unittest.TestCase):
                 self.assertNotIn("MTL_SHADER_VALIDATION", env)
                 self.assertNotIn("WARPGRID_TEST", env)
                 self.assertEqual("--dflash2" in cmd, "--draft-k" in cmd)
+                if bench.PREFIX+"TREE_GPU_WALK" in env:
+                    kwargs["stderr"].write("[mg-tree-gpu-walk] requested=1 enabled=1 reason=ok\n")
                 fixture(cmd, env, mutate)
             with (patch.dict("os.environ", WARPGRID_MG_W14_TREE="shadow", MTL_SHADER_VALIDATION="1", WARPGRID_TEST="1"),
                   patch.object(bench, "exclusive", nullcontext), patch.object(bench, "check_idle"),
@@ -152,6 +165,60 @@ class TreeBench(unittest.TestCase):
                 bench.prepare(args)
         args.cases = ["8k", "32k"]
         self.assertEqual(bench.prepare(args), ({k: bench.prompt(k) for k in args.cases}, {}))
+
+    def test_walk_pairs_and_timing(self):
+        self.assertNotIn("tree7-single", self.run_mock()["aggregate"])
+        for single, eager in bench.WALK_CONTROLS.items():
+            opts = ["--variants", "plain", "chain7", single]
+            with self.assertRaises(SystemExit):
+                self.run_mock(opts)
+            def resize(mode, flags, trial, *unused):
+                if trial["variant"] == single:
+                    trial["decode_ms"] = (2, 12)[trial["trial_idx"]]
+                    trial["request_total_ms"] = trial["decode_ms"] + 3.1
+            result = self.run_mock([*opts, eager, "--repeat", "2", "--pairs", "2"], resize)
+            paired = result["aggregate"][single]["vs_gpu"]
+            self.assertEqual(paired["control"], eager)
+            case = paired["cases"]["copy"]
+            self.assertEqual((case["eager_waits"], case["single_waits"], case["tree_deferred_commits"]),
+                             (16, 12, 4))
+            self.assertEqual(paired["decode_speed"]["pairs"], 2)
+            self.assertAlmostEqual(paired["decode_speed"]["geomean"], (1/2+1/12)/(1/4+1/8))
+            self.assertAlmostEqual(paired["decode_with_flush_speed"]["geomean"], 6.1/7.1)
+            self.assertAlmostEqual(paired["request_speed"]["geomean"], 9.1/10.1)
+            replay = self.run_mock([*opts, eager, "--trace"])["aggregate"][single]["vs_gpu"]
+            self.assertNotIn("decode_speed", replay)
+
+    def test_walk_terminal_and_scalar(self):
+        for stop in ("none", "eos", "length"):
+            staged = int(stop == "none")
+            diag = dict(wait_count=3, tree_device_walks=1, tree_deferred_commits=staged,
+                        tree_scalar_merges=staged)
+            rounds = [dict(source="tree_gpu", stop=stop)]
+            bench.walk_counts(True, diag, rounds, [], staged)
+            with self.assertRaises(ValueError):
+                bench.walk_counts(True, dict(diag, tree_deferred_commits=1-staged), rounds, [], staged)
+
+    def test_walk_disagreement(self):
+        opts = ["--variants", "plain", "chain7", "tree7-gpu", "tree7-single", "--trace"]
+        def changed_dump(f, t, d, r, g):
+            g["gen_ids"][-1] += 1
+            t["output_sha256"] = g["output_sha256"] = bench.digest(g["gen_ids"])
+        for index, edit in enumerate([
+            lambda f,t,d,r,g: f.update(tree_gpu_walk=False), lambda f,t,d,r,g: d.update(tree_device_walks=0),
+            lambda f,t,d,r,g: d.update(wait_count=d["wait_count"]+1), lambda f,t,d,r,g: d.update(tree_scalar_merges=1),
+            lambda f,t,d,r,g: d.update(tree_deferred_commits=0, wait_count=d["wait_count"]+1),
+            lambda f,t,d,r,g: r[0].update(assistant_deferred=False), lambda f,t,d,r,g: r[0].update(gpu_walk=False),
+            lambda f,t,d,r,g: r[0]["target"].__setitem__(-1, 9), changed_dump]):
+            def corrupt(mode, *args):
+                if args[1]["variant"] == "tree7-single":
+                    edit(*args)
+            with self.subTest(index=index), self.assertRaises(SystemExit):
+                self.run_mock(opts, corrupt)
+        good = "[mg-tree-gpu-walk] requested=1 enabled=1 reason=ok"
+        for evidence in ([], [good, good], [good.replace("enabled=1", "enabled=0")]):
+            with self.assertRaises(ValueError):
+                bench.check_walk_startup(evidence, True)
 
     def test_shared_prompt_drift(self):
         # Even identical output across every binary cannot hide a template change.
