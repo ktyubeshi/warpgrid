@@ -6559,7 +6559,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
 
         impl_->p_bf16_gemv = impl_->make_pso("bf16_gemv_kernel");
-        impl_->p_bf16_gemm32 = impl_->make_pso("bf16_gemm_tiled32x64_kernel");
+        // The embedded Metal 3.1 source has no tiled BF16 GEMM. Its GEMV
+        // accepts all M rows via the Y dimension of the dispatch grid.
+        impl_->p_bf16_gemm32 = impl_->metal4_lib
+            ? impl_->make_pso("bf16_gemm_tiled32x64_kernel") : nil;
         impl_->p_bf16_add_inplace = impl_->make_pso("qwen4_bf16_add_inplace_kernel");
         impl_->p_df2_concat_taps = impl_->make_pso("qwen4_df2_concat_taps_kernel");
         impl_->p_df2_store_ring_kv = impl_->make_pso("qwen4_df2_store_ring_kv_kernel");

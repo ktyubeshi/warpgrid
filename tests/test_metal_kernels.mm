@@ -606,6 +606,44 @@ static void test_moe_nvfp4_and_mxfp8() {
     EXPECT_TRUE(max_err < 5e-2f);
 }
 
+// The DF2 fallback binds the same destination to both output arguments
+// and uses GEMV for every row when the Metal 4 tiled kernel is absent.
+static void test_muse_glimmer_df2_bf16_fallback() {
+    const bool metal4 = [g_ctx.lib newFunctionWithName:@"mg_dequant_nvfp4_bf16"] != nil;
+    const bool tiled = [g_ctx.lib newFunctionWithName:@"bf16_gemm_tiled32x64_kernel"] != nil;
+    EXPECT_TRUE(metal4 == tiled);
+    auto gemv = g_ctx.pso("bf16_gemv_kernel");
+    EXPECT_TRUE(gemv != nil);
+    constexpr uint32_t N = 65, K = 256;
+    for (uint32_t M : {1u, 2u, 8u, 16u, 33u}) {
+        std::vector<uint16_t> x(M*K), w(N*K), output(M*N + 8, 0x7fc0);
+        for (uint32_t j = 0; j < M; ++j) x[j*K + 7*j] = f32_to_bf16(float(j + 1));
+        for (uint32_t n = 0; n < N; ++n)
+            for (uint32_t j = 0; j < M; ++j)
+                w[n*K + 7*j] = f32_to_bf16(float(int((n+j)%7) - 3));
+        auto a = g_ctx.buf(x.size()*2, x.data());
+        auto b = g_ctx.buf(w.size()*2, w.data());
+        auto y = g_ctx.buf(output.size()*2, output.data());
+        uint32_t gp[] = {M, N, K, 0};
+        auto cb = [g_ctx.q commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:gemv];
+        [enc setBuffer:a offset:0 atIndex:0];
+        [enc setBuffer:b offset:0 atIndex:1];
+        [enc setBuffer:y offset:0 atIndex:2];
+        [enc setBuffer:y offset:0 atIndex:3];
+        [enc setBytes:gp length:sizeof(gp) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((N+3)/4, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc endEncoding];
+        EXPECT_TRUE(g_ctx.run_cb(cb));
+        const auto* actual = static_cast<const uint16_t*>(y.contents);
+        for (uint32_t j = 0; j < M; ++j)
+            for (uint32_t n = 0; n < N; ++n)
+                EXPECT_TRUE(bf16_to_f32(actual[j*N+n]) == float(int(j+1)*(int((n+j)%7)-3)));
+        for (size_t j = M*N; j < output.size(); ++j) EXPECT_TRUE(actual[j] == 0x7fc0);
+    }
+}
+
 static void test_bf16_gemv_and_softcap_argmax() {
     auto p_gemv = g_ctx.pso("bf16_gemv_kernel");
     auto p_arg  = g_ctx.pso("softcap_argmax_kernel");
@@ -10567,6 +10605,7 @@ int main(int argc, char** argv) {
         run_test("test_rmsnorm_and_add", test_rmsnorm_and_add);
         run_test("test_sconv_static_and_dynamic", test_sconv_static_and_dynamic);
         run_test("test_moe_nvfp4_and_mxfp8", test_moe_nvfp4_and_mxfp8);
+        run_test("muse_glimmer_df2_bf16_fallback", test_muse_glimmer_df2_bf16_fallback);
         run_test("test_bf16_gemv_and_softcap_argmax", test_bf16_gemv_and_softcap_argmax);
         run_test("test_w8a16_fp8_quant_and_gemv", test_w8a16_fp8_quant_and_gemv);
         run_test("test_bf16_gemm_tiled", test_bf16_gemm_tiled);
