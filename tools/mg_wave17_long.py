@@ -214,9 +214,13 @@ class Progress:
         self.counts = dict.fromkeys(server.SPEC, 0)
         self.commands = Commands(args.layers_per_command)
         self.tiles = ShortTiles(getattr(args, "short_tiles", False), bool(args.dflash2))
+        self.append_tiles = getattr(args, "append_tiles", False)
+        self.append_startup = []
 
     def configure(self, env):
         env["WARPGRID_MG_WIDTH_TRACE"] = "1"
+        if self.append_tiles:
+            env["WARPGRID_MG_APPEND_TILED_PREFILL"] = "1"
         if self.tiles.enabled:
             env["WARPGRID_MG_SHORT_TILED_PREFILL"] = "1"
             env["WARPGRID_MG_TRACE_DISPATCH"] = "1"
@@ -237,6 +241,9 @@ class Progress:
                 not math.isfinite(row["total_ms"]) or not 0 < row["ttft_ms"] <= row["total_ms"]):
             raise ValueError("inconsistent request limits or engine timing")
         mode = args.inplace_reuse
+        wanted = ["[mg-startup] append_tiled_prefill=1 requested=1"] if self.append_tiles else []
+        if self.append_startup != wanted:
+            raise ValueError("unexpected append startup or fallback")
         if (self.startup != [f"[mg-startup] inplace_reuse={mode} requested={mode}"] or
                 len(self.ranges) != i or
                 self.ranges[-1] != f"[mg-id-range] req={i} count={n} vocab={vocab} invalid=0"):
@@ -266,6 +273,8 @@ class Progress:
         for line in lines:
             self.commands.observe(line)
             self.tiles.observe(line)
+            if line.startswith(b"[mg-startup] append_tiled_prefill="):
+                self.append_startup.append(line.decode("ascii").strip())
             if line.startswith(b"[mg-id-range]"):
                 self.ranges.append(line.decode("ascii").strip())
             if line.startswith(b"[mg-startup] inplace_reuse="):
@@ -305,7 +314,7 @@ def layout(args):
     ring = 2048 + cache.SLACK
     return vocab, cache.Geometry(2048, ring, 2048 if args.dflash2 else 0, ring if args.dflash2 else 0,
                                  args.max_chunk, tiled=args.inplace_reuse == "exact+tiled", exact=True,
-                                 short_tiles=args.short_tiles)
+                                 short_tiles=args.short_tiles, append_tiles=getattr(args, "append_tiles", False))
 
 
 def options(argv=None, *, session=False):
@@ -332,6 +341,9 @@ def options(argv=None, *, session=False):
                    default="exact+tiled" if session else "exact")
     p.add_argument("--short-tiles", action="store_true",
                    help="verify 128, 256 and 384-row resumes of an original full 2048-row projection")
+    if session:
+        p.add_argument("--append-tiles", action="store_true",
+                       help="admit eligible complete projection tiles from the previous final call")
     p.add_argument("--out", type=Path, required=True)
     p.set_defaults(smoke=False, split_cold=False, numeric_logits=True)
     args = p.parse_args(argv)
@@ -344,6 +356,8 @@ def options(argv=None, *, session=False):
         p.error("tiled long-prompt edits require 2048-row chunks")
     if args.short_tiles and args.inplace_reuse != "exact+tiled":
         p.error("--short-tiles requires --inplace-reuse exact+tiled")
+    if session and args.append_tiles and args.inplace_reuse != "exact+tiled":
+        p.error("--append-tiles requires --inplace-reuse exact+tiled")
     if session and (args.length % 16384 or args.length > 131072):
         p.error("choose a multiple of 16384 up to 131072 for an editing session")
     args.binary = args.binary.resolve()

@@ -123,6 +123,7 @@ def run(args, emit):
     emit(phase="plan", length=args.length, context=args.max_seq_len, deltas=DELTAS, seed=args.seed,
          chunk=args.max_chunk, max_tokens=args.tokens, inplace_reuse=args.inplace_reuse,
          layers_per_command=args.layers_per_command, planned_only=args.plan, short_tiles=args.short_tiles,
+         append_tiles=args.append_tiles,
          k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
          target_config_sha256=server.sha(args.model / "config.json"),
          draft_config_sha256=server.sha(args.dflash2 / "config.json") if args.dflash2 else None)
@@ -146,6 +147,10 @@ def run(args, emit):
             row, values, visible = send(turn, answer)
             n, lcp, hit = row["prompt_count"], row["lcp"], row["cached"]
             row.update(changed_suffix=n-lcp, shared_recomputed=lcp-hit)
+            if phase == "append":
+                if n-row["prompt_length_delta"] != lcp:
+                    raise ValueError("chat template changed a previous prompt")
+                row["expected_hit"] = geo.append_hit(lcp, n)
             if phase in ("edit", "rewind"):
                 row["expected_hit"] = long.expected_edit_hit(n, lcp, geo)
             if phase == "edit":
@@ -156,7 +161,7 @@ def run(args, emit):
             if phase == "repeat" and (hit != n or not all(row["replay"].values())):
                 raise ValueError("edited reply or replay mismatch")
             if row.get("expected_hit", hit) != hit:
-                raise ValueError("unexpected edit alignment or retention")
+                raise ValueError("unexpected edit or append alignment or retention")
             correct += int(row["exact_format"])
             checked += 1
             return visible

@@ -388,9 +388,27 @@ class Geometry:
     tiled: bool = False
     exact: bool = False
     short_tiles: bool = False
+    append_tiles: bool = False
 
     def tile_floor(self, rows):
         return 128 if self.short_tiles and rows == 2048 else 385
+
+    def append_hit(self, previous, current):
+        """Find the latest safe boundary without using the generated continuation."""
+        if not 0 < previous < current or self.aligned_chunk <= 0:
+            raise ValueError("expected an extension of a nonempty prompt")
+        start = (previous-1) // self.aligned_chunk * self.aligned_chunk
+        if not self.append_tiles:
+            return start
+        if (not self.tiled or self.aligned_chunk != 2048 or self.window != 2048 or
+                self.df2_window not in (0, 2048)):
+            raise ValueError("wrong append route")
+        if previous == start+2048:
+            return previous
+        if not start or previous-start < 512:
+            return start
+        end = min(current, start+2048)
+        return max(p for p in range(start, previous+1, 128) if end-p >= self.tile_floor(end-start))
 
 
 def verify_tile(geo, slots, previous, current, candidate, hit):
@@ -416,8 +434,10 @@ def verify(row, turn, previous, geo, *, allow_reply_prefix=False):
     raw = common(old.ids, turn.ids) if old else 0
     replay = geo.exact and old is not None and raw == n == plen and hit == n
     candidate = n if replay else min(raw, n - 1)
+    appending = allow_reply_prefix and geo.append_tiles and old is not None and raw == plen < n
     extends = old is not None and raw == plen < n and prior["generated"] > 1
-    if extends and not (allow_reply_prefix and geo.aligned_chunk and "cache" in row and hit < plen):
+    if extends and not (allow_reply_prefix and geo.aligned_chunk and "cache" in row and
+                        (hit < plen or (appending and hit == plen))):
         raise ValueError("cannot infer generated continuation LCP from a hash")
     row.update(lcp=raw, candidate=candidate, prompt_length_delta=n-plen,
                prompt_rewind=plen-candidate if old else None)
@@ -428,6 +448,11 @@ def verify(row, turn, previous, geo, *, allow_reply_prefix=False):
                 not prior.get("logits", {}).get("sha256") or
                 prior["logits"]["sha256"] != row.get("logits", {}).get("sha256")):
             raise ValueError("a full hit needs a zero-row replay of the same prompt logits")
+    elif appending:
+        base = (plen-1) // 2048 * 2048
+        if ("cache" not in row or row.get("slots", 1) != 1 or
+                hit not in (0, base, geo.append_hit(plen, n))):
+            raise ValueError("uncertified append boundary or generated reuse")
     elif geo.aligned_chunk and hit:
         if hit >= plen:
             raise ValueError("reuse includes an incomplete or generated prefill chunk")
@@ -446,7 +471,7 @@ def verify(row, turn, previous, geo, *, allow_reply_prefix=False):
     end, hwm = c["committed"], c["hwm"]
     # A chat template can reproduce a few tokens of the previous assistant
     # header. Its generated IDs are hashed, so certify only the prompt prefix.
-    # Reuse still must end strictly before the start of that header continuation.
+    # Reuse must stop before the first generated ID, even on an exact append.
     lcp_valid = raw <= c["lcp"] <= min(end, n) if extends else c["lcp"] == raw
     if (not lcp_valid or c["hit"] != hit or c["slot"] != row["slot"] or
             c["source"] != ("inplace" if hit else "none") or (c["reason"] == "ok") != bool(hit)):
@@ -758,6 +783,8 @@ def main(argv=None):
         del flags["exact"]
     if not geo.short_tiles:
         del flags["short_tiles"]
+    if not geo.append_tiles:
+        del flags["append_tiles"]
     if args.split_cold or args.numeric_logits:
         flags.update(split_cold=args.split_cold, numeric_logits=args.numeric_logits,
                      requested_prefill_cut=args.prefill_cut)

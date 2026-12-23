@@ -39,15 +39,29 @@ inline bool mg_tiled_reuse_supported(const MuseGlimmerConfig& cfg, const MgTiled
            cfg.sliding_window == kMgReuseChunk && cfg.sliding_window_size == kMgReuseChunk;
 }
 
-// The caller has already computed the ordinary aligned hit. Extend it only
-// inside the same prefill call in both prompts. In particular, crossing a
-// previous final chunk would mix KV-only and final-layer projections.
+// A strict conversation append can keep complete original 128-row panels
+// from a completed final call. Never enter generated rows, the old tail
+// panel, or the short-attention region of the first partial chunk.
+inline int mg_append_prefill_hit(int aligned, int before, int after, bool short_tiles) {
+    if (before < 4 * kMgReuseTile || before > kMgReuseChunk || after <= before ||
+        (aligned == 0 && before < kMgReuseChunk)) return aligned;
+    if (before == kMgReuseChunk) return aligned + before;
+    const int rows = std::min(after, kMgReuseChunk);
+    const int floor = short_tiles && rows == kMgReuseChunk ? kMgReuseTile : kMgReuseMinRows;
+    const int skip = std::min(before, rows-floor);
+    return aligned + skip / kMgReuseTile * kMgReuseTile;
+}
+
+// The ordinary tiled path requires identical original call boundaries.
+// Appends additionally require a proven full prompt match and explicit opt-in.
 inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt, int prompt,
-                                bool short_tiles = false) {
+                                bool short_tiles = false, bool append_tiles = false) {
     if (aligned < 0 || aligned % kMgReuseChunk || candidate <= aligned ||
         previous_prompt <= aligned || prompt <= aligned) return aligned;
     const int before = previous_prompt - aligned;
     const int after = prompt - aligned;
+    if (append_tiles && candidate >= previous_prompt && after > before)
+        return mg_append_prefill_hit(aligned, before, after, short_tiles);
     if ((before <= kMgReuseChunk || after <= kMgReuseChunk) && before != after) return aligned;
     const int rows = std::min(kMgReuseChunk, after);
     // Short first prompts may use legacy attention even above the MPP threshold.
@@ -62,11 +76,17 @@ inline int mg_tiled_prefill_hit(int candidate, int aligned, int previous_prompt,
 // A shorter replay can require old DF2 rows that the full aligned replay
 // could rebuild. Recheck both watermarks before falling back to that replay.
 template<typename Retained>
-inline int mg_checked_prefill_hit(int proposed, bool tiled, Retained retained) {
+inline int mg_checked_prefill_hit(int proposed, bool tiled, Retained retained,
+                                  int preceding_chunk_end = 0) {
     if (retained(proposed)) return proposed;
     if (tiled && proposed % kMgReuseChunk) {
         const int base = proposed - proposed % kMgReuseChunk;
         if (retained(base)) return base;
+    } else if (tiled && preceding_chunk_end > 0 && proposed > preceding_chunk_end &&
+               proposed - preceding_chunk_end == kMgReuseChunk && retained(preceding_chunk_end)) {
+        // A whole final call may have been promoted. If the shorter suffix
+        // needs DF2 rows we no longer have, retry the unpromoted boundary.
+        return preceding_chunk_end;
     }
     return 0;
 }

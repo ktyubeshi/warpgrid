@@ -276,6 +276,15 @@ class OpenAIServer : public HttpServerBase {
         }();
         if (short_mode && !std::strcmp(short_mode, "1"))
             fprintf(stderr, "[mg-startup] short_tiled_prefill=%d requested=1\n", int(short_tiles));
+        const char* append_mode = request_tiles ? std::getenv("WARPGRID_MG_APPEND_TILED_PREFILL") : nullptr;
+        const bool append_tiles = [&] {
+            if constexpr (requires(const ModelT& m) { m.supports_short_tiled_prefill_reuse(); })
+                return tiled_prefill && append_mode && !std::strcmp(append_mode, "1") &&
+                       (short_tiles || model_.supports_short_tiled_prefill_reuse());
+            return false;
+        }();
+        if (append_mode && !std::strcmp(append_mode, "1"))
+            fprintf(stderr, "[mg-startup] append_tiled_prefill=%d requested=1\n", int(append_tiles));
         if (request_tiles || request_exact) {
             const char* effective = replay_enabled ? (tiled_prefill ? "exact+tiled" : "exact")
                                                    : (tiled_prefill ? "tiled" : "aligned");
@@ -283,7 +292,7 @@ class OpenAIServer : public HttpServerBase {
         }
 #else
         constexpr bool mg_metal = false, align_prefill = false, tiled_prefill = false, replay_enabled = false;
-        constexpr bool short_tiles = false;
+        constexpr bool short_tiles = false, append_tiles = false;
 #endif
         std::vector<int> slot_chunk_end(align_prefill ? max_slots : 0, 0);
         std::vector<int> slot_prompt_end(tiled_prefill ? max_slots : 0, 0);
@@ -329,7 +338,7 @@ class OpenAIServer : public HttpServerBase {
             if (!align_prefill) return raw;
             const int aligned = mg_aligned_prefill_hit(raw, slot_chunk_end[sid], model_.max_batch_tokens);
             return tiled_prefill && text
-                ? mg_tiled_prefill_hit(raw, aligned, slot_prompt_end[sid], plen, short_tiles) : aligned;
+                ? mg_tiled_prefill_hit(raw, aligned, slot_prompt_end[sid], plen, short_tiles, append_tiles) : aligned;
         };
         auto inplace_hit_for = [&](int sid, const RequestState& r) {
             const auto& keys = r.cache_keys;
@@ -345,7 +354,8 @@ class OpenAIServer : public HttpServerBase {
                 return (int)keys.size();
             const int raw = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
             const int hit = partition_hit(sid, raw, (int)keys.size(), r.images.empty());
-            return mg_checked_prefill_hit(hit, tiled_prefill, retained);
+            return mg_checked_prefill_hit(hit, tiled_prefill, retained,
+                                          append_tiles ? slot_chunk_end[sid] : 0);
         };
         auto save_snapshot = [&](const std::shared_ptr<RequestState>& r, int32_t sid, int pos) {
             bool includes_df2 = true;
@@ -752,8 +762,8 @@ class OpenAIServer : public HttpServerBase {
                         req->slot_id = best_slot;
                         req->hit_snap_id = -1;
                         req->shared_checkpoint_pos = 0;
-                        // Preserve both original boundaries across exact replays.
-                        // A full-sized final call cannot become a non-final one.
+                        // Replays preserve both original boundaries. An append
+                        // can promote only the prefix certified at admission.
                         const bool replay = replay_enabled && inplace_hit && inplace_hit == (int)req_cview.size();
                         if (align_prefill && !replay) {
                             slot_chunk_end[best_slot] = tiled_prefill
