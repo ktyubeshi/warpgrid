@@ -45,3 +45,29 @@ outputs. Host setup and readback are excluded from the GPU times.
 
 An earlier 2048-row control showed under 0.1% improvement from narrowing
 Down alone. The microbenchmark cannot predict visible server latency.
+
+## Wave 34 extended range
+
+The separate `broad` value covers actual calls of 449 through 1152 rows.
+It uses 128 × 32 groups for complete blocks. A remainder of 65–127 joins
+that grid. The original 32 × 64 or 64 × 64 tail handles 1–32 or 33–64 rows
+respectively. The required PSOs and target weights are checked before
+encoding. Keep this off for tiled prefix reuse. Missing pipelines, other
+hardware and unsupported shapes use the prior schedule.
+
+A local 52-layer target check covered widths 448, 449, 513, 544, 545,
+576, 577, 640, 896, 1025, 1089, 1152 and 1153. The two outer controls
+stayed on the original route. All 26,600,783,872 BF16 Gate, SwiGLU,
+Down and post-MLP residual elements and all 2,626,624 FP32 final logits
+matched with finite values. A separate target-only run, with captures
+removed, used ten pairs per width in five order-balanced blocks.
+
+| Rows | Stock host ms | Broad host ms | Median paired speed gain | Faster blocks |
+|---:|---:|---:|---:|---:|
+| 544 | 1347.081 | 1279.022 | 5.29% | 5/5 |
+| 705 | 1832.948 | 1662.610 | 10.25% | 5/5 |
+| 896 | 2044.581 | 1886.539 | 8.35% | 5/5 |
+| 1152 | 2534.893 | 2388.072 | 6.16% | 5/5 |
+
+These wall times exclude the assistant and request handling. There is
+no claim of an improvement for 2048-token chunks or warm server requests.

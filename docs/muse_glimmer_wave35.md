@@ -57,3 +57,19 @@ The CLI startup flag `int4_three_row_1sg` reports the effective subset.
 `light_int4_three_row_1sg_down_calls` and `light_int4_three_row_1sg_o_calls`
 are subsets of the existing projection counts. They must be positive
 on measured K=2 cases where the selected route is expected to run.
+
+## Integrated checks on the M3 Ultra
+
+The four selectors at positions 126 and 254 each exercised eight three-row
+calls. With both projections enabled, 14 additional starts from 1 through
+16382 exercised 56 three-row calls across the sliding window and ring
+boundaries. A recorded Story trajectory beginning at 155 added 60 more
+three-row calls. The 14 starts and Story compared 390 verification rows
+and 264 committed single-row positions with their scalar references.
+All FP32 logits matched exactly. No attention dispatch discrepancy or
+argmax flip was observed. Actual per-operation counts matched the selector.
+
+A CLI smoke check compared plain, K=2 original groups and K=2 with
+`o`, `down` and `both` at a budget of 128 tokens. All ten trials matched
+the respective control IDs for the copy and Japanese prompts. The single
+pair per prompt does not establish a speed gain.
