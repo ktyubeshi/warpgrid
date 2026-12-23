@@ -7,6 +7,9 @@
 #include "models/ergo/hicache.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
+#ifdef WARPGRID_MG_SERVER_PARITY
+#include "models/muse_glimmer/cache_probe.hpp"
+#endif
 #include "models/muse_glimmer/width_trace.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
@@ -296,6 +299,9 @@ class OpenAIServer : public HttpServerBase {
         const bool trace_width = trace_width_env && std::strcmp(trace_width_env, "1") == 0;
 #else
         constexpr bool mg_metal = false, trace_width = false;
+#endif
+#ifdef WARPGRID_MG_SERVER_PARITY
+        const MgCacheProbe cache_probe(mg_metal);
 #endif
         std::vector<MgWidthTrace> width_traces(trace_width ? max_slots : 0);
 
@@ -1048,6 +1054,15 @@ class OpenAIServer : public HttpServerBase {
                 }
                 int p = r->pos;
                 int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
+#ifdef WARPGRID_MG_SERVER_PARITY
+                if (!cache_probe.valid_cut(r->req_id, r->cached_tokens, plen, use_inplace_cache,
+                                           !r->cp_positions.empty())) {
+                    finish_active_at(idx, "Expected a fresh full prompt and an interior probe cut",
+                                     400, "invalid_request_error", "invalid_probe_cut", false);
+                    continue;
+                }
+                prefill_chunk = cache_probe.chunk(p, prefill_chunk);
+#endif
                 int min_suffix_rows = 0;
                 if constexpr (requires(const ModelT& m) { m.exact_decoder_suffix_min_rows(); }) {
                     min_suffix_rows = model_.exact_decoder_suffix_min_rows();
@@ -1087,11 +1102,21 @@ class OpenAIServer : public HttpServerBase {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
 #ifdef WARPGRID_MG_SERVER_PARITY
+                if (cache_probe.trace) {
+                    fprintf(stderr, "[mg-prefill] req=%llu slot=%d pos=%d rows=%d prompt=%d hit=%d "
+                            "cut=%d checkpoint=%d encoder=%d\n", (unsigned long long)r->req_id,
+                            r->slot_id, p, n, plen, r->cached_tokens, cache_probe.cut, next_cp, int(encoder_only));
+                }
                 if constexpr (requires { model_.last_prefill_logits(); }) {
                     if (last && !encoder_only && mg_metal) {
                         const float* raw = model_.last_prefill_logits();
                         const int v = model_.cfg.vocab_size;
                         const bool finite = std::all_of(raw, raw + v, [](float x) { return std::isfinite(x); });
+                        if (finite && !cache_probe.write_logits(r->req_id, raw, v)) {
+                            finish_active_at(idx, "Could not save private probe logits", 500, "server_error",
+                                             "probe_io_error", false);
+                            continue;
+                        }
                         const auto digest = ::wg_sha256_bytes_hex(raw, size_t(v) * sizeof(float));
                         const int best = (int)(std::max_element(raw, raw + v) - raw);
                         fprintf(stderr, "[mg-logits] req=%llu count=%d sha256=%s finite=%d argmax=%d\n",
@@ -1109,6 +1134,12 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if (use_inplace_cache) {
                     const auto& cvec = r->cache_keys;
+#ifdef WARPGRID_MG_SERVER_PARITY
+                    if (cache_probe.cut) {
+                        // No incomplete prefix is available for a later request, even on cancellation.
+                        if (last) slot_inplace_toks[r->slot_id] = cvec;
+                    } else
+#endif
                     slot_inplace_toks[r->slot_id].insert(
                         slot_inplace_toks[r->slot_id].end(),
                         cvec.begin() + p,
