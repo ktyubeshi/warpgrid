@@ -11,7 +11,8 @@ history. See [the shape-control probe](muse_glimmer_cache_probe.md).
 
 ## Experiment
 
-With no snapshots, `WARPGRID_MG_INPLACE_REUSE=aligned` tracks a separate
+With no snapshots, Metal Muse Glimmer uses completed chunks by default.
+The equivalent explicit `WARPGRID_MG_INPLACE_REUSE=aligned` tracks a separate
 end position for each slot. Only contiguous, full, **non-final** prefill
 chunks advance that end. Prior generated tokens, verification tails and
 partial prompt chunks cannot advance it. Compute the longest common

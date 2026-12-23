@@ -68,7 +68,10 @@ class Cases(unittest.TestCase):
             cache.selection("middle", args.cases)
         with self.assertRaises(ValueError):
             cache.selection("repeat,repeat", args.cases)
-        self.assertEqual(cache.options(["--model", ".", "--plan", "--smoke"]).cold_cases, ())
+        self.assertEqual(args.inplace_reuse, "aligned")
+        smoke = cache.options(["--model", ".", "--plan", "--smoke"])
+        self.assertEqual(smoke.cold_cases, ())
+        self.assertEqual(smoke.inplace_reuse, "lcp")
 
 
 class Oracle(unittest.TestCase):

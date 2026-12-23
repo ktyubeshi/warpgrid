@@ -186,3 +186,10 @@ first logits matched the fresh controls, including the 8192-row rewind
 boundary. The initial longest-match mode matched 16/17 ID sequences and
 5/17 complete logit vectors. These are single diagnostic observations
 with snapshots off. See [the numerical probe](muse_glimmer_cache_probe.md).
+
+Plain decode also matched all 17 aligned follow-ups exactly. At 10241
+tokens its internal first-token times were 4345 ms with history and
+21254 ms from scratch. These checks used fresh comparison processes and
+the diagnostic build. The Metal Muse in-place default therefore uses
+aligned boundaries. Snapshot-enabled restores are a separate policy.
+See [the chunk rule](muse_glimmer_wave26.md) for the cost on short prompts.

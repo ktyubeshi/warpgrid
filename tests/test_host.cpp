@@ -17483,6 +17483,13 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::can_resume_sliding_kv_in_place(4095, 12288, 8192, 0, 2048));
         EXPECT_TRUE(ink::can_resume_sliding_kv_in_place(4096, 12288, 8192, 0, 2048));
         EXPECT_TRUE(!ink::can_resume_sliding_kv_in_place(4096, 12288, 8192, 2049, 2048));
+        EXPECT_TRUE(ink::mg_align_inplace_prefix(true, true, nullptr));
+        EXPECT_TRUE(ink::mg_align_inplace_prefix(true, true, "aligned"));
+        EXPECT_TRUE(ink::mg_align_inplace_prefix(true, true, ""));
+        EXPECT_TRUE(ink::mg_align_inplace_prefix(true, true, "unknown"));
+        EXPECT_TRUE(!ink::mg_align_inplace_prefix(true, true, "lcp"));
+        EXPECT_TRUE(!ink::mg_align_inplace_prefix(false, true, "aligned"));
+        EXPECT_TRUE(!ink::mg_align_inplace_prefix(true, false, "aligned"));
         EXPECT_EQ(ink::mg_aligned_prefill_hit(10236, 10240, 2048), 8192);
         EXPECT_EQ(ink::mg_aligned_prefill_hit(12287, 10240, 2048), 10240);
         EXPECT_EQ(ink::mg_aligned_prefill_hit(8192, 6144, 2048), 6144);

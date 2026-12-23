@@ -648,8 +648,8 @@ def options(argv):
     p.add_argument("--cxx", default="c++")
     p.add_argument("--max-seq-len", type=int, default=65536)
     p.add_argument("--max-chunk", type=int, default=2048)
-    p.add_argument("--inplace-reuse", choices=("lcp", "aligned", "tiled", "exact"), default="lcp",
-                   help="reuse a raw prefix, complete prefill chunks, compatible tiles, or a whole greedy prompt")
+    p.add_argument("--inplace-reuse", choices=("lcp", "aligned", "tiled", "exact"),
+                   help="reuse complete chunks by default, or select compatible tiles, exact replay, or diagnostic lcp")
     p.add_argument("--repeat-length", type=int, help="tokenized input length for the repeat case")
     p.add_argument("--repeat-count", type=int, default=1, help="follow-up requests in the repeat case")
     p.add_argument("--tokens", type=int, default=16)
@@ -664,6 +664,8 @@ def options(argv):
     p.add_argument("--cases", default="all", help="all or comma-separated from " + ", ".join(CASES))
     p.add_argument("--cold-cases", help="all, none or comma-separated subset (default all, none with --smoke)")
     args = p.parse_args(argv)
+    if args.inplace_reuse is None:
+        args.inplace_reuse = "lcp" if args.smoke else "aligned"
     try:
         args.cases = selection(args.cases, CASES)
         cold = args.cold_cases or ("none" if args.smoke else "all")
