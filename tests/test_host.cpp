@@ -17297,6 +17297,143 @@ int main(int argc, char** argv) {
         EXPECT_EQ(mg_checked_prefill_hit(9728, true, [](int) { return false; }), 0);
         EXPECT_EQ(mg_checked_prefill_hit(9728, true, [](int) { return true; }), 9728);
     });
+#if defined(WARPGRID_METAL) && !defined(_WIN32)
+    run_test("muse_glimmer_metal_greedy_replay_worker", []() {
+        struct ReplayModel : cov::ScriptedModel {
+            bool spec_ngram = false;
+            int32_t token = 0, sampled = 0;
+            std::atomic<int> forwards{0}, commits{0}, flushes{0}, samples{0};
+            std::atomic<int> decode_input{-1}, decode_pos{-1};
+            std::atomic<bool> fail_flush{false};
+            std::vector<float> prefill_logits;
+            int inplace_prefix_max_truncate() const { return 8192; }
+            int max_dspark_slots() const { return 1; }
+            int dspark_swa_window() const { return 2048; }
+            int dspark_kv_cap() const { return 10240; }
+            int inplace_dflash2_retention() const { return dspark_kv_cap(); }
+            void set_slot_block_table(int, const int32_t*, int) {}
+            void reset_cache(int = 0) {}
+            const float* last_prefill_logits() const { return prefill_logits.data(); }
+            void commit_dspark_context(int, int, int = 0, int = 0) { ++commits; }
+            void flush_pending_dspark_commit() {
+                ++flushes;
+                if (fail_flush) throw std::runtime_error("scripted DF2 replay flush failure");
+            }
+            int32_t forward_and_greedy(const int32_t*, int, int, int = 0) {
+                ++forwards;
+                one_hot(token, prefill_logits.data());
+                return token;
+            }
+            void forward_logits(const int32_t*, int, int, std::vector<float>& logits, int = 0) {
+                ++samples;
+                one_hot(sampled, prefill_logits.data());
+                logits = prefill_logits;
+            }
+            void forward_batch_decode_greedy(const int32_t* tokens, const int32_t*, const int32_t* pos,
+                                             int count, int32_t* out) {
+                decode_input = tokens[0];
+                decode_pos = pos[0];
+                std::fill_n(out, count, token);
+            }
+        };
+        auto& fx = cov::server_fixture();
+        auto* tok = new ink::Tokenizer;
+        ink::configure_tokenizer_from_gguf(fx.model->gguf, fx.model->family_info, *tok, true);
+        tok->chat_template = ink::Tokenizer::ChatTemplate::MuseGlimmer;
+        auto* m = new ReplayModel;
+        m->cfg = fx.model->cfg;
+        m->cfg.sliding_window_size = 2048;
+        m->prefill_logits.resize((size_t)m->cfg.vocab_size);
+        m->token = tok->encode("X", false).at(0);
+        m->sampled = tok->eos_id;
+        m->max_slots = 1;
+        m->num_snapshots = 0;
+        m->max_seq_len = 32768;
+        m->num_kv_blocks = m->max_seq_len / ink::kKvBlockSize;
+        m->max_batch_tokens = 2048;
+        m->draft_k = 4;
+        m->dflash2_dir = "scripted";
+        const char* key = "WARPGRID_MG_INPLACE_REUSE";
+        const char* previous = std::getenv(key);
+        const bool had_value = previous != nullptr;
+        const std::string saved = previous ? previous : "";
+        ::setenv(key, "exact", 1);
+        const int port = cov::start_server<ReplayModel>([&](int p) {
+            return new ink::OpenAIServer<ReplayModel>(*m, *tok, "cov", p);
+        });
+        auto request = [&](const std::string& body) {
+            return cov::http_req(port, "POST", "/v1/chat/completions", body);
+        };
+        const std::string greedy = R"("max_tokens":1,"temperature":0)";
+        // The worker reads the policy once, before processing its first request.
+        auto calibrate = request(cov::chat_body("a", greedy));
+        if (had_value) ::setenv(key, saved.c_str(), 1);
+        else ::unsetenv(key);
+        EXPECT_TRUE(port > 0);
+        EXPECT_EQ(calibrate.status, 200);
+        const int overhead = json::parse(calibrate.body)["usage"]["prompt_tokens"].as_int() - 1;
+        EXPECT_TRUE(overhead > 0 && overhead < 2048);
+        std::string finish;
+        auto run = [&](const std::string& body, int hit, int generated = 1) {
+            auto response = request(body);
+            EXPECT_EQ(response.status, 200);
+            auto result = json::parse(response.body);
+            EXPECT_EQ(result["usage"]["prompt_tokens_details"]["cached_tokens"].as_int(), hit);
+            EXPECT_EQ(result["usage"]["completion_tokens"].as_int(), generated);
+            EXPECT_EQ(result["choices"].arr.size(), (size_t)1);
+            finish = result["choices"].arr[0]["finish_reason"].as_str();
+        };
+
+        // Make the final chunk exactly full so an extension exposes an
+        // accidental promotion of final-layer rows into the ordinary cache.
+        const std::string text(4096 - overhead, 'b');
+        const auto body = cov::chat_body(text, greedy);
+        run(body, 0);
+        EXPECT_EQ(finish, "length");
+        int calls = m->forwards, commits = m->commits, flushed = m->flushes;
+        run(body, 4096);
+        EXPECT_EQ(finish, "length");
+        run(body, 4096);
+        EXPECT_EQ(finish, "length");
+        EXPECT_EQ(m->forwards.load(), calls);
+        EXPECT_EQ(m->commits.load(), commits);
+        EXPECT_EQ(m->flushes.load(), flushed + 2);
+        run(cov::chat_body(text, R"("max_tokens":2,"temperature":0)"), 4096, 2);
+        EXPECT_EQ(m->decode_input.load(), m->token);
+        EXPECT_EQ(m->decode_pos.load(), 4096);
+        EXPECT_EQ(m->forwards.load(), calls);
+
+        auto extended = json::parse(body);
+        extended["messages"].arr.push_back(json::parse(R"({"role":"assistant","content":"reply"})"));
+        extended["messages"].arr.push_back(json::parse(R"({"role":"user","content":"next"})"));
+        const auto ids = tok->encode_chat(json::parse(body));
+        const auto longer = tok->encode_chat(extended);
+        EXPECT_EQ(ids.size(), (size_t)4096);
+        EXPECT_TRUE(longer.size() > ids.size() && std::equal(ids.begin(), ids.end(), longer.begin()));
+        run(json::dump(extended), 2048);
+        run(body, 2048);
+        auto edited = text;
+        edited.back() = 'c';
+        run(cov::chat_body(edited, greedy), 2048);
+        run(body, 2048);
+
+        // A sampled request must compute new logits and must not seed a replay.
+        const auto sampled = cov::chat_body(text, R"("temperature":0.75,"top_k":1,"max_tokens":1)");
+        run(sampled, 2048);
+        EXPECT_EQ(finish, "stop");
+        EXPECT_EQ(m->samples.load(), 1);
+        run(body, 2048);
+        EXPECT_EQ(finish, "length");
+
+        // A replay has no forward call to drain a deferred assistant write.
+        m->fail_flush = true;
+        const auto failed = request(body);
+        EXPECT_EQ(failed.status, 503);
+        EXPECT_TRUE(failed.body.find("scripted DF2 replay flush failure") != std::string::npos);
+        EXPECT_EQ(cov::http_req(port, "GET", "/health").status, 503);
+        EXPECT_EQ(request(body).status, 503);
+    });
+#endif
     run_test("muse_glimmer_metal_inplace_prefix_cache_contract", []() {
 #if defined(WARPGRID_METAL)
         static_assert(requires(const ink::MuseGlimmerModel& m) {
