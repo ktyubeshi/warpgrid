@@ -4313,6 +4313,9 @@ int main(int argc, char** argv) {
                         auto td_flush = std::chrono::steady_clock::now();
                         auto req_t1 = td_flush;
                         const auto diag = mgmodel.end_bench_trial();
+                        // The plain loop checks the previous token only while budget remains.
+                        // This also covers a one-token budget whose prefill prediction is EOS.
+                        if (tok.is_stop_token(gen_ids.back())) stop_reason = "eos";
                         const int64_t p_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(tp1 - tp0).count();
                         const int64_t d_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(td1 - td0).count();
                         const int64_t flush_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(td_flush - td1).count();
