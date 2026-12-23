@@ -1661,6 +1661,41 @@ static void test_auth_request_line_and_api_key() {
     EXPECT_EQ(ink::parse_content_length("GET /health HTTP/1.1\r\nHost: localhost"), (size_t)0);
 }
 
+static void test_radix_prefix_cache_million_token_teardown() {
+    // Exercise the worker thread stack, including reset and normal shutdown.
+    std::thread([] {
+        constexpr int depth = (1048576 - 128 - 1) / ink::kKvBlockSize;
+        constexpr int branches = 5;
+        ink::RadixPrefixCache cache;
+        std::vector<int64_t> prompt(depth * ink::kKvBlockSize + 1, 0);
+        for (int pass = 0; pass < 2; ++pass) {
+            // Covers both reinitialization and ordinary worker teardown.
+            cache.init(2 * depth + branches, branches);
+            for (int branch = 0; branch < branches; ++branch) {
+                prompt[prompt.size() - 2] = branch;
+                std::vector<int32_t> slot;
+                for (int i = 0; i < depth; ++i) {
+                    slot.push_back(cache.alloc_block());
+                    EXPECT_TRUE(slot.back() >= 0);
+                }
+                const int sid = cache.alloc_snapshot();
+                EXPECT_TRUE(sid >= 0);
+                const int attached = cache.publish_prefix(prompt, depth, slot, sid);
+                EXPECT_TRUE(attached == sid);
+                cache.release_slot_blocks(slot);
+            }
+            EXPECT_TRUE(cache.cached_block_count() == depth + branches - 1);
+            for (int branch = 0; branch < branches; ++branch) {
+                prompt[prompt.size() - 2] = branch;
+                auto hit = cache.acquire_prefix(prompt);
+                EXPECT_TRUE(hit.hit_tokens == depth * ink::kKvBlockSize && hit.snap_id >= 0);
+                cache.release_snapshot_pin(hit.snap_id);
+                cache.release_slot_blocks(hit.phys_blocks);
+            }
+        }
+    }).join();
+}
+
 static void test_radix_prefix_cache_cross_slot_and_eviction() {
     ink::RadixPrefixCache cache;
     cache.init(8, 2); // 8 physical blocks (512 tokens), 2 boundary snapshots
@@ -17144,6 +17179,7 @@ int main(int argc, char** argv) {
     run_test("test_telemetry_metrics_and_formats", test_telemetry_metrics_and_formats);
     run_test("test_telemetry_otlp_payload_and_loopback", test_telemetry_otlp_payload_and_loopback);
     run_test("test_auth_request_line_and_api_key", test_auth_request_line_and_api_key);
+    run_test("test_radix_prefix_cache_million_token_teardown", test_radix_prefix_cache_million_token_teardown);
     run_test("test_radix_prefix_cache_cross_slot_and_eviction", test_radix_prefix_cache_cross_slot_and_eviction);
     run_test("test_clamp_max_tokens", test_clamp_max_tokens);
     run_test("test_sse_keepalive_and_disconnect", test_sse_keepalive_and_disconnect);

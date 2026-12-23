@@ -75,6 +75,19 @@ class RadixPrefixCache {
         uint64_t hit_count = 0;
         Node* parent = nullptr;
         std::unordered_map<uint64_t, std::unique_ptr<Node>> children;
+
+        // A long prompt creates one child per 64 tokens. Recursive unique_ptr
+        // teardown can exhaust the worker stack. Descend the first branch and
+        // erase only leaves, so nested destructors return immediately.
+        ~Node() {
+            Node* n = this;
+            for (;;) {
+                while (!n->children.empty()) n = n->children.begin()->second.get();
+                if (n == this) return;
+                n = n->parent;
+                n->children.erase(n->children.begin());
+            }
+        }
     };
 
     int total_blocks_ = 0;
