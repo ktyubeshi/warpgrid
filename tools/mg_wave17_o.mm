@@ -57,6 +57,14 @@ struct Frame {
     double gpu_us = 0;
 };
 
+// Track actual materialized logits and per-row attention in the small-width
+// diagnostic without recording raw text, token IDs or activations.
+struct ThreeTrace {
+    Route lm;
+    std::vector<Attention> attn;
+};
+static ThreeTrace* three_trace;
+
 static Pipeline copy_bf16;
 static Frame* frame;
 static Layer* current_layer;
@@ -107,8 +115,10 @@ static void mg_o_dispatch(Pipeline pso, unsigned splits) {
 }
 static void mg_o_lm(Pipeline pso) {
     if (frame) frame->lm.record(pso, 1);
+    if (three_trace) three_trace->lm.record(pso, 1);
 }
 static void mg_o_attention(unsigned rows, const char* kernel, unsigned splits) {
+    if (three_trace) three_trace->attn.insert(three_trace->attn.end(), rows, {kernel, splits});
     if (current_layer) current_layer->attn.insert(current_layer->attn.end(), rows, {kernel, splits});
 }
 
@@ -773,9 +783,221 @@ static int history_replay(const char* path) {
     return valid ? 0 : 2;
 }
 
+// A deterministic overwrite fixture. Only rows labelled committed form the
+// next prefix. These inputs are teacher-forced, independent of predictions.
+static History three_span(unsigned prompt, unsigned vocab) {
+    require(prompt > 0 && prompt <= 65536 - 11 && vocab > 2, "invalid three-row span");
+    auto token = [vocab](unsigned pos, bool discarded) {
+        return int32_t(1u + (pos * 48271u + uint32_t(discarded)) % (vocab - 1));
+    };
+    History h{};
+    h.prompt = prompt;
+    for (unsigned pos = 0; pos < prompt; ++pos) h.plain.push_back(token(pos, false));
+    unsigned pos = prompt;
+    for (auto [m, keep] : {std::pair{3u,1u}, {3u,2u}, {3u,3u}, {2u,1u}, {1u,1u}, {3u,3u}}) {
+        History::Call c{pos, m, keep};
+        for (unsigned j = 0; j < m; ++j) c.ids[j] = token(pos+j, j >= keep);
+        h.calls.push_back(c);
+        pos += keep;
+    }
+    return h;
+}
+
+static void check_three_span() {
+    for (unsigned start : {1u, 1022u, 2046u, 65536u-11}) {
+        const auto h = three_span(start, 17);
+        require(h.plain.size() == start && h.calls.size() == 6, "wrong span length");
+        unsigned pos = start, count = 0;
+        for (size_t i = 0; i < h.calls.size(); ++i) {
+            const auto& c = h.calls[i];
+            require(c.pos == pos && c.pos+c.m <= 65536 && c.committed >= 1 && c.committed <= c.m,
+                    "invalid synthetic prefix");
+            if (c.m > c.committed)
+                require(c.ids[c.committed] != h.calls.at(i+1).ids[0], "discarded rows must be overwritten");
+            pos += c.committed;
+            count += c.m;
+        }
+        require(count == 15 && pos == start+11, "invalid three-row accounting");
+    }
+}
+
+struct ThreeRow {
+    std::vector<float> logits;
+    std::vector<Attention> attn;
+    unsigned arg;
+    double gap;
+    const char* lm;
+    uint64_t qkvg, o, down, head;
+};
+
+// Both LastGreedy and AllGreedy at M <= 3 write all logits, even with fast
+// argmax. Use those actual results rather than a second head projection.
+static std::vector<ThreeRow> three_forward(Model& model, Impl* p, const int32_t* ids,
+                                            unsigned rows, unsigned pos, bool verify) {
+    require(rows && rows <= 3 && (verify || rows == 1), "not a small greedy call");
+    const unsigned v = model.cfg.vocab_size;
+    const auto cap = p->d_logits_f32.length / sizeof(float);
+    float* logits = static_cast<float*>(p->d_logits_f32.contents);
+    const size_t count = size_t(rows)*v;
+    require(logits && count + 32 <= cap && !three_trace, "invalid logits storage");
+    std::fill_n(logits, count + 32, NAN);
+    const auto q = p->light_int4_three_row_qkvg_calls, o = p->light_int4_three_row_o_calls;
+    const auto d = p->light_int4_three_row_down_calls, l = p->light_int4_three_row_lm_calls;
+    ThreeTrace trace;
+    std::array<int32_t, 3> predicted{-1,-1,-1};
+    three_trace = &trace;
+    try {
+        if (verify) model.forward_verify_greedy(ids, rows, pos, predicted.data());
+        else predicted[0] = model.forward_and_greedy(ids, 1, pos);
+    } catch (...) {
+        three_trace = nullptr;
+        throw;
+    }
+    three_trace = nullptr;
+    require(trace.lm.calls == 1 && trace.attn.size() == rows*p->layers.size(), "incomplete dispatch trace");
+    require(std::all_of(logits, logits+count, [](float x) { return std::isfinite(x); }),
+            "missing or nonfinite actual logit");
+    require(std::all_of(logits+count, logits+count+32, [](float x) { return std::isnan(x); }),
+            "greedy output overrun");
+    std::vector<ThreeRow> out(rows);
+    for (unsigned j = 0; j < rows; ++j) {
+        auto& r = out[j];
+        const float* src = logits + size_t(v)*j;
+        const auto top = top_two(src, v);
+        require(predicted[j] >= 0 && top.arg == unsigned(predicted[j]), "greedy disagrees with actual logits");
+        r.logits.assign(src, src+v);
+        r.arg = top.arg;
+        r.gap = top.gap();
+        r.lm = lm_name(p, trace.lm, rows);
+        for (size_t i = j; i < trace.attn.size(); i += rows) r.attn.push_back(trace.attn[i]);
+        r.qkvg = p->light_int4_three_row_qkvg_calls - q;
+        r.o = p->light_int4_three_row_o_calls - o;
+        r.down = p->light_int4_three_row_down_calls - d;
+        r.head = p->light_int4_three_row_lm_calls - l;
+    }
+    return out;
+}
+
+static bool three_compare(const History& h, bool synthetic, bool committed, auto& backend) {
+    size_t total = 0;
+    for (const auto& c : h.calls) {
+        require(c.m >= 1 && c.m <= 3 && c.committed >= 1 && c.committed <= c.m,
+                "three-row input contains wider calls");
+        total += c.m;
+    }
+    require(total && total * uint64_t(backend.vocab()) * sizeof(float) <= (512ull << 20),
+            "reference logits exceed 512 MiB, use a shorter history");
+    std::vector<ThreeRow> ref;
+    ref.reserve(total);
+    bool exact = true;
+    auto begin = [&]() {
+        const auto token = backend.prefill(h);
+        if (!synthetic) require(token == h.plain.at(h.prompt), "prefill did not match reference");
+        return token;
+    };
+    const auto initial = begin();
+    for (const auto& c : h.calls) {
+        for (unsigned j = 0; j < c.m; ++j) {
+            auto a = backend.forward(c.ids.data()+j, 1, c.pos+j, false);
+            if (!synthetic && j < c.committed && c.pos+j+1 < h.plain.size())
+                require(a[0].arg == unsigned(h.plain[c.pos+j+1]), "scalar history differs from reference");
+            ref.push_back(std::move(a[0]));
+        }
+    }
+    auto pass = [&](bool wide) {
+        require(begin() == initial, "unstable prefill");
+        size_t offset = 0;
+        bool first = true;
+        for (size_t i = 0; i < h.calls.size(); ++i) {
+            const auto& c = h.calls[i];
+            std::vector<ThreeRow> test;
+            if (wide) {
+                test = backend.forward(c.ids.data(), c.m, c.pos, true);
+                if (c.committed < c.m) backend.rollback(c.committed);
+            } else {
+                for (unsigned j = 0; j < c.committed; ++j) {
+                    auto a = backend.forward(c.ids.data()+j, 1, c.pos+j, false);
+                    test.push_back(std::move(a[0]));
+                }
+            }
+            for (unsigned j = 0; j < test.size(); ++j) {
+                const auto& x = ref.at(offset+j);
+                const auto& y = test[j];
+                const auto stats = compare(x.logits.data(), y.logits.data(), backend.vocab());
+                require(!stats.bad_ref && !stats.bad_test && x.attn.size() == y.attn.size(), "invalid row");
+                int first_attn = -1;
+                for (size_t li = 0; li < x.attn.size(); ++li) {
+                    if (x.attn[li].splits != y.attn[li].splits ||
+                        std::string_view(x.attn[li].kernel) != y.attn[li].kernel) {
+                        first_attn = int(li);
+                        break;
+                    }
+                }
+                const size_t k = first_attn < 0 ? 0 : size_t(first_attn);
+                std::cout << h.prompt << ',' << (wide ? "verify" : "committed_t1") << ',' << i << ','
+                          << c.pos << ',' << c.m << ',' << j << ',' << c.pos+j << ',' << (j < c.committed)
+                          << ',' << (stats.changed && first) << ',' << stats.changed << ',' << stats.peak
+                          << ',' << stats.error() << ',' << (stats.ref_l2 ? "relative" : "absolute")
+                          << ',' << (x.arg != y.arg) << ',' << x.gap << ',' << y.gap << ',' << first_attn
+                          << ',' << x.attn.at(k).kernel << ',' << x.attn.at(k).splits
+                          << ',' << y.attn.at(k).kernel << ',' << y.attn.at(k).splits << ',' << y.lm
+                          << ',' << y.qkvg << ',' << y.o << ',' << y.down << ',' << y.head << '\n';
+                if (stats.changed) first = false;
+                if (stats.changed || x.arg != y.arg) exact = false;
+            }
+            offset += c.m;
+        }
+    };
+    pass(true);
+    if (committed) pass(false);
+    return exact;
+}
+
+static int three_replay(const char* path, const char* spans, bool committed) {
+    Model model;
+    model.load(path, 65536, 2048, 1);
+    auto* p = ink::MgTestAccess::impl(model);
+    require(p->opt_profile_effective == ink::MgOptProfile::M3Ultra && p->prepack_eff == ink::MgPrepackMode::Off &&
+            !p->resident_bf16_bytes && p->lm_head.is_int4 && !p->df2_loaded &&
+            !p->attn_t1_gqa_enabled && p->linear_multi_m_max >= 3 && !model.profile_stages &&
+            model.cfg.vocab_size > 2 && model.target_verify_capacity >= 3,
+            "requires stock target-only m3_ultra INT4, T1 GQA off, Multi-M >= 3");
+    struct Backend {
+        Model& model;
+        Impl* p;
+        unsigned vocab() const { return model.cfg.vocab_size; }
+        int32_t prefill(const History& h) {
+            model.reset_cache();
+            return model.forward_and_greedy(h.plain.data(), h.prompt, 0);
+        }
+        auto forward(const int32_t* ids, unsigned rows, unsigned pos, bool verify) {
+            return three_forward(model, p, ids, rows, pos, verify);
+        }
+        void rollback(unsigned keep) { model.rollback_conv_states(keep); }
+    } backend{model, p};
+    std::cout << std::setprecision(10)
+              << "prompt,variant,round,start,m,row,input_pos,committed,first_changed,changed,max_abs,l2_error,l2_mode,"
+                 "flip,gap_ref,gap_test,first_attn_layer,attn_ref,splits_ref,attn_test,splits_test,lm_pso,"
+                 "three_qkvg,three_o,three_down,three_lm\n";
+    if (!spans) return three_compare(read_history(backend.vocab()), false, committed, backend) ? 0 : 2;
+    std::string_view list(spans);
+    bool exact = true;
+    for (;;) {
+        const auto i = list.find(',');
+        const unsigned start = number(list.substr(0, i));
+        const auto h = three_span(start, backend.vocab());
+        if (!three_compare(h, true, committed, backend)) exact = false;
+        std::cout.flush();
+        if (i == std::string_view::npos) break;
+        list.remove_prefix(i+1);
+    }
+    return exact ? 0 : 2;
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--self-test") {
+            check_three_span();
             self_test();
             return 0;
         }
@@ -787,6 +1009,14 @@ int main(int argc, char** argv) {
         }
         if (argc == 3 && std::string_view(argv[1]) == "--history") {
             @autoreleasepool { return history_replay(argv[2]); }
+        }
+        if (argc >= 2 && (std::string_view(argv[1]) == "--three-span" ||
+                          std::string_view(argv[1]) == "--three-rounds")) {
+            const bool synthetic = std::string_view(argv[1]) == "--three-span";
+            const bool committed = std::string_view(argv[argc-1]) == "--committed";
+            require(argc == (synthetic ? 4 : 3) + int(committed),
+                    "expected --three-rounds MODEL [--committed] or --three-span MODEL POS[,POS...] [--committed]");
+            @autoreleasepool { return three_replay(argv[2], synthetic ? argv[3] : nullptr, committed); }
         }
         bool full_fp32 = argc > 1 && std::string_view(argv[argc-1]) == "--full-fp32-o";
         if (full_fp32) --argc;
