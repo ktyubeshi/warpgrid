@@ -417,14 +417,16 @@ class OpenAIServer : public HttpServerBase {
         MgW8RouteController w8_route_s;
         uint64_t narrow_req_id = 0;
         // Cumulative counters are attributable to a single request only with
-        // one slot. The optional probe samples them on the worker, after
-        // prefill and at release, without submitting or waiting on the GPU.
+        // one slot. Sample waits at admission, after the first token and
+        // at release. Existing decode counters start after the first token.
+        // No sample submits work or waits for the GPU.
         const char* mg_diag_env = std::getenv("WARPGRID_MG_SERVER_DIAG");
         const bool mg_diag = max_slots == 1 && mg_diag_env && std::strcmp(mg_diag_env, "1") == 0 &&
                              tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer;
         struct DispatchCounts {
             uint64_t chained = 0, target = 0, down = 0, out = 0;
             uint64_t tree_cpu = 0, tree_gpu = 0, tree_split = 0;
+            uint64_t waits = 0, walks = 0, deferred = 0, scalar = 0;
             bool tree_configured = false;
         } dispatch_start;
         auto read_dispatch = [&]() -> DispatchCounts {
@@ -437,11 +439,16 @@ class OpenAIServer : public HttpServerBase {
                     counts.tree_cpu = d.tree_cpu_calls;
                     counts.tree_gpu = d.tree_gpu_calls;
                     counts.tree_split = d.tree_split_calls;
+                    counts.waits = d.wait_count;
+                    counts.walks = d.tree_device_walks;
+                    counts.deferred = d.tree_deferred_commits;
+                    counts.scalar = d.tree_scalar_merges;
                 }
                 return counts;
             }
             return {};
         };
+        uint64_t admission_waits = 0;
         uint64_t dispatch_req_id = 0;
         const char* trace_width_env = mg_metal ? std::getenv("WARPGRID_MG_WIDTH_TRACE") : nullptr;
         const bool trace_width = trace_width_env && std::strcmp(trace_width_env, "1") == 0;
@@ -513,13 +520,21 @@ class OpenAIServer : public HttpServerBase {
             }
             if (sid == 0 && dispatch_req_id) {
                 const auto end = read_dispatch();
-                char tree_counts[144]{};
+                char tree_counts[448]{};
                 if (end.tree_configured)
                     std::snprintf(tree_counts, sizeof(tree_counts),
-                        " tree_cpu_calls=%llu tree_gpu_calls=%llu tree_split_calls=%llu",
+                        " tree_cpu_calls=%llu tree_gpu_calls=%llu tree_split_calls=%llu"
+                        " wait_count=%llu prefill_wait_count=%llu decode_wait_count=%llu"
+                        " tree_device_walks=%llu tree_deferred_commits=%llu tree_scalar_merges=%llu",
                         (unsigned long long)(end.tree_cpu - dispatch_start.tree_cpu),
                         (unsigned long long)(end.tree_gpu - dispatch_start.tree_gpu),
-                        (unsigned long long)(end.tree_split - dispatch_start.tree_split));
+                        (unsigned long long)(end.tree_split - dispatch_start.tree_split),
+                        (unsigned long long)(end.waits - admission_waits),
+                        (unsigned long long)(dispatch_start.waits - admission_waits),
+                        (unsigned long long)(end.waits - dispatch_start.waits),
+                        (unsigned long long)(end.walks - dispatch_start.walks),
+                        (unsigned long long)(end.deferred - dispatch_start.deferred),
+                        (unsigned long long)(end.scalar - dispatch_start.scalar));
                 fprintf(stderr, "[mg-dispatch] req=%llu light_df2_chained_calls=%llu "
                         "light_target_verify_calls=%llu light_int4_three_row_down_calls=%llu "
                         "light_int4_three_row_o_calls=%llu%s\n", (unsigned long long)dispatch_req_id,
@@ -802,6 +817,9 @@ class OpenAIServer : public HttpServerBase {
 
                     admitting_req = req;
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
+#if defined(WARPGRID_METAL)
+                    if (mg_diag) admission_waits = read_dispatch().waits;
+#endif
                     if (use_inplace_cache) {
                         int hwm = std::max(slot_inplace_hwm[best_slot], (int)slot_inplace_toks[best_slot].size());
                         const int inplace_hit = inplace_hit_for(best_slot, *req, &req->edit_lcp, &req->branch_lcp);

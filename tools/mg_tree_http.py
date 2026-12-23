@@ -354,6 +354,25 @@ def audit_walk(row, log):
     row["walk_evidence"] = seen
 
 
+def audit_waits(row, log, walk):
+    counts = row["counters"]
+    waits, walks, deferred, scalar = (counts[k] for k in
+        ("wait_count", "tree_device_walks", "tree_deferred_commits", "tree_scalar_merges"))
+    seen = row.get("walk_evidence", [])
+    prefill, decode = counts["prefill_wait_count"], counts["decode_wait_count"]
+    check(prefill >= 0 and decode >= 0 and prefill+decode == waits < 2**63, "inconsistent_wait_total")
+    check(walks == len(seen) == (counts["tree_gpu_calls"] if walk else 0)
+          and deferred == sum(e["deferred"] for e in seen)
+          and 0 <= scalar <= min(1, deferred)
+          and 2*counts["tree_gpu_calls"]-deferred+scalar <= decode, "inconsistent_gpu_waits")
+    # An in-flight round can be discarded on disconnect. Compare actual
+    # boundaries only when the worker had to finish this request.
+    if row["finish"] != "cancelled":
+        tail = row["generated"]-1-row["committed"]
+        from_tree = bool(log["round"]) and log["round"][-1]["source"] == "tree_gpu"
+        check(scalar == int(walk and tail == 1 and from_tree), "wrong_scalar_merge")
+
+
 def audit(args, cfg, batch, rows, groups, lines):
     vocab, geo = long.layout(SimpleNamespace(model=args.model, dflash2=args.assistant, max_seq_len=args.context,
         max_chunk=2048, inplace_reuse="exact+tiled", short_tiles=True, append_tiles=True, partial_tiles=True,
@@ -391,10 +410,11 @@ def audit(args, cfg, batch, rows, groups, lines):
         tiles.check(row)
         row["fine_used"] = any(t.startswith(b"[mg-fine-append]") for t in log["tiles"])
         writes = rounds(row, case, log, cfg["mode"], args.context)
-        if cfg["mode"] == "gpu" and "tree7-single" in args.variants:
-            row["round_sha256"] = srv.digest(log["round"])
         if cfg.get("walk"):
             audit_walk(row, log)
+        if cfg["mode"] == "gpu" and "tree7-single" in args.variants:
+            row["round_sha256"] = srv.digest(log["round"])
+            audit_waits(row, log, cfg.get("walk", False))
         prev = case.turn, row
 
 
@@ -508,6 +528,9 @@ def probe_report(runs, count, recovery=None):
                 problems.append([name, case, "fallback_mismatch"])
             if gpu and row["round_sha256"] != gpu["fallback"][case]["round_sha256"]:
                 problems.append([name, case, "fallback_rounds"])
+            if gpu and any(row["counters"][k] != gpu["fallback"][case]["counters"][k]
+                           for k in ("prefill_wait_count", "decode_wait_count")):
+                problems.append([name, case, "fallback_waits"])
         expected[name] = [signature(row) for row in rows[:count]]
         for row, control in zip(rows, controls):
             if row["case"] == "cancel":
@@ -528,6 +551,11 @@ def probe_report(runs, count, recovery=None):
                 eager = gpu["rows"][row["req"]-1]
                 checks["same_gpu_rounds"] = row["round_sha256"] == eager["round_sha256"]
                 checks["same_gpu_wire"] = signature(row) == signature(eager)
+                counts = row["counters"]
+                old = eager["counters"]
+                checks["prefill_waits"] = old["prefill_wait_count"] == counts["prefill_wait_count"]
+                checks["saved_gpu_waits"] = (old["decode_wait_count"] - counts["decode_wait_count"]
+                                             == counts["tree_deferred_commits"])
             if row["req"] <= count:
                 reference = runs["chain7-"+name.rsplit("-", 1)[1]][0]["rows"][row["req"]-1]
                 checks["same_cache_control"] = row["cached"] == reference["cached"]

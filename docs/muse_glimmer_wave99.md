@@ -118,6 +118,22 @@ fallbacks. For a quick check use two pairs in a separate directory.
 Intervals require ten independent pairs per input. The pooled p95
 threshold is left undecided with fewer than thirty pairs.
 
+With a single slot and explicit tree mode, the full probe records
+three Metal completion counts in `runs.jsonl` under `rows[].counters`.
+
+* `prefill_wait_count` covers admission through the first generated token.
+* `decode_wait_count` covers the remaining generation through slot release.
+* `wait_count` is their sum.
+
+Reading the counters neither submits work nor waits for completion.
+A prior pending projection can count toward the next prefill. No dispatch
+line is produced for a request cancelled before the first token.
+Compare completed requests on the same inputs, cache policy and round
+history. The eager GPU and device walk runs must agree on prefill waits.
+The decrease in decode waits must match `tree_deferred_commits`.
+A disconnect can interrupt different rounds, so its counts are reported
+separately. The ordinary server leaves these diagnostics off.
+
 Use the full probe for cancellation, failure recovery, resend, edits and
 independent cold checks. For a separate growing session, change both
 commands to use `--append-only --steps 32 --fine off on direct` and new

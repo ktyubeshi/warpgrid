@@ -110,7 +110,9 @@ class Transport:
                     self.logs += ["[mg-short-final] "+suffix+" need=last_greedy", "[mg-short-final-df2] "+suffix]
                 self.logs.append(f"[mg-prefill] req={req} slot=0 pos={pos} rows={size} prompt={n} hit={hit} "
                                  "cut=0 checkpoint=0 encoder=0")
-            if self.cfg["walk"] and tree:
+            walked = self.cfg["walk"] and tree
+            deferred = int(walked and cancel)
+            if walked:
                 self.logs.append(f"[mg-tree-walk-round] seq={2*req} pos={n} gpu=1 deferred={int(cancel)} count={g-1}")
             digest = h.srv.digest(ids)
             self.logs += [f"[mg-logits] req={req} count=256 sha256={digest} finite=1 argmax=42",
@@ -118,7 +120,10 @@ class Transport:
                           f"count={g} sha256={digest}", f"[mg-id-range] req={req} count={g} vocab=256 invalid=0",
                           f"[mg-dispatch] req={req} light_df2_chained_calls={int(src == 'chained' and not schema)*(1+cancel)} "
                           "light_int4_three_row_down_calls=0 light_int4_three_row_o_calls=0 "
-                          f"tree_cpu_calls={int(src=='tree_cpu')} tree_gpu_calls={int(src=='tree_gpu')} tree_split_calls=0"]
+                          f"tree_cpu_calls={int(src=='tree_cpu')} tree_gpu_calls={int(src=='tree_gpu')} tree_split_calls=0 "
+                          f"wait_count={4-deferred} prefill_wait_count=1 decode_wait_count={3-deferred} "
+                          f"tree_device_walks={int(walked)} "
+                          f"tree_deferred_commits={deferred} tree_scalar_merges=0"]
             if not schema:
                 end = "eos" if finish == "stop" else "none" if cancel else "length"
                 self.logs.append(f"[mg-round] req={req} slot=0 i=0 pos={n} remaining={budget-1} planned=7 "
@@ -347,6 +352,39 @@ class TestHttp(unittest.TestCase):
             with self.subTest(walk=walk), TemporaryDirectory() as tmp, self.assertRaisesRegex(
                     ValueError, "retained_cancelled_slot"):
                 self.exercise(Path(tmp), variants=("chain7", "tree7-gpu", "tree7-single"), transport=Stale())
+
+    def test_wait_count_accounting(self):
+        event = dict(source="tree_gpu")
+        log = {"round": [event]}
+        counts = dict(tree_gpu_calls=1, tree_device_walks=1, tree_deferred_commits=1,
+                      tree_scalar_merges=1, wait_count=4, prefill_wait_count=2, decode_wait_count=2)
+        row = dict(committed=8, generated=10, finish="length", counters=counts,
+                   walk_evidence=[dict(deferred=1)])
+        h.audit_waits(row, log, True)
+        for key, value in (("wait_count", 0), ("tree_device_walks", 0),
+                           ("tree_deferred_commits", 0), ("tree_scalar_merges", 0)):
+            with self.subTest(key=key), patch.dict(counts, {key: value}), self.assertRaises(ValueError):
+                h.audit_waits(row, log, True)
+        with patch.dict(counts, prefill_wait_count=3, decode_wait_count=1), self.assertRaises(ValueError):
+            h.audit_waits(row, log, True)
+        row.update(finish="cancelled", generated=9)
+        counts["tree_scalar_merges"] = 0
+        h.audit_waits(row, log, True)
+
+    def test_wait_difference_requires_eager_control(self):
+        with TemporaryDirectory() as tmp:
+            _, rows = self.exercise(Path(tmp), variants=("chain7", "tree7-gpu", "tree7-single"))
+        runs = {r["variant"]: [r] for r in rows}
+        single = runs["tree7-single-on"][0]
+        with patch.dict(single["rows"][0]["counters"], wait_count=7, prefill_wait_count=4):
+            issues = h.probe_report(runs, 5)["issues"]
+            self.assertIn(["tree7-single-on", "edit01", "prefill_waits"], issues)
+        with patch.dict(single["rows"][0]["counters"], wait_count=7, decode_wait_count=6):
+            issues = h.probe_report(runs, 5)["issues"]
+            self.assertIn(["tree7-single-on", "edit01", "saved_gpu_waits"], issues)
+        with patch.dict(single["fallback"]["tail"]["counters"], wait_count=7, decode_wait_count=6):
+            issues = h.probe_report(runs, 5)["issues"]
+            self.assertIn(["tree7-single-on", "tail", "fallback_waits"], issues)
 
     def test_walk_cancel_after_success(self):
         tree = dict(source="tree_gpu", pos=100, committed=4, end="none")
