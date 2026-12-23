@@ -133,6 +133,7 @@ inline float32x4_t vbfdotq_f32(float32x4_t acc, bfloat16x8_t a, bfloat16x8_t b) 
 #include "models/muse_glimmer/spec_lookup.hpp"
 #include "models/muse_glimmer/suffix_drafter.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
+#include "models/muse_glimmer/eight_row.hpp"
 #include "models/muse_glimmer/weight_pack.hpp"
 #include "models/nemochonk/config.hpp"
 #include "models/ergo/hicache.hpp"
@@ -29473,6 +29474,80 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::muse_glimmer_parse_gpu_df2_verify_env("selector").mode, (int)ink::MgGpuDf2VerifyMode::Selector);
         EXPECT_EQ(ink::muse_glimmer_parse_gpu_df2_verify_env("chained").mode, (int)ink::MgGpuDf2VerifyMode::Chained);
         EXPECT_TRUE(!ink::muse_glimmer_parse_gpu_df2_verify_env("bogus").valid);
+    });
+
+    run_test("muse_glimmer_int4_eight_row", []() {
+        using namespace ink;
+        EXPECT_TRUE(mg_eight_row_requested("1"));
+        for (auto value : {(const char*)nullptr, "", "0", "off", "01", " 1", "1 ", "on",
+                           "all", "linear", "down", "o", "qkvg", "gate"})
+            EXPECT_TRUE(!mg_eight_row_requested(value));
+
+        MuseGlimmerConfig cfg;
+        const MgEightRowSupport ok{"Apple M3 Ultra", MgOptProfile::M3Ultra, 1, -1, 3, 9,
+                                   true, true, true, true, true};
+        EXPECT_TRUE(mg_eight_row_supported(cfg, ok));
+        EXPECT_TRUE(!mg_eight_row_supported(cfg, {}));
+        for (auto name : {(const char*)nullptr, "", "Apple M5 Max", "Apple M3 Max", "Apple M3 Ultra X"}) {
+            auto wrong = ok;
+            wrong.gpu_name = name;
+            EXPECT_TRUE(!mg_eight_row_supported(cfg, wrong));
+        }
+        for (auto p : {MgOptProfile::Legacy, MgOptProfile::Auto, MgOptProfile::M3UltraFast}) {
+            auto wrong = ok;
+            wrong.profile = p;
+            EXPECT_TRUE(!mg_eight_row_supported(cfg, wrong));
+        }
+        for (auto flag : {&MgEightRowSupport::metal4, &MgEightRowSupport::int4_only,
+                          &MgEightRowSupport::subnorm, &MgEightRowSupport::prepack_off,
+                          &MgEightRowSupport::resident_off}) {
+            auto wrong = ok;
+            wrong.*flag = false;
+            EXPECT_TRUE(!mg_eight_row_supported(cfg, wrong));
+        }
+        for (int v = -1; v <= 16; ++v) {
+            auto s = ok;
+            s.sg8_mode = v;
+            EXPECT_TRUE(mg_eight_row_supported(cfg, s) == (v == -1));
+            s = ok;
+            s.slots = v;
+            EXPECT_TRUE(mg_eight_row_supported(cfg, s) == (v == 1));
+            s = ok;
+            s.linear_multi_m_max = uint32_t(v);
+            EXPECT_TRUE(mg_eight_row_supported(cfg, s) == (v == 3));
+            s = ok;
+            s.verify_v2_min_m = uint32_t(v);
+            EXPECT_TRUE(mg_eight_row_supported(cfg, s) == (v == 9));
+        }
+        for (auto field : {&MuseGlimmerConfig::num_hidden_layers, &MuseGlimmerConfig::hidden_size,
+                           &MuseGlimmerConfig::intermediate_size, &MuseGlimmerConfig::num_attention_heads,
+                           &MuseGlimmerConfig::num_key_value_heads, &MuseGlimmerConfig::head_dim,
+                           &MuseGlimmerConfig::vocab_size}) {
+            auto wrong = cfg;
+            --(wrong.*field);
+            EXPECT_TRUE(!mg_eight_row_supported(wrong, ok));
+        }
+        auto check = [](uint32_t n, uint32_t k) {
+            const uint64_t packed = uint64_t(n) * k / 2, scales = uint64_t(n) * k / 64;
+            EXPECT_TRUE(mg_eight_row_weight(true, n, k, packed, scales, n, k));
+            EXPECT_TRUE(!mg_eight_row_weight(false, n, k, packed, scales, n, k));
+            EXPECT_TRUE(!mg_eight_row_weight(true, k, n, packed, scales, n, k));
+            for (auto bad : {packed - 1, packed + 1})
+                EXPECT_TRUE(!mg_eight_row_weight(true, n, k, bad, scales, n, k));
+            for (auto bad : {scales - 1, scales + 1})
+                EXPECT_TRUE(!mg_eight_row_weight(true, n, k, packed, bad, n, k));
+        };
+        check(6656, 19968); check(6656, 4096);
+        check(4096, 6656); check(256, 6656);
+        EXPECT_TRUE(!mg_eight_row_weight(true, 0, 0, 0, 0, 0, 0));
+        EXPECT_TRUE(!mg_eight_row_weight(true, 33, 256, 4224, 132, 33, 256));
+        EXPECT_TRUE(!mg_eight_row_weight(true, 32, 128, 2048, 64, 32, 128));
+        for (uint32_t m = 0; m <= 17; ++m) {
+            EXPECT_TRUE(mg_eight_row_verify(true, m, 0, false) == (m == 8));
+            EXPECT_TRUE(!mg_eight_row_verify(false, m, 0, false));
+            EXPECT_TRUE(!mg_eight_row_verify(true, m, 2048, false));
+            EXPECT_TRUE(!mg_eight_row_verify(true, m, 0, true));
+        }
     });
 
     run_test("muse_glimmer_mlp_panels", []() {

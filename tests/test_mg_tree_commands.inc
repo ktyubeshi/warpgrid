@@ -38,14 +38,19 @@
     NSString* pipeline;
     NSString* missing;
     NSString* narrow;
+    NSString* limited;
+    std::string eight;
 }
 @end
 @implementation MgTreeMockQueue
+- (NSUInteger)currentAllocatedSize { return 0; }
+- (NSUInteger)recommendedMaxWorkingSetSize { return 1ull << 30; }
 - (id<MTLFunction>)newFunctionWithName:(NSString*)name {
     ++loaded;
     if ([name isEqual:missing]) return nil;
     MgTreeMockPipeline* fn = [MgTreeMockPipeline new];
     fn.name = name;
+    if ([name isEqual:limited]) fn.maxThreads = 128;
     fn.width = [name isEqual:narrow] ? 16 : 32;
     return (id<MTLFunction>)fn;
 }
@@ -100,6 +105,22 @@
 }
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {
     [super dispatchThreadgroups:groups threadsPerThreadgroup:threads];
+    if ([pipeline hasSuffix:@"_m8"]) {
+        // Observe dispatches, not just the PSOs selected by the encoder.
+        auto record = [&](char op, NSUInteger x, NSUInteger z, NSUInteger width = 128) {
+            CHECK(groups.width == x && groups.height == 1 && groups.depth == z);
+            CHECK(threads.width == width && threads.height == 1 && threads.depth == 1);
+            eight += op;
+        };
+        if ([pipeline isEqual:@"mg_int4_qkvg_m8"]) record('Q',272,4);
+        else if ([pipeline isEqual:@"mg_int4_o_m8"]) record('O',208,4);
+        else if ([pipeline isEqual:@"mg_int4_gate_up_m8"]) record('G',624,1);
+        else if ([pipeline isEqual:@"mg_int4_down_m8"]) record('D',208,8);
+        else if ([pipeline isEqual:@"mg_splitk_reduce4_m8"]) record('4',104,1);
+        else if ([pipeline isEqual:@"mg_splitk_reduce8_m8"]) record('8',104,1);
+        else if ([pipeline isEqual:@"mg_post_norm_preload_m8"]) record('P',8,1,256);
+        else CHECK(false);
+    }
     if ([pipeline hasPrefix:@"mg_abs_"]) {
         CHECK(groups.width == 2 && groups.height <= 8 && groups.depth >= 1 &&
               groups.depth <= ink::kMgMaxAttnSplits && threads.width == 256);
@@ -861,6 +882,110 @@ void tree_device_commit_cases() {
     }
 }
 
+void tree_eight_row() {
+    auto prepare = [](TreeMock& t) {
+        auto p = t.p;
+        p->int4_fast_enabled = p->packed_unpack_enabled = p->int4_subnorm_alu_enabled = true;
+        p->df2_fused_linear_enabled = p->norm_2bar_enabled = true;
+        auto& b = p->int4_psos;
+        b.p_linear_sg8 = b.p_qkvg_sg8 = b.p_gate_up_sg8_2p = p->p_splitk_reduce = (id<MTLComputePipelineState>)t.cmd;
+        p->df2_xc = p->df2_mlp_g = p->d_sub_out = (id<MTLBuffer>)t.cmd;
+        // Length-only weight descriptors. No real matrix allocations.
+        auto bytes = [](size_t n) {
+            auto buf = [MgFakeResidentBuffer new];
+            buf.length = n;
+            return (id<MTLBuffer>)buf;
+        };
+        for (auto& l : p->layers) {
+            for (auto w : {&l.q_proj,&l.k_proj,&l.v_proj,&l.gate_proj,&l.o_proj,
+                           &l.mlp_down_proj,&l.mlp_gate_proj,&l.mlp_up_proj}) {
+                w->fp4 = bytes(size_t(w->N)*w->K/2);
+                w->sc = bytes(size_t(w->N)*w->K/64);
+            }
+        }
+        p->df2_layers[0].gate_proj = p->layers[0].mlp_gate_proj;
+        p->df2_layers[0].up_proj = p->layers[0].mlp_up_proj;
+        const auto draft = p->df2_layers.front();
+        p->df2_num_layers = 5;
+        p->df2_layers.assign(5,draft);
+        p->df2_k_cache = p->df2_v_cache = std::vector<id<MTLBuffer>>(5,(id<MTLBuffer>)t.cmd);
+    };
+    auto enable = [](TreeMock& t, bool expected, const char* flag = "1") {
+        t.p->configure_eight_row(flag,t.model.cfg,1,7);
+        CHECK(t.model.startup_diagnostics().eight_row == expected);
+        const auto& b = t.p->int4_psos;
+        CHECK(b.df2_gate8_ready == expected);
+        for (auto ps : {b.p_qkvg8,b.p_o8,b.p_down8,b.p_gate8,b.p_reduce4_m8,b.p_reduce8_m8,b.p_preload_m8})
+            CHECK((ps != nil) == expected);
+    };
+    for (NSString* name : {@"mg_int4_qkvg_m8",@"mg_int4_o_m8",@"mg_int4_down_m8",@"mg_int4_gate_up_m8",
+                           @"mg_splitk_reduce4_m8",@"mg_splitk_reduce8_m8",@"mg_post_norm_preload_m8"}) {
+        TreeMock t;
+        prepare(t);
+        t.cmd->missing = name;
+        enable(t,false);
+    }
+    auto deny = [&](auto change) {
+        TreeMock t;
+        prepare(t);
+        change(t);
+        enable(t,false);
+    };
+    deny([](TreeMock& t){ t.cmd->narrow = @"mg_splitk_reduce4_m8"; });
+    deny([](TreeMock& t){ t.cmd->limited = @"mg_post_norm_preload_m8"; });
+    deny([](TreeMock& t){ t.p->df2_fused_linear_enabled = false; });
+    deny([](TreeMock& t){ t.p->norm_2bar_enabled = false; });
+    deny([](TreeMock& t){ t.p->tap_norm_fusion_enabled = true; });
+    deny([](TreeMock& t){ t.p->splitk_norm_fusion_enabled = true; });
+    deny([](TreeMock& t){ t.p->layers.back().mlp_up_proj.sc = nil; });
+    deny([](TreeMock& t){ t.p->df2_layers.back().up_proj.fp4_packed = (id<MTLBuffer>)t.cmd; });
+
+    // Five assistant gates. The final Down keeps its stock epilogue.
+    std::string expected(5,'G');
+    for (int i=0; i<51; ++i) expected += "QO4PGD8P";
+    expected += "QO4PGD";
+    {
+        TreeMock t;
+        prepare(t);
+        t.cmd->completed = {};
+        enable(t,false,nullptr);
+        CHECK(!t.cmd->loaded);
+        enable(t,true);
+        int32_t draft[7]{}, target[8]{};
+        auto chain = [&](int k) {
+            t.cmd->eight.clear();
+            CHECK(t.model.draft_and_verify_greedy_round(42,4096,k,draft,target));
+        };
+        chain(7);
+        CHECK(t.cmd->eight == expected);
+        chain(6);
+        CHECK(t.cmd->eight.empty());
+        t.model.set_inflight_hook([]{});
+        chain(7);
+        CHECK(t.cmd->eight.empty());
+        auto enc = (id<MTLComputeCommandEncoder>)t.cmd;
+        t.p->encode_df2_draft_to_topk(enc,t.model.cfg,42,4096,7,0);
+        t.p->encode_forward_single_slot_enc(enc,t.model.cfg,8,4096,0,ink::MgOutputNeed::AllGreedy);
+        t.p->encode_forward_single_slot_enc(enc,t.model.cfg,8,4096,0,ink::MgOutputNeed::AllLogits,
+                                            0,0,-1,0,false,true);
+        CHECK(t.cmd->eight.empty());
+    }
+    for (auto nodes : {"7","15"}) {
+        TreeMock t;
+        prepare(t);
+        enable(t,true);
+        t.start("gpu",nodes);
+        MgTreeRound result{};
+        CHECK(t.run(result));
+        const bool n7 = std::string_view(nodes) == "7";
+        CHECK(result.rows == (n7 ? 8 : 16));
+        CHECK(t.cmd->eight == (n7 ? expected : ""));
+        t.cmd->eight.clear();
+        t.model.set_inflight_hook([]{});
+        CHECK(t.run(result) && t.cmd->eight.empty());
+    }
+}
+
 void tree_canonical_gqa() {
     {
         TreeMock t;
@@ -1033,6 +1158,7 @@ void check_mg_tree_commands() {
     tree_device_commit_cases();
     tree_mode_guards();
     TreeEnvironment env;
+    tree_eight_row();
     tree_canonical_gqa();
     tree_round_guards();
     tree_reentry_guards();

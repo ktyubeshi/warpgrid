@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/muse_glimmer/df2_shape.hpp"
+#include "models/muse_glimmer/eight_row.hpp"
 #include "models/muse_glimmer/tiled_reuse.hpp"
 #include "models/muse_glimmer/weight_pack.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
@@ -510,6 +511,9 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_lm_sg8_argmax = nil;
     id<MTLComputePipelineState> p_lm_v2_sg8_argmax = nil;
     struct Int4PsoBank {
+        id<MTLComputePipelineState> p_down8 = nil, p_o8 = nil, p_qkvg8 = nil, p_gate8 = nil;
+        id<MTLComputePipelineState> p_reduce4_m8 = nil, p_reduce8_m8 = nil, p_preload_m8 = nil;
+        bool df2_gate8_ready = false;
         id<MTLComputePipelineState> p_three_row = nil;
         id<MTLComputePipelineState> p_three_row_1sg = nil;
         int three_row_1sg = 0;
@@ -879,6 +883,7 @@ struct MuseGlimmerModel::Impl {
     bool in_decode_phase = false;
     struct DeferredSplitK {
         bool deferred = false;
+        bool preload_m8 = false;  // Materialized by the matching fixed reduction.
         uint32_t num_splits = 1u;
         uint32_t split_stride = 0u;
     };
@@ -2365,7 +2370,7 @@ struct MuseGlimmerModel::Impl {
                                 const MetalNvfp4Weight& wg, const MetalNvfp4Weight& wu,
                                 id<MTLBuffer> y_buf, uint32_t I, uint32_t D,
                                 id<MTLBuffer> pair_packed = nil,
-                                MgPrepackMode pair_layout = MgPrepackMode::Off) {
+                                MgPrepackMode pair_layout = MgPrepackMode::Off, bool draft8 = false) {
         if (!df2_fused_linear_enabled && verify_v2_min_m == 0u) return false;
         const uint32_t df2_min_b = df2_fused_linear_enabled ? 1u : ((verify_v2_min_m > 4u) ? verify_v2_min_m : 1u);
         if (B < df2_min_b || B > 16u || I == 0u || D == 0u || (D & 15u) != 0u) return false;
@@ -2404,6 +2409,11 @@ struct MuseGlimmerModel::Impl {
                     resolve_gate_up_prepack_bind(wg, wu, pair_packed, pair_layout, false,
                                                  pso, bind_wg_fp4, bind_wu_fp4, use_pk, pk_bytes);
                 }
+                const bool fixed = draft8 && int4_psos.df2_gate8_ready && int4_psos.p_gate8 &&
+                    i4 && B == 8u && D == 6656u && I == 19968u && !use_pk &&
+                    sg8_var == MgGateUpSg8Mode::TwoPlane && pso == int4_psos.p_gate_up_sg8_2p &&
+                    x_buf == df2_xc && y_buf == df2_mlp_g;
+                if (fixed) pso = int4_psos.p_gate8;
                 MgNvfp4GateUpParams gup{B, I, D, wg.gscale, wu.gscale};
                 [enc setComputePipelineState:pso];
                 [enc setBuffer:x_buf offset:0 atIndex:0];
@@ -2422,6 +2432,7 @@ struct MuseGlimmerModel::Impl {
                     light_prepack_weight_bytes += pk_bytes;
                 }
                 if (trace_dispatch) {
+                    if (fixed) fprintf(stderr, "[mg-df2-eight-dispatch] gate\n");
                     df2_gate_up_v2_calls++;
                     gate_up_sg8_variant_calls[(size_t)sg8_var]++;
                 }
@@ -2760,7 +2771,8 @@ struct MuseGlimmerModel::Impl {
                        LinearCaller caller = LinearCaller::Other,
                        id<MTLBuffer> resident_bf16 = nil,
                        DeferredSplitK* defer_out = nullptr,
-                       TimedStage* timer = nullptr, bool verify_rows = false, uint32_t cold_rows = 0) {
+                       TimedStage* timer = nullptr, bool verify_rows = false, uint32_t cold_rows = 0,
+                       bool allow_m8_norm = false) {
         const uint32_t plan_rows = cold_rows ? cold_rows : M;
         if (defer_out) *defer_out = {};
         const bool i4 = W.is_int4;
@@ -2904,6 +2916,19 @@ struct MuseGlimmerModel::Impl {
             const bool use_pk = (prepack_eff == MgPrepackMode::Sg8_32x64 ||
                                  prepack_eff == MgPrepackMode::Sg8_32x64_Sc) &&
                                 W.prepack_layout == prepack_eff && W.fp4_packed != nil && pk_pso != nil;
+            bool fixed_m8 = false;
+            if (i4 && mg_eight_row_verify(verify_rows, M, cold_rows, use_pk) && W.N == 6656u) {
+                if (caller == LinearCaller::TargetMlpDn && W.K == 19968u && splits == 8u && int4_psos.p_down8) {
+                    l_linear_sg8 = int4_psos.p_down8;
+                    fixed_m8 = true;
+                    if (trace_dispatch) fprintf(stderr, "[mg-eight-dispatch] down\n");
+                }
+                if (caller == LinearCaller::TargetOProj && W.K == 4096u && splits == 4u && int4_psos.p_o8) {
+                    l_linear_sg8 = int4_psos.p_o8;
+                    fixed_m8 = true;
+                    if (trace_dispatch) fprintf(stderr, "[mg-eight-dispatch] o\n");
+                }
+            }
             record_pso_dispatch((use_pk ? pk_pso : l_linear_sg8), caller);
             id<MTLBuffer> w_buf = use_pk ? W.fp4_packed : W.fp4;
             if (use_pk) {
@@ -2931,6 +2956,14 @@ struct MuseGlimmerModel::Impl {
                     defer_out->deferred = true;
                     defer_out->num_splits = splits;
                     defer_out->split_stride = st;
+                } else if (allow_m8_norm && fixed_m8 && defer_out && C == d_sub_out && st == 53248u) {
+                    [enc setComputePipelineState:(splits == 4u ? int4_psos.p_reduce4_m8 : int4_psos.p_reduce8_m8)];
+                    [enc setBuffer:d_splitk_buf offset:0 atIndex:0];
+                    [enc setBuffer:C offset:0 atIndex:1];
+                    [enc dispatchThreadgroups:MTLSizeMake(104, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    defer_out->preload_m8 = true;
+                    if (trace_dispatch) fprintf(stderr, "[mg-eight-norm] reduce=%u\n", splits);
                 } else {
                     MgSplitKReduceParams rp{M * W.N, st, splits, 0u};
                     uint32_t n4 = (M * W.N + 3u) / 4u;
@@ -3199,6 +3232,11 @@ struct MuseGlimmerModel::Impl {
                                 lw.k_proj.prepack_layout == prepack_eff && lw.k_proj.fp4_packed != nil &&
                                 lw.v_proj.prepack_layout == prepack_eff && lw.v_proj.fp4_packed != nil &&
                                 lw.gate_proj.prepack_layout == prepack_eff && lw.gate_proj.fp4_packed != nil;
+            if (i4 && mg_eight_row_verify(verify_rows, M, cold_rows, use_pk) && D == 6656u &&
+                Qdim == 4096u && KVdim == 256u && splits == 4u && int4_psos.p_qkvg8) {
+                l_qkvg_sg8 = int4_psos.p_qkvg8;
+                if (trace_dispatch) fprintf(stderr, "[mg-eight-dispatch] qkvg\n");
+            }
             record_pso_dispatch((use_pk ? pk_pso : l_qkvg_sg8), LinearCaller::Other);
             id<MTLBuffer> fq = use_pk ? lw.q_proj.fp4_packed : lw.q_proj.fp4;
             id<MTLBuffer> fk = use_pk ? lw.k_proj.fp4_packed : lw.k_proj.fp4;
@@ -3428,7 +3466,7 @@ struct MuseGlimmerModel::Impl {
 
     void encode_gate_up(id<MTLComputeCommandEncoder> enc, uint32_t M,
                         const MetalLayerWeights& lw, uint32_t I, uint32_t D,
-                        TimedStage* timer = nullptr, uint32_t cold_rows = 0) {
+                        TimedStage* timer = nullptr, uint32_t cold_rows = 0, bool verify_rows = false) {
         const uint32_t plan_rows = cold_rows ? cold_rows : M;
         const bool i4 = lw.mlp_gate_proj.is_int4;
         const bool k_ok_q = (lw.mlp_up_proj.is_int4 == i4) && (!i4 || ((D & 255u) == 0u));
@@ -3477,6 +3515,11 @@ struct MuseGlimmerModel::Impl {
                 resolve_gate_up_prepack_bind(lw.mlp_gate_proj, lw.mlp_up_proj,
                                              lw.gate_up_pair_packed, lw.gate_up_pair_layout, false,
                                              pso, bind_wg_fp4, bind_wu_fp4, use_pk, pk_bytes);
+            }
+            if (i4 && mg_eight_row_verify(verify_rows, M, cold_rows, use_pk) &&
+                sg8_var == MgGateUpSg8Mode::TwoPlane && I == 19968u && D == 6656u && int4_psos.p_gate8) {
+                pso = int4_psos.p_gate8;
+                if (trace_dispatch) fprintf(stderr, "[mg-eight-dispatch] gate\n");
             }
             light_gate_up_sg8_calls++;
             record_pso_dispatch(pso, LinearCaller::Other);
@@ -3859,6 +3902,92 @@ struct MuseGlimmerModel::Impl {
         const size_t ml_rec = d_attn_part_ml.length / (sizeof(float) * 2u * (size_t)Hq);
         const size_t o_rec = d_attn_part_o.length / (128u * sizeof(float) * (size_t)Hq);
         return std::min(ml_rec, o_rec);
+    }
+
+    void configure_eight_row(const char* flag, const MuseGlimmerConfig& cfg, int slots, int k) {
+        if (!mg_eight_row_requested(flag)) return;
+#ifdef WARPGRID_MG_O_REPLAY
+        fprintf(stderr, "[mg-eight-row] requested=1 enabled=0 reason=replay\n");
+        return;
+#endif
+        const MgEightRowSupport support{
+            gpu_name.c_str(), opt_profile_effective, slots, sg8_mode, linear_multi_m_max, verify_v2_min_m,
+            metal4_lib, has_int4_weights && !has_nvfp4_weights, current_fc_spec(true).fc6_int4_subnorm_alu,
+            prepack_eff == MgPrepackMode::Off, resident_bf16_effective == MgResidentBf16Mode::Off
+        };
+        if (k != 7 || !df2_loaded || !mg_eight_row_supported(cfg, support) ||
+            gpu_df2_verify_mode != MgGpuDf2VerifyMode::Chained || !p_df2_select_top16 ||
+            df2_sel_rank < 1 || df2_sel_rank > 512 || !df2_fused_linear_enabled ||
+            !norm_2bar_enabled || !current_fc_spec(false).fc8_norm_2bar ||
+            splitk_norm_fusion_enabled || tap_norm_fusion_enabled ||
+            layers.size() != 52 || !int4_psos.p_linear_sg8 || !int4_psos.p_qkvg_sg8 || !p_splitk_reduce ||
+            resolve_gate_up_sg8_variant(true) != MgGateUpSg8Mode::TwoPlane || !int4_psos.p_gate_up_sg8_2p) {
+            fprintf(stderr, "[mg-eight-row] requested=1 enabled=0 reason=route\n");
+            return;
+        }
+        // These kernels load one uint2 of weights and one half2 scale/offset
+        // at a time. The row-major loader supplies separate, zero-offset buffers.
+        const auto dense = [](const MetalNvfp4Weight& w, uint32_t n, uint32_t k) {
+            return w.prepack_layout == MgPrepackMode::Off &&
+                   mg_eight_row_weight(w.is_int4, w.N, w.K, w.fp4.length, w.sc.length, n, k);
+        };
+        for (const auto& l : layers) {
+            if (!dense(l.q_proj, 4096, 6656) || !dense(l.k_proj, 256, 6656) ||
+                !dense(l.v_proj, 256, 6656) || !dense(l.gate_proj, 4096, 6656) ||
+                !dense(l.o_proj, 6656, 4096) || !dense(l.mlp_down_proj, 6656, 19968) ||
+                !dense(l.mlp_gate_proj, 19968, 6656) || !dense(l.mlp_up_proj, 19968, 6656)) {
+                fprintf(stderr, "[mg-eight-row] requested=1 enabled=0 reason=layout\n");
+                return;
+            }
+        }
+        // Publish the bundle only after checking the complete set. Telemetry
+        // keys refer to pipelines retained by the bank.
+        auto load = [&](const char* name) -> id<MTLComputePipelineState> {
+            auto ps = make_pso_optional(name);
+            return ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= 128
+                       ? ps : nil;
+        };
+        auto qkvg = load("mg_int4_qkvg_m8");
+        auto out = load("mg_int4_o_m8");
+        auto down = load("mg_int4_down_m8");
+        auto gate = load("mg_int4_gate_up_m8");
+        auto r4 = load("mg_splitk_reduce4_m8");
+        auto r8 = load("mg_splitk_reduce8_m8");
+        auto post = load("mg_post_norm_preload_m8");
+        if (!qkvg || !out || !down || !gate || !r4 || !r8 || !post ||
+            post.maxTotalThreadsPerThreadgroup < 256) {
+            fprintf(stderr, "[mg-eight-row] requested=1 enabled=0 reason=pipeline\n");
+            return;
+        }
+        // Assistant weights are independent of the target. Check every layer
+        // after load and prepacking, before publishing any of the seven PSOs.
+        const bool draft_ready =
+            df2_hidden == 6656 && df2_inter == 19968 && df2_group_size == 16 && df2_block >= 8 &&
+            df2_num_layers > 0 && df2_layers.size() == size_t(df2_num_layers) &&
+            df2_xc.length >= 8u * 6656u * 2u && df2_mlp_g.length >= 8u * 19968u * 2u &&
+            std::all_of(df2_layers.begin(), df2_layers.end(), [&](const auto& l) {
+                return !l.gate_up_pair_packed && l.gate_up_pair_layout == MgPrepackMode::Off &&
+                       !l.gate_proj.fp4_packed && !l.up_proj.fp4_packed &&
+                       dense(l.gate_proj, 19968, 6656) && dense(l.up_proj, 19968, 6656);
+            });
+        if (!draft_ready) {
+            fprintf(stderr, "[mg-eight-row] requested=1 enabled=0 reason=assistant\n");
+            return;
+        }
+        int4_psos.p_qkvg8 = qkvg;
+        int4_psos.p_o8 = out;
+        int4_psos.p_down8 = down;
+        int4_psos.p_gate8 = gate;
+        int4_psos.p_reduce4_m8 = r4;
+        int4_psos.p_reduce8_m8 = r8;
+        int4_psos.p_preload_m8 = post;
+        int4_psos.df2_gate8_ready = true;
+        register_pso_telemetry(qkvg, kMgTelInt4SubnormAlu);
+        register_pso_telemetry(out, kMgTelInt4SubnormAlu);
+        register_pso_telemetry(down, kMgTelInt4SubnormAlu);
+        register_pso_telemetry(gate, kMgTelInt4SubnormAlu);
+        register_pso_telemetry(post, kMgTelNorm2Bar);
+        fprintf(stderr, "[mg-eight-row] requested=1 enabled=1 reason=ok\n");
     }
 
     void configure_canonical_gqa(const char* flag, const MuseGlimmerConfig& cfg, int slots, int k) {
@@ -4402,6 +4531,7 @@ struct MuseGlimmerModel::Impl {
         d.packed_unpack = mg_packed_unpack_mode_name(packed_unpack_enabled, lm_head_bn64_enabled);
         d.opt_profile_req = mg_opt_profile_name(opt_profile_req);
         d.opt_profile = mg_opt_profile_name(opt_profile_effective);
+        d.eight_row = int4_psos.p_down8 != nil;
         d.canonical_gqa = bool(canonical_gqa);
         d.gpu_df2_verify = mg_gpu_df2_verify_mode_name(gpu_df2_verify_mode);
         d.prepack_req = mg_prepack_mode_name(prepack_req);
@@ -4861,7 +4991,8 @@ struct MuseGlimmerModel::Impl {
     }
 
     int encode_df2_draft_to_topk(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
-                                 int32_t anchor_tok, int anchor_pos, int num_draft, int slot_id) {
+                                 int32_t anchor_tok, int anchor_pos, int num_draft, int slot_id,
+                                 bool verify8 = false) {
         const uint32_t B = (uint32_t)std::min(num_draft + 1, df2_block);
         const int nd = (int)B - 1;
         const uint32_t D = (uint32_t)df2_hidden;
@@ -4989,7 +5120,8 @@ struct MuseGlimmerModel::Impl {
                                            df2_dyn, df2_xc, B, D, (uint32_t)df2_group_size, dyn_dim);
 
             if (!try_encode_df2_gate_up(enc, B, df2_xc, dlw.gate_proj, dlw.up_proj, df2_mlp_g, I, D,
-                                        dlw.gate_up_pair_packed, dlw.gate_up_pair_layout)) {
+                                        dlw.gate_up_pair_packed, dlw.gate_up_pair_layout,
+                                        verify8 && num_draft == 7 && slot_id == 0 && (!tree || tree->rows == 8))) {
                 encode_linear(enc, B, df2_xc, dlw.gate_proj, df2_mlp_g, LinearCaller::Df2Draft);
                 encode_linear(enc, B, df2_xc, dlw.up_proj, df2_mlp_u, LinearCaller::Df2Draft);
                 {
@@ -5096,13 +5228,14 @@ struct MuseGlimmerModel::Impl {
         const bool can_fuse_tap = (has_single_tap && (tap_norm_fusion_enabled || splitk_norm_fusion_enabled) &&
                                    p_splitk_post_pre != nil && D > 0u &&
                                    (D & 3u) == 0u && D <= 8192u && (tap_off & 7u) == 0u);
-        if (def.deferred || can_fuse_tap) {
+        if (def.deferred || can_fuse_tap || def.preload_m8) {
+            auto post = def.preload_m8 ? int4_psos.p_preload_m8 : p_splitk_post_pre;
             MgSplitKPostNormParams spnp{
                 T, D, def.deferred ? def.num_splits : 1u, def.split_stride,
                 cfg.post_norm_eps, cfg.rms_norm_eps, next_centered,
                 do_pre_norm ? 1u : 0u, can_fuse_tap ? 1u : 0u, 0u
             };
-            [enc setComputePipelineState:p_splitk_post_pre];
+            [enc setComputePipelineState:post];
             [enc setBuffer:((def.deferred && d_splitk_buf != nil) ? d_splitk_buf : d_sub_out) offset:0 atIndex:0];
             [enc setBuffer:d_sub_out offset:0 atIndex:1];
             [enc setBuffer:post_w offset:0 atIndex:2];
@@ -5114,7 +5247,8 @@ struct MuseGlimmerModel::Impl {
                    atIndex:6];
             [enc setBytes:&spnp length:sizeof(spnp) atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(T, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            record_pso_dispatch(p_splitk_post_pre);
+            record_pso_dispatch(post);
+            if (def.preload_m8 && trace_dispatch) fprintf(stderr, "[mg-eight-norm] preload\n");
             if (def.deferred) {
                 light_splitk_norm_fused_calls++;
                 if (in_decode_phase) light_splitk_norm_fused_decode_calls++;
@@ -5348,7 +5482,7 @@ struct MuseGlimmerModel::Impl {
     }
 
     void encode_tree_rows(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
-                          int pos, bool logits) {
+                          int pos, bool logits, bool allow_m8_norm = false) {
         auto& x = *tree;
         if (!x.sequence || pos < 0 || (x.rows != 8 && x.rows != 16) || size_t(df2_aux_stride) < x.rows + 16)
             throw std::logic_error("invalid tree scratch state");
@@ -5361,7 +5495,7 @@ struct MuseGlimmerModel::Impl {
         [enc setBytes:data length:sizeof(data) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         encode_forward_single_slot_enc(enc, cfg, x.rows, uint32_t(pos), 0,
-            logits ? MgOutputNeed::AllLogits : MgOutputNeed::AllGreedy, 16, 0, -1, 0, true);
+            logits ? MgOutputNeed::AllLogits : MgOutputNeed::AllGreedy, 16, 0, -1, 0, true, allow_m8_norm);
     }
 
     void encode_forward_single_slot_enc(id<MTLComputeCommandEncoder> enc,
@@ -5369,13 +5503,23 @@ struct MuseGlimmerModel::Impl {
                                         uint32_t slot_id, MgOutputNeed need,
                                         uint32_t aux_row_offset = 0u,
                                         int first_layer = 0, int layer_end = -1, uint32_t cold_rows = 0,
-                                        bool tree_verify = false) {
+                                        bool tree_verify = false, bool allow_m8_norm = false) {
         if (tree_verify && (!tree || T != tree->rows || slot_id || aux_row_offset != 16 || cold_rows ||
             first_layer || layer_end != -1 ||
             (need != MgOutputNeed::AllGreedy && need != MgOutputNeed::AllLogits)))
             throw std::logic_error("invalid tree verification scope");
         if (layer_end < 0) layer_end = cfg.num_hidden_layers;
+        // Only explicit, complete, hook-free Tree or chained greedy verification.
+        // The Tree caller has already moved its hook out of inflight_hook.
+        const bool norm8 = allow_m8_norm && int4_psos.p_preload_m8 && int4_psos.p_reduce4_m8 &&
+                           int4_psos.p_reduce8_m8 && norm_2bar_enabled && !splitk_norm_fusion_enabled &&
+                           !tap_norm_fusion_enabled && need == MgOutputNeed::AllGreedy && T == 8u &&
+                           cfg.hidden_size == 6656 && slot_id == 0u && !cold_rows && !first_layer &&
+                           layer_end == cfg.num_hidden_layers && aux_row_offset == (tree_verify ? 16u : 0u);
         const bool all_logits = (need == MgOutputNeed::AllLogits || need == MgOutputNeed::AllGreedy);
+        // Keep other widths unchanged. At M=8 use one scope for all four
+        // projections and the eligible epilogues, including the final Down.
+        const bool project_verify = all_logits && (T != 8u || norm8);
         const bool want_output = (need != MgOutputNeed::KvOnly);
         const bool do_argmax = (need == MgOutputNeed::LastGreedy || need == MgOutputNeed::AllGreedy);
         const uint32_t D = (uint32_t)cfg.hidden_size;
@@ -5419,7 +5563,7 @@ struct MuseGlimmerModel::Impl {
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "norm", d_norm, D);
 #endif
-            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, all_logits, cold_rows);
+            encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, project_verify, cold_rows);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "q", d_q, Qdim);
             parity_capture(enc, l, "k", d_k, KVdim);
@@ -5435,7 +5579,7 @@ struct MuseGlimmerModel::Impl {
 #endif
 #endif
             DeferredSplitK def_o;
-            encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o, nullptr, all_logits, cold_rows);
+            encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, &def_o, nullptr, project_verify, cold_rows, norm8);
 #ifdef WARPGRID_MG_O_REPLAY
             if (def_o.deferred) throw std::runtime_error("O observation requires materialized BF16");
             parity_capture(enc, l, "o", d_sub_out, D);
@@ -5448,13 +5592,14 @@ struct MuseGlimmerModel::Impl {
             parity_capture(enc, l, "post_attention", d_hidden, D);
             parity_capture(enc, l, "mlp_input", d_norm, D);
 #endif
-            encode_gate_up(enc, T, lw, I, D, nullptr, cold_rows);
+            encode_gate_up(enc, T, lw, I, D, nullptr, cold_rows, project_verify);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "swiglu", d_mlp_act, I);
 #endif
             DeferredSplitK def_d;
             encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out,
-                          LinearCaller::TargetMlpDn, lw.mlp_down_bf16, &def_d, nullptr, all_logits, cold_rows);
+                          LinearCaller::TargetMlpDn, lw.mlp_down_bf16, &def_d, nullptr, project_verify, cold_rows,
+                          norm8 && l + 1 < cfg.num_hidden_layers);
 
             int tap_matches = 0;
             size_t single_tap_off = 0u;
@@ -5628,6 +5773,8 @@ struct MuseGlimmerModel::Impl {
         }
         flush_pending_df2_commit();
 
+        // Stage profiling does not encode a complete greedy verification.
+        const bool project_verify = all_logits && T != 8u;
         auto run_stage = [&](double& acc, auto&& fn) {
             @autoreleasepool {
                 TimedStage stage{*this, acc};
@@ -5672,14 +5819,14 @@ struct MuseGlimmerModel::Impl {
             }
             run_stage(prof.qkvg_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
                 encode_qkvg(enc, T, lw, Qdim, KVdim, D,
-                             split_dequant ? stage : nullptr, all_logits);
+                             split_dequant ? stage : nullptr, project_verify);
             });
             run_timed(prof.attn_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, 0, all_logits);
             });
             run_stage(prof.oproj_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
                 encode_linear(enc, T, d_attn_out, lw.o_proj, d_sub_out, LinearCaller::TargetOProj, lw.o_proj_bf16, nullptr,
-                              split_dequant ? stage : nullptr, all_logits);
+                              split_dequant ? stage : nullptr, project_verify);
             });
             run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 MgPostNormResParams pnp1{T, D, cfg.post_norm_eps, cfg.rms_norm_eps, 1u};
@@ -5694,12 +5841,12 @@ struct MuseGlimmerModel::Impl {
             });
             run_stage(prof.mlp_gu_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
                 encode_gate_up(enc, T, lw, I, D,
-                              split_dequant ? stage : nullptr);
+                              split_dequant ? stage : nullptr, 0u, project_verify);
             });
             run_stage(prof.mlp_dn_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
                 encode_linear(enc, T, d_mlp_act, lw.mlp_down_proj, d_sub_out,
                               LinearCaller::TargetMlpDn, lw.mlp_down_bf16, nullptr,
-                              split_dequant ? stage : nullptr, all_logits);
+                              split_dequant ? stage : nullptr, project_verify);
             });
             run_timed(prof.norm_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 if (l + 1 < cfg.num_hidden_layers) {
@@ -7413,6 +7560,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
     }
 
+    impl_->configure_eight_row(std::getenv("WARPGRID_MG_EIGHT_ROW"), cfg, max_slots, draft_k);
     impl_->configure_mlp_panels(cfg, max_slots);
     impl_->configure_canonical_gqa(std::getenv("WARPGRID_MG_CANONICAL_GQA"), cfg, max_slots, draft_k);
     impl_->wait_count = 0;
@@ -9268,7 +9416,8 @@ bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int re
         auto cb = [p.queue commandBuffer];
         auto enc = mg_checked_compute(cb, "Metal Tree DF2 draft");
         p.encode_pending_df2_commit(enc);
-        const int nd = p.encode_df2_draft_to_topk(enc, cfg, anchor, pos, k, slot);
+        const bool verify8 = !hook && x.rows == 8;
+        const int nd = p.encode_df2_draft_to_topk(enc, cfg, anchor, pos, k, slot, verify8);
         if (nd != 7) throw std::logic_error("unexpected Tree DF2 draft width");
         MgDf2SelectParams sp{7, uint32_t(p.df2_sel_rank), uint32_t(cfg.vocab_size), anchor, 0};
         [enc setComputePipelineState:x.score];
@@ -9307,7 +9456,7 @@ bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int re
             cb = [p.queue commandBuffer];
             enc = mg_checked_compute(cb, "Metal Tree DF2 verify");
         }
-        p.encode_tree_rows(enc, cfg, pos, false);
+        p.encode_tree_rows(enc, cfg, pos, false, verify8);
         if (device_walk) p.encode_tree_walk(enc, uint32_t(pos), uint32_t(remaining));
         [enc endEncoding];
         [cb commit];
@@ -9460,7 +9609,8 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
         id<MTLComputeCommandEncoder> enc = mg_checked_compute(cb, "Metal DF2 chained draft+verify");
         impl_->encode_pending_df2_commit(enc);
 
-        const int nd = impl_->encode_df2_draft_to_topk(enc, cfg, anchor_tok, start_pos, k, slot_id);
+        const bool verify8 = k == 7 && !impl_->inflight_hook && (!impl_->tree || impl_->tree->rows == 8);
+        const int nd = impl_->encode_df2_draft_to_topk(enc, cfg, anchor_tok, start_pos, k, slot_id, verify8);
         MgDf2SelectParams sp{(uint32_t)nd, (uint32_t)impl_->df2_sel_rank,
                              (uint32_t)cfg.vocab_size, anchor_tok, 1u};
         [enc setComputePipelineState:impl_->p_df2_select_top16];
@@ -9477,7 +9627,8 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
 
         // Single-encoder serial dispatch guarantees d_tokens written above is visible to Target p_embed.
         impl_->encode_forward_single_slot_enc(enc, cfg, (uint32_t)(nd + 1), (uint32_t)start_pos,
-                                              (uint32_t)slot_id, MgOutputNeed::AllGreedy, 0u);
+                                              (uint32_t)slot_id, MgOutputNeed::AllGreedy, 0u,
+                                              0, -1, 0u, false, verify8);
 
         [enc endEncoding];
         [cb commit];

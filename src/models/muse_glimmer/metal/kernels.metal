@@ -8890,3 +8890,286 @@ kernel void mg_df2_block_attn_gqa_32x64(
 #if __METAL_VERSION__ >= 400 && defined(MG_TREE_KERNELS)
 #include "tree_ops.metal"
 #endif
+
+#if __METAL_VERSION__ >= 400 && defined(MG_TREE_KERNELS)
+#if __METAL_VERSION__ >= 400
+// Eight-row O/Down only. D=6656, 13312 float4 vectors per split, offset zero.
+// Keep the ordered FP32 fold, then materialize BF16 before normalization.
+template<uint S>
+MG_INL bfloat4 mg_splitk_fold_m8(device const float4* a, uint i) {
+    float4 z[S];
+    #pragma unroll
+    for (uint s=0; s<S; ++s) z[s] = a[s*13312u+i];
+    float4 sum = float4(0.0f);
+    #pragma unroll
+    for (uint s=0; s<S; ++s) sum += z[s];
+    return bfloat4(sum);
+}
+
+kernel void mg_splitk_reduce4_m8(device const float4* a [[buffer(0)]],
+                         device bfloat4* out [[buffer(1)]],
+                         uint gid [[thread_position_in_grid]]) {
+    if (gid < 13312u) out[gid] = mg_splitk_fold_m8<4u>(a,gid);
+}
+
+kernel void mg_splitk_reduce8_m8(device const float4* a [[buffer(0)]],
+                         device bfloat4* out [[buffer(1)]],
+                         uint gid [[thread_position_in_grid]]) {
+    if (gid < 13312u) out[gid] = mg_splitk_fold_m8<8u>(a,gid);
+}
+
+// Same bindings as the existing materialized split-K epilogue. The caller
+// enables both RMS passes and leaves tap copying to the ordinary loop.
+[[max_total_threads_per_threadgroup(256)]]
+kernel void mg_post_norm_preload_m8(
+    device const float4* partial      [[buffer(0)]],
+    device const bfloat4* sub_out     [[buffer(1)]],
+    device const bfloat4* post_w      [[buffer(2)]],
+    device bfloat4* residual          [[buffer(3)]],
+    device const bfloat4* next_w      [[buffer(4)]],
+    device bfloat4* next_norm_out     [[buffer(5)]],
+    device bfloat4* tap_out           [[buffer(6)]],
+    constant MgSplitKPostNormParams& p [[buffer(7)]],
+    uint tgid                         [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]],
+    uint sg_id                        [[simdgroup_index_in_threadgroup]],
+    uint lane                         [[thread_index_in_simdgroup]])
+{
+    if (tgid >= 8u) return;
+    constexpr bool preload = true;
+    const uint base = tgid * 1664u;
+    bfloat4 reg_v[7], reg_r[7], reg_w[7];
+    float ss1 = 0.0f;
+    #pragma unroll
+    for (uint k = 0u; k < 7u; ++k) {
+        const uint i = tid + k * 256u;
+        if (i < 1664u) {
+            bfloat4 sb = sub_out[base+i];
+            reg_v[k] = sb;
+            float4 sf = float4(sb);
+            ss1 += dot(sf, sf);
+            if (preload) {
+                reg_r[k] = residual[base+i];
+                reg_w[k] = post_w[i];
+            }
+        }
+    }
+    threadgroup float smem1[32];
+    threadgroup float smem2[32];
+    float total_ss1 = mg_tg_sum_1bar_noreuse(ss1, smem1, sg_id, lane, 8u);
+    float inv_rms1 = rsqrt(total_ss1 / float(p.D) + p.post_eps);
+    float ss2 = 0.0f;
+    #pragma unroll
+    for (uint k = 0u; k < 7u; ++k) {
+        const uint i = tid + k * 256u;
+        if (i < 1664u) {
+            float4 sv = float4(reg_v[k]);
+            float4 pw = (preload ? float4(reg_w[k]) : float4(post_w[i])) + 1.0f;
+            float4 rv = (preload ? float4(reg_r[k]) : float4(residual[base+i]));
+            bfloat4 updated = bfloat4(rv + sv * inv_rms1 * pw);
+            residual[base+i] = updated;
+            if (p.has_tap != 0u) tap_out[base+i] = updated;
+            reg_v[k] = updated;
+            if (p.do_pre_norm != 0u) {
+                float4 uf = float4(updated);
+                ss2 += dot(uf, uf);
+            }
+        }
+    }
+    if (p.do_pre_norm == 0u) return;
+    float total_ss2 = mg_tg_sum_1bar_noreuse(ss2, smem2, sg_id, lane, 8u);
+    float inv_rms2 = rsqrt(total_ss2 / float(p.D) + p.next_eps);
+    float bias = (p.next_centered != 0u) ? 1.0f : 0.0f;
+    #pragma unroll
+    for (uint k = 0u; k < 7u; ++k) {
+        const uint i = tid + k * 256u;
+        if (i < 1664u) {
+            float4 uf = float4(reg_v[k]);
+            float4 nw = float4(next_w[i]) + bias;
+            next_norm_out[base+i] = bfloat4(uf * inv_rms2 * nw);
+        }
+    }
+}
+
+// Eight-row target verification. Each SIMD group owns eight adjacent columns.
+// Tile and split boundaries are fixed, including the original FP32 partial order.
+template<uint K, uint Splits>
+MG_INL void mg_int4_project_m8(
+    device const bfloat* x, device const uchar* packed, device const uchar* scales,
+    device float* dst, threadgroup bfloat* scratch,
+    uint n, uint n0, uint part, uint tid, uint sg)
+{
+    const uint begin = part * (K / Splits);
+    const uint end = begin + K / Splits;
+    const uint row = n0 + (tid >> 2u);
+    const uint col = (tid & 3u) * 16u;
+    const uint out = n0 + sg * 8u;
+    const uint xr = tid >> 4u, xc = (tid & 15u) * 4u;
+    device const half2* so = reinterpret_cast<device const half2*>(scales);
+    simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float bias = 0.0f, sc24 = 0.0f;
+    // Each SIMD group rewrites only its own W rows. X alternates between
+    // two planes. The group-wide barrier of step k+1 completes all reads of
+    // X[k] before any group can overwrite that plane in step k+2.
+    for (uint k = begin; k < end; k += 64u) {
+        // A split can begin within a group of 256 quantized inputs.
+        if (k == begin || (k & 255u) == 0u) {
+            float2 v = float2(so[row * (K >> 8u) + (k >> 8u)]);
+            bias = v.y * v.x;
+            sc24 = v.x * 16777216.0f;
+        }
+        const uint plane = (k >> 6u) & 1u;
+        threadgroup bfloat* xt = scratch + plane * 8u * 72u;
+        threadgroup bfloat* wt = scratch + 16u * 72u;
+        auto dw = reinterpret_cast<threadgroup bfloat4*>(wt + (tid >> 2u) * 72u + col);
+        *reinterpret_cast<threadgroup bfloat4*>(xt + xr * 72u + xc) =
+            *reinterpret_cast<device const bfloat4*>(x + xr * K + k + xc);
+        uint2 w = reinterpret_cast<device const uint2*>(packed)[row * (K / 16u) + (k + col) / 16u];
+        float4 f0, f1, f2, f3;
+        mg_unpack16_int4_subnorm_fma(w.x, w.y, sc24, bias, f0, f1, f2, f3);
+        dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint j = 0; j < 64u; j += 8u) {
+            simdgroup_matrix<bfloat, 8, 8> a, b;
+            simdgroup_load(a, xt + j, 72u);
+            simdgroup_load(b, wt + sg * 8u * 72u + j, 72u, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc, a, b, acc);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    simdgroup_store(acc, dst + out, n);
+}
+
+template<uint K, uint Splits>
+MG_INL void mg_int4_linear_m8(
+    device const bfloat* x, device const uchar* w, device const uchar* sc, device float* dst,
+    constant MgSg8LinearParams& p, uint3 id, uint tid, uint sg, threadgroup bfloat* scratch)
+{
+    mg_int4_project_m8<K, Splits>(x, w, sc, dst + id.z * p.split_stride,
+                                     scratch, 6656u, id.x * 32u, id.z, tid, sg);
+}
+
+kernel void mg_int4_down_m8(
+    device const bfloat* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const uchar* sc [[buffer(2)]], device float* dst [[buffer(4)]],
+    constant MgSg8LinearParams& p [[buffer(5)]], uint3 id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint tid = sg * 32u + lane;
+    threadgroup bfloat4 storage[48 * 72 / 4];
+    threadgroup bfloat* scratch = reinterpret_cast<threadgroup bfloat*>(storage);
+    mg_int4_linear_m8<19968u, 8u>(x, w, sc, dst, p, id, tid, sg, scratch);
+}
+
+kernel void mg_int4_o_m8(
+    device const bfloat* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const uchar* sc [[buffer(2)]], device float* dst [[buffer(4)]],
+    constant MgSg8LinearParams& p [[buffer(5)]], uint3 id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint tid = sg * 32u + lane;
+    threadgroup bfloat4 storage[48 * 72 / 4];
+    threadgroup bfloat* scratch = reinterpret_cast<threadgroup bfloat*>(storage);
+    mg_int4_linear_m8<4096u, 4u>(x, w, sc, dst, p, id, tid, sg, scratch);
+}
+
+kernel void mg_int4_qkvg_m8(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* wq [[buffer(1)]], device const uchar* sq [[buffer(2)]],
+    device const uchar* wk [[buffer(3)]], device const uchar* sk [[buffer(4)]],
+    device const uchar* wv [[buffer(5)]], device const uchar* sv [[buffer(6)]],
+    device const uchar* wg [[buffer(7)]], device const uchar* sgates [[buffer(8)]],
+    device float* dst [[buffer(13)]], constant MgSg8QkvgParams& p [[buffer(14)]],
+    uint3 id [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint tid = sg * 32u + lane;
+    threadgroup bfloat4 storage[48 * 72 / 4];
+    threadgroup bfloat* scratch = reinterpret_cast<threadgroup bfloat*>(storage);
+    device const uchar *w, *sc;
+    uint n, tile, base;
+    if (id.x < 128u) {
+        w = wq; sc = sq; n = 4096u; tile = id.x; base = p.off_q;
+    } else if (id.x < 136u) {
+        w = wk; sc = sk; n = 256u; tile = id.x - 128u; base = p.off_k;
+    } else if (id.x < 144u) {
+        w = wv; sc = sv; n = 256u; tile = id.x - 136u; base = p.off_v;
+    } else {
+        w = wg; sc = sgates; n = 4096u; tile = id.x - 144u; base = p.off_g;
+    }
+    mg_int4_project_m8<6656u, 4u>(x, w, sc, dst + base + id.z * 8u * n,
+                                  scratch, n, tile * 32u, id.z, tid, sg);
+}
+#endif
+
+// The same 8 x 32 two-plane tile as the ordinary SG8 Gate/Up. The four
+// SIMD groups share X, and each one owns eight columns of both projections.
+kernel void mg_int4_gate_up_m8(
+    device const bfloat* x [[buffer(0)]],
+    device const uchar* wg [[buffer(1)]], device const uchar* sgates [[buffer(2)]],
+    device const uchar* wu [[buffer(3)]], device const uchar* su [[buffer(4)]],
+    device bfloat* y [[buffer(5)]], constant MgNvfp4GateUpParams& p [[buffer(6)]],
+    uint3 id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    constexpr uint K = 6656u, N = 19968u, Pitch = 68u, Plane = 8u * Pitch;
+    if (p.M != 8u || p.K != K || p.inter != N || id.x >= N / 32u || id.y || id.z) return;
+    threadgroup bfloat4 storage[9u * Plane / 4u];
+    threadgroup bfloat* sx = reinterpret_cast<threadgroup bfloat*>(storage);
+    threadgroup bfloat* g = sx + (1u + sg) * Plane;
+    threadgroup bfloat* u = g + 4u * Plane;
+    const uint tid = sg * 32u + lane, xr = tid >> 4u, xc = (tid & 15u) * 4u;
+    const uint first = id.x * 32u + sg * 8u, wr = lane >> 2u;
+    const uint row = first + wr, seg = lane & 3u;
+    auto dg = reinterpret_cast<threadgroup bfloat4*>(g + wr * Pitch + seg * 16u);
+    auto du = reinterpret_cast<threadgroup bfloat4*>(u + wr * Pitch + seg * 16u);
+    auto pg = reinterpret_cast<device const uint2*>(wg) + row * (K / 16u) + seg;
+    auto pu = reinterpret_cast<device const uint2*>(wu) + row * (K / 16u) + seg;
+    auto meta_g = reinterpret_cast<device const half2*>(sgates) + row * (K / 256u);
+    auto meta_u = reinterpret_cast<device const half2*>(su) + row * (K / 256u);
+    auto ag = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    auto au = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    float sg24 = 0.0f, bg = 0.0f, su24 = 0.0f, bu = 0.0f;
+    for (uint k = 0; k < K; k += 64u) {
+        if ((k & 255u) == 0u) {
+            float2 a = float2(meta_g[k >> 8u]), b = float2(meta_u[k >> 8u]);
+            bg = a.y * a.x; sg24 = a.x * 16777216.0f;
+            bu = b.y * b.x; su24 = b.x * 16777216.0f;
+        }
+        *reinterpret_cast<threadgroup bfloat4*>(sx + xr * Pitch + xc) =
+            *reinterpret_cast<device const bfloat4*>(x + xr * K + k + xc);
+        const uint2 gv = pg[k >> 4u], uv = pu[k >> 4u];
+        float4 f0, f1, f2, f3;
+        mg_unpack16_int4_subnorm_fma(gv.x, gv.y, sg24, bg, f0, f1, f2, f3);
+        dg[0] = bfloat4(f0); dg[1] = bfloat4(f1); dg[2] = bfloat4(f2); dg[3] = bfloat4(f3);
+        mg_unpack16_int4_subnorm_fma(uv.x, uv.y, su24, bu, f0, f1, f2, f3);
+        du[0] = bfloat4(f0); du[1] = bfloat4(f1); du[2] = bfloat4(f2); du[3] = bfloat4(f3);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint j = 0; j < 64u; j += 8u) {
+            simdgroup_matrix<bfloat, 8, 8> a, b, c;
+            simdgroup_load(a, sx + j, Pitch);
+            simdgroup_load(b, g + j, Pitch, ulong2(0), true);
+            simdgroup_multiply_accumulate(ag, a, b, ag);
+            simdgroup_load(c, u + j, Pitch, ulong2(0), true);
+            simdgroup_multiply_accumulate(au, a, c, au);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // The last barrier ends all weight loads. Reuse this group's own
+    // storage for two FP32 tiles and round only after applying SwiGLU.
+    threadgroup float* fg = reinterpret_cast<threadgroup float*>(g);
+    threadgroup float* fu = reinterpret_cast<threadgroup float*>(u);
+    simdgroup_store(ag, fg, 8u);
+    simdgroup_store(au, fu, 8u);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint i = 0; i < 2u; ++i) {
+        const uint pos = lane + 32u * i;
+        const float gate = fg[pos], up = fu[pos];
+        y[(pos >> 3u) * N + first + (pos & 7u)] = bfloat((gate / (1.0f + exp(-gate))) * up);
+    }
+}
+#endif
