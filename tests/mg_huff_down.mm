@@ -2,6 +2,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "mg_huff_input.hpp"
+#include "mg_bitsplit.hpp"
+#include "mg_bitsplit_lut.hpp"
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -21,7 +23,10 @@ struct Variant {
     char kind; // A raw, B indexed, C expand, D fused.
     unsigned unit = 64, bits = 10;
     bool tg = false, local = false;
+    // D5 uses a route index in place of the Huffman lookahead width.
+    unsigned route = 0;
     std::string label() const {
+        if (route) return "D5-" + std::to_string(route);
         if (kind == 'A') return "A";
         const std::string loc = tg ? "-tg" : "-direct";
         if (kind == 'B') return "B" + loc;
@@ -33,7 +38,12 @@ struct Variant {
     }
 };
 
-std::vector<Variant> variants() {
+std::vector<Variant> variants(bool d5) {
+    if (d5) {
+        std::vector<Variant> v{{'A'}};
+        for (unsigned r = 1; r <= 8; ++r) v.push_back({'D',64,10,false,false,r});
+        return v;
+    }
     std::vector<Variant> v{{'A'}, {'B'}, {'B',64,10,true}};
     for (unsigned unit : {64u,256u})
         for (unsigned bits : {8u,10u,7u})
@@ -56,14 +66,18 @@ struct Device {
     Library raw, lab;
     std::map<std::string, Pipeline> pipelines;
     std::map<unsigned, Buffer> tables;
-    Device(const char* app, const char* test) {
+    bool d5;
+    Device(const char* app, const char* test, bool bitsplit) : d5(bitsplit) {
         gpu = MTLCreateSystemDefaultDevice();
         check(gpu && [gpu.name isEqualToString:@"Apple M3 Ultra"], "unsupported GPU, use production raw");
         queue = [gpu newCommandQueue];
         check(queue != nil, "cannot create command queue");
         raw = load(app);
         lab = load(test);
-        for (unsigned bits : {7u,8u,10u}) {
+        if (d5) {
+            tables[0] = copy(mg_bitsplit::packed_lut());
+            tables[1] = copy(mg_bitsplit::direct_lut());
+        } else for (unsigned bits : {7u,8u,10u}) {
             auto data = mg_huff::lut(bits);
             tables[bits] = copy(data);
         }
@@ -95,14 +109,17 @@ struct Device {
         if (it != pipelines.end()) return it->second;
         auto lib = v.kind == 'A' && !dump ? raw : lab;
         NSString* name = v.kind == 'A' ? (dump ? @"mg_huff_raw_fp32" : @"mg_nvfp4_gemv_t1") :
-                         v.kind == 'C' ? @"mg_huff_expand" : @"mg_huff_t1";
+                         v.route ? @"mg_bitsplit_down" : v.kind == 'C' ? @"mg_huff_expand" : @"mg_huff_t1";
         auto proto = [lib newFunctionWithName:name];
         check(proto != nil, "missing function " + key);
         MTLFunctionConstantValues* cv = [MTLFunctionConstantValues new];
+        bool hasRoute = false, hasAudit = false;
         for (MTLFunctionConstant* c in proto.functionConstantsDictionary.allValues) {
             unsigned index = unsigned(c.index);
+            hasRoute |= index == 24 && c.type == MTLDataTypeUInt;
+            hasAudit |= index == 29 && c.type == MTLDataTypeBool;
             if (c.type == MTLDataTypeUInt) {
-                unsigned n = index == 24 ? v.bits : index == 28 ? v.unit : 0u;
+                unsigned n = index == 24 ? (v.route ? v.route : v.bits) : index == 28 ? v.unit : 0u;
                 [cv setConstantValue:&n type:c.type atIndex:index];
             } else {
                 check(c.type == MTLDataTypeBool, "unexpected function constant");
@@ -113,6 +130,7 @@ struct Device {
             }
         }
         NSError* err = nil;
+        check(!v.route || (hasRoute && hasAudit), "missing D5 specialization " + key);
         auto fn = [lib newFunctionWithName:name constantValues:cv error:&err];
         metal_check(fn != nil, err, key.c_str());
         auto pso = [gpu newComputePipelineStateWithFunction:fn error:&err];
@@ -122,6 +140,7 @@ struct Device {
               gpu.maxThreadgroupMemoryLength >= bytes, "unsupported PSO, use production raw");
         std::cout << "{\"type\":\"pipeline\",\"variant\":\"" << key << "\",\"pso\":\""
                   << name.UTF8String << "\",\"width\":" << pso.threadExecutionWidth
+                  << (v.route ? ",\"route\":" + std::to_string(v.route) : "")
                   << ",\"tg_bytes\":" << bytes << ",\"max_threads\":" << pso.maxTotalThreadsPerThreadgroup << "}\n";
         pipelines.emplace(key,pso);
         return pso;
@@ -192,6 +211,42 @@ struct Data {
         w = dev.copy(input.w);
         so = dev.copy(input.so);
         y = dev.alloc(input.n * 2);
+        if (dev.d5) {
+            auto p = mg_bitsplit::encode(input.w.data(), input.w.size(), input.n, input.k);
+            unsigned shortTiles = 0, peak = 0;
+            for (unsigned t = 0; t < p.tiles; ++t) {
+                const auto entry = p.bytes.data() + t * 8u;
+                if (mg_bitsplit::detail::load(entry + 4) & (1u << 16)) continue;
+                const auto start = p.bytes.data() + mg_bitsplit::detail::load(entry);
+                unsigned tilePeak = 0;
+                for (unsigned j = 0; j < 32; ++j) {
+                    auto q = start + 4u * j;
+                    using mg_bitsplit::detail::load;
+                    unsigned count = std::popcount(load(q) & load(q+128) & load(q+256));
+                    tilePeak = std::max(tilePeak, count);
+                }
+                peak = std::max(peak, tilePeak);
+                shortTiles += tilePeak <= 10;
+            }
+            // The payload has been verified against every source word. Vary
+            // the contents of the readable tail between check and timing.
+            auto digest = sha(p.bytes.data(),p.logical_size());
+            if (audit) std::fill(p.bytes.begin()+p.logical_size(),p.bytes.end(),0xa5);
+            packed[0] = dev.copy(p.bytes);
+            if (audit) {
+                out = dev.alloc(w.length);
+                counts = dev.alloc(shape.n * 4u);
+            }
+            std::cout << "{\"type\":\"input\",\"layer\":" << l << ",\"n\":" << shape.n
+                      << ",\"k\":" << shape.k << ",\"x_sha256\":\"" << sha(act.data(),act.size()*2)
+                      << "\",\"raw\":" << w.length << ",\"scale_offset\":" << so.length
+                      << ",\"d5\":" << packed[0].length << ",\"tiles\":" << p.tiles
+                      << ",\"raw_tiles\":" << p.raw << ",\"short\":" << shortTiles
+                      << ",\"wide\":" << p.tiles - p.raw - shortTiles << ",\"max_b\":" << peak
+                      << ",\"input_sha256\":\"" << sha(input.w) << "\",\"affine_sha256\":\"" << input.scale_hash()
+                      << "\",\"payload_sha256\":\"" << digest << "\"}\n";
+            return;
+        }
         indexed = dev.copy(input.indexed_raw());
         for (unsigned unit : {64u,256u}) {
             auto p = cache.empty() ? mg_huff::encode(input.w.data(),input.w.size(),input.n,input.k,unit)
@@ -321,7 +376,7 @@ void run(Device& dev, Layers& inputs, const Variant& v, unsigned repeat,
          const std::string& pair, bool dump = false) {
     @autoreleasepool {
         const auto pipeline = dev.get(v,dump);
-        const auto table = dev.tables.at(v.bits);
+        const auto table = dev.tables.at(dev.d5 ? unsigned(v.route >= 6) : v.bits);
         for (auto& d : inputs) d.poison(v,dump);
         const auto start = Clock::now();
         auto cb = [dev.queue commandBuffer];
@@ -364,7 +419,7 @@ void synthetic(Device& dev) {
     std::mt19937 gen(1760);
     unsigned count = 0;
     for (unsigned k : {512u,4096u,6656u,19968u}) {
-        for (unsigned pat = 0; pat < 19; ++pat) @autoreleasepool {
+        for (unsigned pat = 0; pat < (dev.d5 ? 27u : 19u); ++pat) @autoreleasepool {
             Input in(2,k);
             for (size_t i = 0; i < in.w.size(); ++i) {
                 if (pat < 16) in.w[i] = uint8_t(pat * 17u);
@@ -374,16 +429,49 @@ void synthetic(Device& dev) {
                     in.w[i] = uint8_t(16u * high + 5u + gen() % 6u);
                 }
             }
+            if (pat >= 19) {
+                for (size_t i = 0; i < in.w.size(); ++i) {
+                    size_t group = i % 128, tile = (i % (k / 2)) / 256;
+                    switch (pat) {
+                    case 19: in.w[i] = 0x5b; break;
+                    case 20: in.w[i] = 0x2e; break;
+                    case 21: in.w[i] = group < 16 ? 0x2e : 0x88; break;
+                    case 22: in.w[i] = group < 42 ? 0x1f : 0x88; break;
+                    case 23: in.w[i] = group < 43 ? 0x1f : 0x88; break;
+                    case 24: in.w[i] = tile % 2 ? 0x08 : 0x1f; break;
+                    case 25: in.w[i] = i % 2 ? 0x38 : 0xc8; break;
+                    case 26: in.w[i] = i % 4 ? 0x8b : 0xe2; break;
+                    }
+                }
+            }
             for (auto& a : in.so) a = (0xc800u << 16) | (0x3100u + (gen() & 511u));
             Layers inputs;
             inputs.emplace_back(dev,in,count,"",1760u+count,true);
-            for (const auto& v : variants()) {
+            for (const auto& v : variants(dev.d5)) {
                 if (v.kind != 'C') run(dev,inputs,v,1,"synth");
                 run(dev,inputs,v,1,"synth",true);
                 if (v.kind == 'C') run(dev,inputs,v,1,"checksum");
             }
             ++count;
         }
+    }
+    if (!dev.d5) return;
+    // Ten B symbols consume 30 bits. Eleven require a second source word.
+    for (unsigned n : {10u,11u}) @autoreleasepool {
+        Input in(2,512);
+        for (size_t i = 0; i < in.w.size(); ++i) {
+            const auto j = i % 128;
+            in.w[i] = n == 10 ? (j % 16 < 5 ? 0x2e : 0x88) :
+                       j < 5 ? 0x2e : j == 5 ? 0x28 : 0x88;
+        }
+        for (auto& a : in.so) a = (0xc800u << 16) | 0x3141u;
+        Layers inputs;
+        inputs.emplace_back(dev,in,count,"",1760u+count,true);
+        for (const auto& v : variants(true)) {
+            run(dev,inputs,v,1,"synth");
+            run(dev,inputs,v,1,"synth",true);
+        }
+        ++count;
     }
 }
 
@@ -401,7 +489,7 @@ void real(Device& dev, char** args, bool audit) {
         inputs.emplace_back(dev,Input::load(model,i),i,args[1],1760u+i,audit);
     }
     std::cout << "{\"type\":\"load\",\"layers\":" << inputs.size() << ",\"restore_us\":" << us(start) << "}\n";
-    auto list = variants();
+    auto list = variants(dev.d5);
     if (audit) {
         for (const auto& v : list) {
             if (v.kind != 'C') run(dev,inputs,v,1,"check");
@@ -425,7 +513,7 @@ void real(Device& dev, char** args, bool audit) {
     for (int phase = -2; phase <= 0; ++phase) {
         std::shuffle(list.begin(),list.end(),rng);
         for (const auto& v : list) {
-            unsigned parity = unsigned(pair + (phase+2) + v.bits + v.tg + v.local + v.kind) & 1u;
+            unsigned parity = unsigned(pair + (phase+2) + (v.route ? v.route : v.bits) + v.tg + v.local + v.kind) & 1u;
             std::string id = (phase < 0 ? "warm" + std::to_string(-phase) : "sample") + (":" + v.label());
             for (auto z : {parity,1u-parity}) run(dev,inputs,z ? v : base,repeat,id);
         }
@@ -441,10 +529,12 @@ int main(int argc,char** argv) {
     try {
         @autoreleasepool {
             std::cout << std::setprecision(12) << std::unitbuf;
+            bool d5 = argc > 1 && std::string(argv[1]) == "--d5";
+            if (d5) { ++argv; --argc; }
             check(argc == 4 || argc == 8,
-                  "usage: mg_huff_down APP.metallib LAB.metallib synth | check|time MODEL CACHE 25|three|all PAIR");
+                  "usage: mg_huff_down [--d5] APP.metallib LAB.metallib synth | check|time MODEL CACHE 25|three|all PAIR");
             const std::string mode = argv[3];
-            Device dev(argv[1],argv[2]);
+            Device dev(argv[1],argv[2],d5);
             if (mode == "synth" && argc == 4) synthetic(dev);
             else if ((mode == "check" || mode == "time") && argc == 8) real(dev,argv+4,mode=="check");
             else throw std::runtime_error("invalid mode or arguments");

@@ -6,6 +6,7 @@
     python3 tools/mg_bandwidth_bench.py check --model MODEL --layers 25 --out /tmp/down-check
     python3 tools/mg_bandwidth_bench.py time --model MODEL --layers three --pairs 10 --out /tmp/down-time
 
+Use --codec d5 for the eight BitSplit variants in place of the Huffman sweep.
 Each real run includes synth. Time also runs the full real-weight check first.
 One fresh process contributes one measured pair for every variant. Raw JSONL,
 commands, input hashes and bootstrap estimates go to a new private directory outside
@@ -14,7 +15,7 @@ to a private persistent directory. Never publish that directory.
 
 Read report.json and the per-process logs together. The GPU and host clock
 figures are microseconds per dispatch, including amortized command overhead
-for the wall clock. Each process measures all 34 comparisons to fresh raw A
+for the wall clock. Each process measures all comparisons to fresh raw A
 controls after two warm pairs. No outliers are removed. raw_over_variant
 contains the paired geometric speedup and two-sided 95% interval. The separate
 one-sided upper bound on D/A time must be below one on both clocks on a
@@ -72,6 +73,8 @@ def variants():
 
 
 SPECS = dict(variants())
+D5 = {"A": SPECS["A"], **{f"D5-{r}": (64, r, False, False) for r in range(1, 9)}}
+D5_SYNTH = [k for k in (512, 4096, 6656, 19968) for _ in range(27)] + [512, 512]
 LAYERS = tuple(SPECS)
 
 
@@ -129,7 +132,9 @@ def check(row, **expected):
 class Trace:
     """Consume the exact producer protocol, including every warmup and audit."""
 
-    def __init__(self, data):
+    def __init__(self, data, d5=False):
+        self.d5 = d5
+        self.specs = D5 if d5 else SPECS
         self.stream = collections.deque(data)
         self.device = d = self.take(
             "device", name="Apple M3 Ultra", tg_threads=128, m=1, fc1=True, fc2=True, fc3=True, fc6=True
@@ -150,6 +155,19 @@ class Trace:
     def input(self, layer, n, k):
         size = n * k // 2
         tiles = size // 512
+        if self.d5:
+            i = self.take("input", layer=layer, n=n, k=k, raw=size, scale_offset=n * k // 64, tiles=tiles)
+            for field in ("x_sha256", "input_sha256", "affine_sha256", "payload_sha256"):
+                require(digest(i[field]), f"invalid {field}")
+            length, raw, short, wide, peak = (i[k] for k in ("d5", "raw_tiles", "short", "wide", "max_b"))
+            require(all(map(natural, (length, raw, short, wide, peak))), "invalid D5 coverage")
+            require(raw + short + wide == tiles and peak <= 32 and (peak > 10) == bool(wide), "D5 lanes")
+            require(raw != tiles or peak == 0, "D5 peak in raw tile")
+            # 8-byte directory entries, 16-byte alignment and one final 16-byte guard.
+            headers = ((tiles + 1) // 2 + 1) * 16
+            lower = headers + 512 * raw + 384 * short + 400 * wide
+            require(length % 16 == 0 and lower <= length <= headers + size, "D5 length")
+            return i
         base = (12 * tiles + 15) // 16 * 16
         i = self.take("input", layer=layer, n=n, k=k, raw=size, scale_offset=n * k // 64, indexed=base + size)
         require(digest(i["x_sha256"]), "invalid activation digest")
@@ -169,15 +187,17 @@ class Trace:
             "A": "mg_huff_raw_fp32" if audit else "mg_nvfp4_gemv_t1",
             "B": "mg_huff_t1",
             "C": "mg_huff_expand",
-            "D": "mg_huff_t1",
+            "D": "mg_bitsplit_down" if self.d5 else "mg_huff_t1",
         }[v[0]]
-        unit, bits, tg, local = SPECS[v]
+        unit, bits, tg, local = self.specs[v]
         scratch = (64 * unit if tg else 0) + ((1 << bits) * (1 if bits == 7 else 2) if local else 0)
         p = self.take("pipeline", variant=key, pso=kernel, width=32, tg_bytes=scratch)
         require(
             natural(p["max_threads"]) and p["max_threads"] >= 128 and scratch <= self.device["tg_max"],
             f"unsupported pipeline {key}",
         )
+        if self.d5 and v != "A":
+            check(p, route=bits)
         self.psos[key] = p
 
     def dispatch(self, v, pair, count, repeat=1, audit=False, synth=False):
@@ -248,7 +268,7 @@ def check_image(r, v, inp, synth):
 def audited(t, inputs, synth):
     pair = "synth" if synth else "check"
     counts, checksums, raw = {}, {}, {}
-    for v, (unit, bits, _, _) in SPECS.items():
+    for v, (unit, bits, _, _) in t.specs.items():
         expand = v.startswith("C")
         if not expand:
             t.pipeline(v, False)
@@ -277,26 +297,42 @@ def audited(t, inputs, synth):
                 require(guard == 0, "constant-pattern checksum mismatch")
             else:
                 require(guard > 0, "empty expansion checksum")
+    if t.d5:
+        return counts, checksums
     # Both widths sum the same words, but wrap in different 32-lane groups.
     require((checksums["64"] - checksums["256"]) % (1 << 32) == 0, "width checksum mismatch")
     return counts, checksums
 
 
-def synthetic(data):
-    t = Trace(data)
+def synthetic(data, d5=False):
+    t = Trace(data, d5)
     activations = set()
-    for layer, k in enumerate(SYNTH):
+    cases = D5_SYNTH if d5 else SYNTH
+    for layer, k in enumerate(cases):
         inp = t.input(layer, 2, k)
+        if d5:
+            pat = layer % 27
+            if layer >= 108:
+                check(inp, max_b=layer - 98, raw_tiles=0, short=int(layer == 108), wide=int(layer == 109))
+            elif pat < 16 or pat == 19:
+                check(inp, short=k // 512, max_b=0)
+            elif pat in (20, 23):
+                check(inp, raw_tiles=k // 512)
+            elif pat in (21, 22):
+                check(inp, max_b=32, wide=k // 512)
+            elif pat == 24:
+                tiles = k // 512
+                check(inp, raw_tiles=(tiles + 1) // 2, short=tiles // 2, wide=0, max_b=0)
         activations.add(inp["x_sha256"])
         audited(t, {layer: inp}, True)
     t.done("synth")
-    require(len(activations) == len(SYNTH), "duplicate synthetic input")
-    return {"inputs": len(SYNTH), "pipelines": len(t.psos), "device": t.device}
+    require(len(activations) == len(cases), "duplicate synthetic input")
+    return {"inputs": len(cases), "pipelines": len(t.psos), "device": t.device}
 
 
-def real(data, layers):
+def real(data, layers, d5=False):
     require(layers in SETS.values(), "unsupported rotation")
-    t = Trace(data)
+    t = Trace(data, d5)
     inputs = {i: t.input(i, 6656, 19968) for i in layers}
     require(len(set(r["x_sha256"] for r in inputs.values())) == len(layers), "repeated activation")
     load = t.take("load", layers=len(layers))["restore_us"]
@@ -304,8 +340,8 @@ def real(data, layers):
     return t, inputs, load
 
 
-def evidence(data, layers):
-    t, inputs, load = real(data, layers)
+def evidence(data, layers, d5=False):
+    t, inputs, load = real(data, layers, d5)
     counts, checksums = audited(t, inputs, False)
     oracle = {}
     for layer in layers:
@@ -322,23 +358,23 @@ def evidence(data, layers):
         "oracle": oracle,
         "steps": counts,
         "restore_us": load,
-        "pipelines": {v: t.psos[v] for v in LAYERS},
-        "audit_pipelines": {v: t.psos[v + "-audit"] for v in LAYERS},
+        "pipelines": {v: t.psos[v] for v in t.specs},
+        "audit_pipelines": {v: t.psos[v + "-audit"] for v in t.specs},
         "checksums": checksums,
     }
 
 
 def order(v, pair, phase):
-    _, bits, tg, local = SPECS[v]
+    _, bits, tg, local = (D5 if v in D5 else SPECS)[v]
     reverse = (pair + phase + bits + tg + local + ord(v[0])) % 2
     return (v, "A") if reverse else ("A", v)
 
 
-def measurements(data, ref, layers, pair):
+def measurements(data, ref, layers, pair, d5=False):
     """Exactly two warm pairs and one sample per comparison, in a fresh process."""
     require(natural(pair), "bad process index")
-    t, inputs, load = real(data, layers)
-    for v in LAYERS:
+    t, inputs, load = real(data, layers, d5)
+    for v in t.specs:
         t.pipeline(v, False)
     require(
         inputs == ref["inputs"] and t.psos == ref["pipelines"] and t.device == ref["device"],
@@ -348,7 +384,7 @@ def measurements(data, ref, layers, pair):
     t.dispatch("A", "init", len(layers))
     pairs = {}
     for phase, prefix in enumerate(("warm2", "warm1", "sample")):
-        todo = set(LAYERS[1:])
+        todo = set(t.specs) - {"A"}
         while todo:
             require(t.stream and type(t.stream[0]) is dict, "missing pair")
             label = t.stream[0].get("pair")
@@ -392,10 +428,11 @@ def p95(values):
     return sorted(values)[math.ceil(0.95 * len(values)) - 1]
 
 
-def summarize(pairs):
+def summarize(pairs, d5=False):
     """Each process contributes exactly one paired sample per variant."""
     n = len(pairs)
-    require(n and all(set(p) == set(LAYERS[1:]) for p in pairs), "missing process or variant")
+    candidates = tuple(D5)[1:] if d5 else LAYERS[1:]
+    require(n and all(set(p) == set(candidates) for p in pairs), "missing process or variant")
     shapes = {
         (t[side]["repeat"], t[side]["dispatches"])
         for p in pairs
@@ -406,7 +443,7 @@ def summarize(pairs):
     repeat, dispatches = shapes.pop()
     rotating = dispatches > repeat
     out = {}
-    for v in LAYERS[1:]:
+    for v in candidates:
         trials = [p[v] for p in pairs]
         require(
             all(t["pair"] == i and t["first"] == order(v, i, 2)[0] for i, t in enumerate(trials)),
@@ -601,6 +638,9 @@ def sources():
             "oracle.inc",
         )
     ]
+    paths += [TESTS / name for name in (
+        "mg_bitsplit.hpp", "mg_bitsplit_lut.hpp", "mg_bitsplit_down.metal", "mg_bitsplit_down.metallib"
+    )]
     return {str(p.relative_to(ROOT)): sha(p) for p in paths}
 
 
@@ -695,6 +735,7 @@ def options(argv):
     modes = parser.add_subparsers(dest="mode", required=True)
     for name in ("synth", "check", "time"):
         p = modes.add_parser(name)
+        p.add_argument("--codec", choices=("huffman", "d5"), default="huffman")
         p.add_argument("--out", required=True, type=Path, help="new private directory outside the repository")
         if name != "synth":
             p.add_argument("--model", type=Path, required=True, help="local INT4 safetensors directory")
@@ -707,6 +748,8 @@ def options(argv):
     args = parser.parse_args(argv)
     if args.mode == "time" and not 1 <= args.pairs < (1 << 32):
         parser.error("invalid number of pairs")
+    if args.codec == "d5" and getattr(args, "cache", None):
+        parser.error("D5 verifies original weights in memory, omit --cache")
     return args
 
 
@@ -714,7 +757,12 @@ def exercise(args, out, model, cache, hashes):
     layers = SETS[args.layers] if model else []
     count = getattr(args, "pairs", 0)
     validation = getattr(args, "validation", "off")
-    command = [TESTS / "mg_huff_down", ROOT / "src/metal/kernels.metallib", TESTS / "mg_huff_down.metallib"]
+    d5 = args.codec == "d5"
+    lib = "mg_bitsplit_down.metallib" if d5 else "mg_huff_down.metallib"
+    command = [TESTS / "mg_huff_down"]
+    if d5:
+        command.append("--d5")
+    command.extend([ROOT / "src/metal/kernels.metallib", TESTS / lib])
     files = [ROOT / p for p in hashes]
 
     def stamp():
@@ -725,6 +773,7 @@ def exercise(args, out, model, cache, hashes):
         out / "manifest.json",
         dict(
             mode=args.mode,
+            codec=args.codec,
             layers=layers,
             seed=1760,
             validation=validation,
@@ -745,6 +794,7 @@ def exercise(args, out, model, cache, hashes):
 
     result = dict(
         mode=args.mode,
+        codec=args.codec,
         correctness_passed=True,
         coverage_passed=True,
         quality_passed=None,
@@ -752,29 +802,32 @@ def exercise(args, out, model, cache, hashes):
         promotion_eligible=False,
         scope="Metal M=1 INT4 Down microbenchmark only. No model or HTTP measurements.",
     )
-    result["synth"] = synthetic(run("synth", command + ["synth"]))
+    result["synth"] = synthetic(run("synth", command + ["synth"]), d5)
     if model:
-        records, frozen = prepare(model, cache, layers, run)
-        save(out / "weights.json", records)
+        records, frozen = ([], {}) if d5 else prepare(model, cache, layers, run)
 
         def real_run(mode, pair):
             require(all(private(path, False) == s for path, s in frozen.items()), "cache changed")
             label = f"time-{pair:03d}" if mode == "time" else "check"
-            return run(label, command + [mode, model, cache, args.layers, pair])
+            return run(label, command + [mode, model, "-" if d5 else cache, args.layers, pair])
 
-        ref = evidence(real_run("check", 0), layers)
-        bind(records, ref, layers)
+        ref = evidence(real_run("check", 0), layers, d5)
+        if d5:
+            records = list(ref["inputs"].values())
+        else:
+            bind(records, ref, layers)
+        save(out / "weights.json", records)
         require(ref["device"] == result["synth"]["device"], "device changed")
         result["check"] = ref
         if count:
             samples, restores = [], []
             for i in range(count):
-                pairs, restore = measurements(real_run("time", i), ref, layers, i)
+                pairs, restore = measurements(real_run("time", i), ref, layers, i, d5)
                 samples.append(pairs)
                 restores.append(restore)
             result.update(
                 restore_us=restores,
-                variants=summarize(samples),
+                variants=summarize(samples, d5),
                 bootstrap_draws=DRAWS,
                 ratio="raw/candidate. Geometric mean and two-sided paired 95% interval.",
                 p95="candidate p95 / raw p95. Nearest rank over process batch averages.",
@@ -799,7 +852,7 @@ def main(argv=None):
             out.mkdir(mode=0o700, parents=True)
             try:
                 cache = keep
-                if model and cache is None:
+                if model and cache is None and args.codec != "d5":
                     cache = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=out, prefix="weights-")))
                 if cache:
                     cache.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -30,7 +30,7 @@ def device():
     )
 
 
-def inputs(layer, n, k):
+def inputs(layer, n, k, d5=False):
     size = n * k // 2
     tiles = size // 512
     base = (12 * tiles + 15) // 16 * 16
@@ -44,6 +44,20 @@ def inputs(layer, n, k):
         x_sha256=digest(f"x{layer}"),
         indexed=base + size,
     )
+    if d5:
+        del row["indexed"]
+        pat = layer % 27 if n == 2 else 17
+        raw = tiles if pat in (16, 20, 23) else (tiles + 1) // 2 if pat == 24 else 0
+        peak = layer - 98 if layer >= 108 else 32 if pat in (21, 22) else 0
+        wide = tiles if peak > 10 else 0
+        return dict(
+            row,
+            input_sha256=digest(f"w{layer}"),
+            affine_sha256=digest(f"s{layer}"),
+            payload_sha256=digest(f"p{layer}"),
+            d5=((tiles + 1) // 2 + 1) * 16 + raw * 512 + (tiles - raw) * 416,
+            raw_tiles=raw, short=tiles - raw - wide, wide=wide, tiles=tiles, max_b=peak,
+        )
     for unit in (64, 256):
         pat = layer % 19 if n == 2 else 17
         stride = 512 if pat == 16 else 464 if pat == 18 and unit == 64 else 400
@@ -52,12 +66,13 @@ def inputs(layer, n, k):
 
 
 def pipeline(v, audit=False):
-    unit, bits, tg, local = b.SPECS[v]
+    d5 = v.startswith("D5-")
+    unit, bits, tg, local = (b.D5 if d5 else b.SPECS)[v]
     kernel = {
         "A": "mg_huff_raw_fp32" if audit else "mg_nvfp4_gemv_t1",
         "B": "mg_huff_t1",
         "C": "mg_huff_expand",
-        "D": "mg_huff_t1",
+        "D": "mg_bitsplit_down" if d5 else "mg_huff_t1",
     }[v[0]]
     scratch = (unit * 64 if tg else 0) + ({7: 128, 8: 512, 10: 2048}[bits] if local else 0)
     return dict(
@@ -67,6 +82,7 @@ def pipeline(v, audit=False):
         width=32,
         tg_bytes=scratch,
         max_threads=1024,
+        **({"route": bits} if d5 else {}),
     )
 
 
@@ -108,8 +124,8 @@ def image(v, row):
     )
 
 
-def audit(data, rows, mode, first=True, constant=False):
-    for v in b.LAYERS:
+def audit(data, rows, mode, first=True, constant=False, d5=False):
+    for v in (b.D5 if d5 else b.LAYERS):
         if not v.startswith("C"):
             if first:
                 data.append(pipeline(v))
@@ -125,21 +141,22 @@ def audit(data, rows, mode, first=True, constant=False):
             data.append(run(v, "checksum", len(rows), constant=constant))
 
 
-def synth():
+def synth(d5=False):
     data = [device()]
-    for i, k in enumerate(b.SYNTH):
-        row = inputs(i, 2, k)
+    for i, k in enumerate(b.D5_SYNTH if d5 else b.SYNTH):
+        row = inputs(i, 2, k, d5)
         data.append(row)
-        audit(data, [row], "synth", first=i == 0, constant=i % 19 < 16)
+        audit(data, [row], "synth", first=i == 0, constant=i % 19 < 16, d5=d5)
     return data + [dict(type="done", mode="synth")]
 
 
-def real(layers, pair=None):
-    rows = [inputs(i, 6656, 19968) for i in layers]
+def real(layers, pair=None, d5=False):
+    variants = tuple(b.D5) if d5 else b.LAYERS
+    rows = [inputs(i, 6656, 19968, d5) for i in layers]
     n = len(rows)
     d = [device(), *rows, dict(type="load", layers=n, restore_us=1000)]
     if pair is None:
-        audit(d, rows, "check")
+        audit(d, rows, "check", d5=d5)
         for i in layers:
             d.append(
                 dict(
@@ -147,11 +164,11 @@ def real(layers, pair=None):
                 )
             )
         return d + [dict(type="done", mode="check")]
-    d.extend(pipeline(v) for v in b.LAYERS)
+    d.extend(pipeline(v) for v in variants)
     d.append(run("A", "init", n))
     repeat = {1: 16, 3: 6, 52: 1}[n]
     for phase, step in enumerate(("warm2", "warm1", "sample")):
-        for v in reversed(b.LAYERS[1:]):
+        for v in reversed(variants[1:]):
             for arm in b.order(v, pair, phase):
                 d.append(run(arm, step + ":" + v, n, repeat))
     d.extend(dict(type="timed_oracle", layer=i, rows=6656, sha256=digest(f"bf16-{i}")) for i in layers)
@@ -161,6 +178,61 @@ def real(layers, pair=None):
 def changed(data, kind, name=None, **updates):
     i = next(i for i, r in enumerate(data) if r["type"] == kind and (name is None or r.get("variant") == name))
     return data[:i] + [dict(data[i], **updates)] + data[i + 1 :]
+
+
+class BitsplitTest(unittest.TestCase):
+    def test_d5_audit_and_cases(self):
+        d = synth(True)
+        self.assertEqual(b.synthetic(d, True)["inputs"], 110)
+        for bad in (
+            changed(d, "input", d5=392),
+            changed(d, "input", short=0),
+            changed(d, "input", max_b=1),
+            changed(d, "input", payload_sha256="0" * 64),
+            changed(d, "pipeline", "D5-3", pso="mg_huff_t1"),
+            changed(d, "pipeline", "D5-2", route=3),
+            changed(d, "pipeline", "D5-6-audit", route=5),
+            [dict(r, short=3, raw_tiles=5) if r.get("layer") == 51 else r for r in d],
+            changed(d, "audit", "D5-4", bit_exact=False),
+            [r for r in d if r.get("variant") != "D5-7"],
+            [dict(r, max_b=12) if r.get("layer") == 109 else r for r in d],
+        ):
+            with self.assertRaises(ValueError):
+                b.synthetic(bad, True)
+
+    @mock.patch.object(b, "DRAWS", 25)
+    def test_d5_time_and_hashes(self):
+        layers = b.SETS["three"]
+        audit_log = real(layers, d5=True)
+        ref = b.evidence(audit_log, layers, True)
+        self.assertEqual(len(ref["audit_pipelines"]), 9)
+        d = real(layers, 0, True)
+        for bad in (
+            changed(d, "input", input_sha256=digest("other")),
+            changed(d, "input", affine_sha256=digest("other")),
+            changed(d, "input", payload_sha256=digest("other")),
+            changed(d, "input", raw_tiles=1),
+            changed(d, "pipeline", "D5-7", width=64),
+            changed(d, "run", "D5-2", waits=2),
+            changed(d, "timed_oracle", sha256=digest("other")),
+            [r for r in d if r.get("pair") != "warm2:D5-6"],
+        ):
+            with self.assertRaises(ValueError):
+                b.measurements(bad, ref, layers, 0, True)
+        trials = [b.measurements(real(layers, i, True), ref, layers, i, True)[0] for i in range(10)]
+        summary = b.summarize(trials, True)
+        self.assertEqual(len(summary), 8)
+        for row in summary.values():
+            self.assertEqual((row["ab"], row["ba"]), (5, 5))
+            self.assertIs(row["progress_to_model"], True)
+        with self.assertRaises(ValueError):
+            b.summarize(trials)
+        with self.assertRaises(ValueError):
+            b.evidence(audit_log, layers)
+
+    def test_no_d5_cache(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            b.options(["check", "--codec", "d5", "--model", "model", "--cache", "cache", "--out", "out"])
 
 
 class TraceTest(unittest.TestCase):

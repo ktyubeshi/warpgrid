@@ -62,6 +62,9 @@ tests/test_mg_tree_metal
 tests/test_mg_tree_walk
 tests/test_mg_absolute_gqa
 tests/test_weight_codec
+tests/test_mg_bitsplit
+tests/mg_bitsplit_down.metallib
+tests/mg_bitsplit_down.metallib.air
 tests/mg_huff_pack
 tests/mg_huff_down
 tests/mg_huff_down.metallib
