@@ -28910,6 +28910,27 @@ int main(int argc, char** argv) {
         }
     });
 
+    run_test("muse_glimmer_three_row_1sg", []() {
+        using namespace ink;
+        for (auto s : {(const char*)nullptr, "", "off", "0"}) {
+            auto p = parse_mg_int4_three_row_1sg(s);
+            EXPECT_TRUE(p.valid && !p.mode);
+        }
+        for (auto s : {"1", "O", "linear", "all", " both"}) {
+            auto p = parse_mg_int4_three_row_1sg(s);
+            EXPECT_TRUE(!p.valid && !p.mode);
+        }
+        for (int mask = 0; mask <= 3; ++mask) {
+            auto p = parse_mg_int4_three_row_1sg(mg_int4_three_row_1sg_name(mask));
+            EXPECT_TRUE(p.valid && p.mode == mask);
+            EXPECT_EQ(mg_three_row_1sg_mask(mask, true, true, true, 1), mask);
+            EXPECT_EQ(mg_three_row_1sg_mask(mask, true, false, true, 1), mask & kMgThreeDown1Sg);
+            EXPECT_EQ(mg_three_row_1sg_mask(mask, false, true, true, 1), 0);
+            EXPECT_EQ(mg_three_row_1sg_mask(mask, true, true, false, 1), 0);
+            EXPECT_EQ(mg_three_row_1sg_mask(mask, true, true, true, 2), 0);
+        }
+    });
+
     run_test("muse_glimmer_wave24_three_row_heads", []() {
         using namespace ink;
         for (auto s : {(const char*)nullptr, "", "off", "0"}) {

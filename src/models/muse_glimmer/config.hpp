@@ -1655,6 +1655,28 @@ inline MgMlpPanelGrid mg_mlp_panel_grid(MgMlpPanels mode, MgMlpPanelOp op, bool 
     return {n / (use32 ? 32u : 64u), (m + 127u) / 128u, use32 ? 128u : 256u, joined};
 }
 
+// Only refine projections that the existing three-row selector enabled.
+enum MgThreeRow1Sg { kMgThreeDown1Sg = 1, kMgThreeO1Sg = 2 };
+
+inline MgEnvParseResult parse_mg_int4_three_row_1sg(const char* raw) {
+    if (!raw || !*raw || !std::strcmp(raw, "off") || !std::strcmp(raw, "0")) return {0, true};
+    if (!std::strcmp(raw, "down")) return {kMgThreeDown1Sg, true};
+    if (!std::strcmp(raw, "o")) return {kMgThreeO1Sg, true};
+    if (!std::strcmp(raw, "both")) return {kMgThreeDown1Sg | kMgThreeO1Sg, true};
+    return {0, false};
+}
+
+inline const char* mg_int4_three_row_1sg_name(int mask) {
+    if (mask == (kMgThreeDown1Sg | kMgThreeO1Sg)) return "both";
+    if (mask == kMgThreeDown1Sg) return "down";
+    return mask == kMgThreeO1Sg ? "o" : "off";
+}
+
+inline int mg_three_row_1sg_mask(int requested, bool base, bool linear, bool m3_ultra, int slots) {
+    if (!base || !m3_ultra || slots != 1) return 0;
+    return requested & (kMgThreeDown1Sg | (linear ? kMgThreeO1Sg : 0));
+}
+
 // Independent of WARPGRID_MG_INT4_THREE_ROW, which still controls O and down.
 enum MgThreeRowHead { kMgThreeQkvg = 1, kMgThreeLm = 2 };
 

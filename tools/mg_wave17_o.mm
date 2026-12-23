@@ -202,6 +202,7 @@ static const char* o_name(Impl* p, const Route& r, unsigned m) {
     if (r.pso == fp32) return "mg_w17_linear_fp32";
     if (r.pso == b.p_gemv1) return "mg_nvfp4_gemv_t1";
     if (r.pso == b.p_three_row) return "mg_exact_int4_m3n2x8";
+    if (r.pso == b.p_three_row_1sg) return "mg_exact_int4_m3n2_1sg";
     if (m <= 8 && r.pso == b.p_gemvm[m]) return "mg_nvfp4_gemv_multi_m";
     if (r.pso == b.p_linear_sg8) return "mg_nvfp4_linear_sg8";
     if (r.pso == b.p_linear_v2_sg16) return "mg_nvfp4_linear_v2_sg16";
@@ -338,7 +339,7 @@ static void isolate(Model& model, Impl* p, const Input& in, unsigned l, const La
         auto x = frozen.stages[Attn].data;
         if (method == Method::Serial) serial_o(p, enc, w, x, m);
         else p->encode_linear(enc, m, x, w, p->d_sub_out, Impl::LinearCaller::TargetOProj,
-                              lw.o_proj_bf16, &def);
+                              lw.o_proj_bf16, &def, nullptr, true);
         if (method == Method::RoundAdd) {
             // Intentionally round the normalized branch to BF16 before the add.
             // Only consume the residual write from the existing add kernel.
@@ -827,7 +828,7 @@ struct ThreeRow {
     unsigned arg;
     double gap;
     const char* lm;
-    uint64_t qkvg, o, down, head;
+    uint64_t qkvg, o, down, head, one_o, one_down;
 };
 
 // Both LastGreedy and AllGreedy at M <= 3 write all logits, even with fast
@@ -843,6 +844,7 @@ static std::vector<ThreeRow> three_forward(Model& model, Impl* p, const int32_t*
     std::fill_n(logits, count + 32, NAN);
     const auto q = p->light_int4_three_row_qkvg_calls, o = p->light_int4_three_row_o_calls;
     const auto d = p->light_int4_three_row_down_calls, l = p->light_int4_three_row_lm_calls;
+    const auto one_o = p->light_int4_three_row_1sg_o_calls, one_down = p->light_int4_three_row_1sg_down_calls;
     ThreeTrace trace;
     std::array<int32_t, 3> predicted{-1,-1,-1};
     three_trace = &trace;
@@ -874,6 +876,8 @@ static std::vector<ThreeRow> three_forward(Model& model, Impl* p, const int32_t*
         r.o = p->light_int4_three_row_o_calls - o;
         r.down = p->light_int4_three_row_down_calls - d;
         r.head = p->light_int4_three_row_lm_calls - l;
+        r.one_o = p->light_int4_three_row_1sg_o_calls - one_o;
+        r.one_down = p->light_int4_three_row_1sg_down_calls - one_down;
     }
     return out;
 }
@@ -941,7 +945,8 @@ static bool three_compare(const History& h, bool synthetic, bool committed, auto
                           << ',' << (x.arg != y.arg) << ',' << x.gap << ',' << y.gap << ',' << first_attn
                           << ',' << x.attn.at(k).kernel << ',' << x.attn.at(k).splits
                           << ',' << y.attn.at(k).kernel << ',' << y.attn.at(k).splits << ',' << y.lm
-                          << ',' << y.qkvg << ',' << y.o << ',' << y.down << ',' << y.head << '\n';
+                          << ',' << y.qkvg << ',' << y.o << ',' << y.down << ',' << y.head
+                          << ',' << y.one_o << ',' << y.one_down << '\n';
                 if (stats.changed) first = false;
                 if (stats.changed || x.arg != y.arg) exact = false;
             }
@@ -978,7 +983,7 @@ static int three_replay(const char* path, const char* spans, bool committed) {
     std::cout << std::setprecision(10)
               << "prompt,variant,round,start,m,row,input_pos,committed,first_changed,changed,max_abs,l2_error,l2_mode,"
                  "flip,gap_ref,gap_test,first_attn_layer,attn_ref,splits_ref,attn_test,splits_test,lm_pso,"
-                 "three_qkvg,three_o,three_down,three_lm\n";
+                 "three_qkvg,three_o,three_down,three_lm,one_sg_o,one_sg_down\n";
     if (!spans) return three_compare(read_history(backend.vocab()), false, committed, backend) ? 0 : 2;
     std::string_view list(spans);
     bool exact = true;

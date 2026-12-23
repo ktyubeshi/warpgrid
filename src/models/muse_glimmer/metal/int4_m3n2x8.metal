@@ -150,6 +150,30 @@ kernel void mg_exact_int4_m3n2x8(
 }
 
 #if defined(MG_ORDERED_HEADS) && MG_ORDERED_HEADS
+// Exact verification tile only. Each SIMD group owns one pair of output
+// columns. No partial M tile, odd-column tail, or duplicated row loads.
+kernel void mg_exact_int4_m3n2_1sg(
+    device const bfloat* x        [[buffer(0)]],
+    device const uint4* w         [[buffer(1)]],
+    device const half2* sc        [[buffer(2)]],
+    device bfloat* y              [[buffer(3)]],
+    constant MgInt4GemvParams& p  [[buffer(4)]],
+    uint group                    [[threadgroup_position_in_grid]],
+    uint simd                     [[simdgroup_index_in_threadgroup]],
+    uint lane                     [[thread_index_in_simdgroup]],
+    uint threads                  [[threads_per_threadgroup]])
+{
+    const uint n = (group * (threads >> 5u) + simd) * 2u;
+    const uint k = p.K;
+    if (p.M != 3u || !k || (k & 255u) || (p.N & 1u) || n >= p.N) return;
+    const uint stride = k >> 3u;
+    const auto sum = project_pair<true>(reinterpret_cast<device const uint4*>(x),
+        uint2(stride, stride*2u), k >> 5u, lane, w, sc, n, w, sc, n + 1u);
+    mg_exact_store<2>(y, p, 0, n, lane, sum.a);
+    mg_exact_store<2>(y, p, 1, n, lane, sum.b);
+    mg_exact_store<2>(y, p, 2, n, lane, sum.c);
+}
+
 #include "int4_heads.h"
 MG_INT4_QKVG(3, "mg_exact_int4_qkvg_m3n2x8");
 MG_INT4_LM(3, "mg_exact_int4_lm_m3n2x8");

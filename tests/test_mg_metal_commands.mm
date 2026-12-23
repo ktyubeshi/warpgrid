@@ -33,6 +33,9 @@
 @property MTLCommandBufferStatus status;
 @property int commits;
 @property int waits;
+@property NSUInteger groupsX;
+@property NSUInteger threadsX;
+@property (nonatomic, weak) id<MTLComputePipelineState> lastPipeline;
 @end
 
 @implementation MgFakeSubmission
@@ -50,10 +53,13 @@
 - (void)waitUntilCompleted { self.waits++; }
 - (void)endEncoding {}
 - (void*)contents { return words; }
-- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline {}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline { self.lastPipeline = pipeline; }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)off atIndex:(NSUInteger)i {}
 - (void)setBytes:(const void*)data length:(NSUInteger)len atIndex:(NSUInteger)i {}
-- (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {}
+- (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {
+    self.groupsX = groups.width;
+    self.threadsX = threads.width;
+}
 - (void)dispatchThreads:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {}
 @end
 
@@ -94,6 +100,41 @@ void configure(MuseGlimmerModel& model, MgFakeSubmission* cmd, bool fused) {
     p->df2_sel_drafts = p->d_out_ids = (id<MTLBuffer>)cmd;
     p->p_df2_select_top16 = p->p_df2_k_rope_store_ring_kv = (id<MTLComputePipelineState>)cmd;
     p->gpu_df2_verify_mode = ink::MgGpuDf2VerifyMode::Chained;
+}
+
+void check_three_row_dispatch() {
+    MuseGlimmerModel model;
+    auto* p = MgTestAccess::impl(model);
+    using Caller = std::remove_pointer_t<decltype(p)>::LinearCaller;
+    MgFakeSubmission* cmd = [MgFakeSubmission new];
+    auto& bank = p->int4_psos;
+    bank.p_gemvm[2] = bank.p_gemvm[3] = (id<MTLComputePipelineState>)[NSObject new];
+    bank.p_three_row = (id<MTLComputePipelineState>)[NSObject new];
+    bank.p_three_row_1sg = (id<MTLComputePipelineState>)[NSObject new];
+    bank.three_row_o = true;
+    ink::MetalNvfp4Weight w;
+    w.N = 6656;
+    w.is_int4 = true;
+    auto run = [&](Caller caller, unsigned k, unsigned rows, bool verify,
+                   id<MTLComputePipelineState> expected, unsigned cols, unsigned threads) {
+        w.K = k;
+        p->encode_linear((id<MTLComputeCommandEncoder>)cmd, rows, nil, w, nil, caller,
+                         nil, nullptr, nullptr, verify);
+        CHECK(cmd.lastPipeline == expected && cmd.threadsX == threads && cmd.groupsX == w.N / cols);
+    };
+    bank.three_row_1sg = ink::kMgThreeDown1Sg;
+    run(Caller::TargetMlpDn, 19968, 3, true, bank.p_three_row_1sg, 2, 32);
+    run(Caller::TargetOProj, 4096, 3, true, bank.p_three_row, 8, 128);
+    bank.three_row_1sg = ink::kMgThreeO1Sg;
+    run(Caller::TargetOProj, 4096, 3, true, bank.p_three_row_1sg, 2, 32);
+    run(Caller::TargetMlpDn, 19968, 3, true, bank.p_three_row, 8, 128);
+    run(Caller::TargetOProj, 4096, 3, false, bank.p_three_row, 8, 128);
+    run(Caller::TargetOProj, 4096, 2, true, bank.p_gemvm[2], 4, 128);
+    run(Caller::TargetOProj, 6656, 3, true, bank.p_gemvm[3], 4, 128);
+    run(Caller::Df2Draft, 4096, 3, true, bank.p_gemvm[3], 4, 128);
+    run(Caller::BatchDecode, 4096, 3, true, bank.p_gemvm[3], 4, 128);
+    CHECK(p->light_int4_three_row_1sg_down_calls == 1 && p->light_int4_three_row_1sg_o_calls == 1);
+    CHECK(p->light_int4_three_row_down_calls == 2 && p->light_int4_three_row_o_calls == 3);
 }
 
 void check_dispatch_lengths() {
@@ -371,6 +412,7 @@ int main() {
             }
         }
         check_dispatch_lengths();
+        check_three_row_dispatch();
         for (Route route : {Route::Eager, Route::Flush, Route::Forward, Route::Verify, Route::Draft,
                             Route::Chained, Route::Save, Route::Restore, Route::Reset}) {
             for (Fault fault : {Fault::Buffer, Fault::Encoder, Fault::Failed, Fault::Incomplete, Fault::Error})

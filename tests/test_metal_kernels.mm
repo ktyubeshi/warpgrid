@@ -383,6 +383,25 @@ struct MetalCtx {
 
 static MetalCtx g_ctx;
 
+#ifdef WARPGRID_METAL_PRECOMPILED
+static id<MTLComputePipelineState> mg_int4_t1(const char* name) {
+    NSString* ns = [NSString stringWithUTF8String:name];
+    auto fn = [g_ctx.lib newFunctionWithName:ns];
+    if (!fn) return nil;
+    // The M3 Ultra INT4 GEMV profile uses fast magic subnormal unpack.
+    auto cv = [[MTLFunctionConstantValues alloc] init];
+    for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
+        if (c.type == MTLDataTypeBool) {
+            bool yes = c.index == 1 || c.index == 2 || c.index == 3 || c.index == 6;
+            [cv setConstantValue:&yes type:c.type atIndex:c.index];
+        }
+    }
+    NSError* err = nil;
+    fn = [g_ctx.lib newFunctionWithName:ns constantValues:cv error:&err];
+    return fn ? [g_ctx.dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+}
+#endif
+
 static std::string g_metal_filter;
 
 static void run_test(const char* name, void (*fn)()) {
@@ -19370,6 +19389,8 @@ int main(int argc, char** argv) {
                 });
 
             EnvGuard heads("WARPGRID_MG_INT4_THREE_ROW_HEADS", "both");
+            EnvGuard linear("WARPGRID_MG_INT4_THREE_ROW", "linear");
+            EnvGuard one_sg("WARPGRID_MG_INT4_THREE_ROW_1SG", "both");
             EnvGuard panels("WARPGRID_MG_MLP_PANELS", "auto");
             EnvGuard eg_res("WARPGRID_MG_RESIDENT_BF16", "ffn");
             ink::MuseGlimmerModel m;
@@ -19494,6 +19515,8 @@ int main(int argc, char** argv) {
             m.forward_verify_greedy(prompt.data(), 3, 0, check, 0);
             const auto rejected = m.startup_diagnostics();
             EXPECT_TRUE(rejected.int4_three_row_heads == "off");
+            EXPECT_TRUE(rejected.int4_three_row_1sg == "off");
+            EXPECT_TRUE(!rejected.light_int4_three_row_1sg_o_calls && !rejected.light_int4_three_row_1sg_down_calls);
             EXPECT_TRUE(rejected.mlp_panels == "off");
             EXPECT_TRUE(!rejected.mlp_panel_gate_calls && !rejected.mlp_panel_up_calls &&
                         !rejected.mlp_panel_down_calls && !rejected.mlp_panel_joined_calls &&
@@ -19584,26 +19607,66 @@ int main(int argc, char** argv) {
             }
         });
 #endif
+        run_test("muse_glimmer_metal_three_row_1sg", []() {
+            struct Params { uint32_t M, N, K; float scale; };
+            auto one = g_ctx.pso("mg_exact_int4_m3n2_1sg");
+            auto ref = mg_int4_t1("mg_nvfp4_gemv_t1");
+            EXPECT_TRUE(one && one.threadExecutionWidth == 32 && one.maxTotalThreadsPerThreadgroup >= 32);
+            EXPECT_TRUE(ref && ref.threadExecutionWidth == 32 && ref.maxTotalThreadsPerThreadgroup >= 128);
+            struct Shape { uint32_t N, K; };
+            const Shape cases[] = {{2, 256}, {10, 768}, {6656, 4096}, {6656, 19968}};
+            for (auto [N,K] : cases) @autoreleasepool {
+                uint32_t state = 0x534703u ^ K;
+                auto next = [&] { state = state*1664525u + 1013904223u; return state >> 24; };
+                const size_t elems = size_t(N)*K;
+                auto x = g_ctx.buf(6*K), w = g_ctx.buf(elems/2), sc = g_ctx.buf(elems/64);
+                for (unsigned i = 0; i < 3*K; ++i)
+                    static_cast<uint16_t*>(x.contents)[i] = f32_to_bf16((int(next())-128)*0.0183f);
+                for (size_t i = 0; i < elems/2; ++i) static_cast<uint8_t*>(w.contents)[i] = uint8_t(next());
+                auto* scales = static_cast<_Float16*>(sc.contents);
+                for (size_t i = 0; i < elems/128; i += 2) {
+                    scales[i] = _Float16((next()+1u)*0.000241f);
+                    scales[i+1] = _Float16(-9.5f + next()*0.015625f);
+                }
+                constexpr size_t guard = 256;
+                const size_t bytes = 6*N, total = bytes + 2*guard;
+                auto y = g_ctx.buf(total), oracle = g_ctx.buf(total), untouched = g_ctx.buf(total);
+                for (auto b : {y, oracle, untouched}) std::memset(b.contents, 0xff, total);
+                auto cb = [g_ctx.q commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                auto launch = [&](bool serial, id<MTLBuffer> dst, Params p, unsigned r = 0) {
+                    [enc setComputePipelineState:serial ? ref : one];
+                    [enc setBuffer:x offset:r*K*2 atIndex:0];
+                    [enc setBuffer:w offset:0 atIndex:1];
+                    [enc setBuffer:sc offset:0 atIndex:2];
+                    [enc setBuffer:dst offset:guard + r*N*2 atIndex:3];
+                    [enc setBytes:&p length:sizeof(p) atIndex:4];
+                    // One extra group checks the column guard.
+                    const unsigned groups = serial ? (N+7)/8 : N/2;
+                    [enc dispatchThreadgroups:MTLSizeMake(groups+1,1,1)
+                        threadsPerThreadgroup:MTLSizeMake(serial ? 128 : 32,1,1)];
+                };
+                for (unsigned r = 0; r < 3; ++r) launch(true, oracle, {1,N,K,0.875f}, r);
+                launch(false, y, {3,N,K,0.875f});
+                launch(false, untouched, {2,N,K,0.875f});
+                launch(false, untouched, {3,N-1,K,0.875f});
+                launch(false, untouched, {3,N,K-1,0.875f});
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                EXPECT_TRUE(std::memcmp(y.contents, oracle.contents, total) == 0);
+                auto* mem = static_cast<const uint8_t*>(y.contents);
+                auto* unused = static_cast<const uint8_t*>(untouched.contents);
+                for (size_t i = 0; i < total; ++i) EXPECT_TRUE(unused[i] == 0xff);
+                for (size_t i = 0; i < guard; ++i) EXPECT_TRUE(mem[i] == 0xff && mem[guard+bytes+i] == 0xff);
+                auto* result = reinterpret_cast<const uint16_t*>(mem + guard);
+                for (unsigned i = 0; i < 3*N; ++i) EXPECT_TRUE(std::isfinite(bf16_to_f32(result[i])));
+            }
+        });
+
         run_test("muse_glimmer_metal_wave24_three_row_heads", []() {
             struct Qkvg { uint32_t M, K, nq, nk, nv, ng; float gq, gk, gv, gg; };
             struct Lm { uint32_t M, V, K; float gs, mult, cap; };
-            auto oracle = [](const char* name) -> id<MTLComputePipelineState> {
-                NSString* ns = [NSString stringWithUTF8String:name];
-                auto fn = [g_ctx.lib newFunctionWithName:ns];
-                if (!fn) return nil;
-                // The M3 Ultra INT4 GEMV profile uses fast magic subnormal unpack.
-                auto cv = [[MTLFunctionConstantValues alloc] init];
-                for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
-                    if (c.type == MTLDataTypeBool) {
-                        bool yes = c.index == 1 || c.index == 2 || c.index == 3 || c.index == 6;
-                        [cv setConstantValue:&yes type:c.type atIndex:c.index];
-                    }
-                }
-                NSError* err = nil;
-                fn = [g_ctx.lib newFunctionWithName:ns constantValues:cv error:&err];
-                return fn ? [g_ctx.dev newComputePipelineStateWithFunction:fn error:&err] : nil;
-            };
-            auto q1 = oracle("mg_nvfp4_gemv_qkvg_t1"), lm1 = oracle("mg_nvfp4_lm_head_softcap_t1");
+            auto q1 = mg_int4_t1("mg_nvfp4_gemv_qkvg_t1"), lm1 = mg_int4_t1("mg_nvfp4_lm_head_softcap_t1");
             auto q3 = g_ctx.pso("mg_exact_int4_qkvg_m3n2x8"), lm3 = g_ctx.pso("mg_exact_int4_lm_m3n2x8");
             for (auto pso : {q1, lm1, q3, lm3})
                 EXPECT_TRUE(pso && pso.threadExecutionWidth == 32u && pso.maxTotalThreadsPerThreadgroup >= 128u);

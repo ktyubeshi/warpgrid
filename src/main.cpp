@@ -3211,6 +3211,7 @@ int main(int argc, char** argv) {
                    << ",\"fallback_reason\":\"" << wg_json_escape(sd.fallback_reason) << "\""
                    << ",\"flags\":{\"linear_multi_m_max\":" << sd.linear_multi_m_max
                    << ",\"int4_three_row\":\"" << sd.int4_three_row << "\""
+                   << ",\"int4_three_row_1sg\":\"" << sd.int4_three_row_1sg << "\""
                    << ",\"int4_three_row_heads\":\"" << sd.int4_three_row_heads << "\""
                    << ",\"attn_split_kv\":\"" << wg_json_escape(sd.attn_split_kv) << "\""
                    << ",\"gqa_attn\":\"" << wg_json_escape(sd.gqa_attn) << "\""
@@ -3337,6 +3338,8 @@ int main(int argc, char** argv) {
                    << ",\"light_gate_up_v2_calls\":" << d.light_gate_up_v2_calls
                    << ",\"light_linear_sg8_calls\":" << d.light_linear_sg8_calls
                    << ",\"light_int4_three_row_down_calls\":" << d.light_int4_three_row_down_calls
+                   << ",\"light_int4_three_row_1sg_down_calls\":" << d.light_int4_three_row_1sg_down_calls
+                   << ",\"light_int4_three_row_1sg_o_calls\":" << d.light_int4_three_row_1sg_o_calls
                    << ",\"light_int4_three_row_o_calls\":" << d.light_int4_three_row_o_calls
                    << ",\"light_int4_three_row_qkvg_calls\":" << d.light_int4_three_row_qkvg_calls
                    << ",\"light_int4_three_row_lm_calls\":" << d.light_int4_three_row_lm_calls
