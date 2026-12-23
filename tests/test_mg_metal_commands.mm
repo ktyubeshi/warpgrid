@@ -17,7 +17,7 @@
 #include <string_view>
 
 #define CHECK(expr) do { if (!(expr)) { \
-    std::fprintf(stderr, "test_mg_metal_commands.mm:%d failed %s\n", __LINE__, #expr); \
+    std::fprintf(stderr, "%s:%d failed %s\n", __FILE__, __LINE__, #expr); \
     std::abort(); \
 } } while (false)
 
@@ -191,13 +191,7 @@ void set_fault(MgFakeSubmission* cmd, Fault fault) {
     cmd.reportError = fault == Fault::Error;  // Completed status with a non-nil error.
 }
 
-// The original 2048-row projection and split choices must survive even if
-// only 128, 256 or 384 rows are sent to this fake Metal command encoder.
-void check_short_tiled_prefill() {
-    MgFakeSubmission* cmd = [MgFakeSubmission new];
-    set_fault(cmd, Fault::None);
-    MuseGlimmerModel model;
-    configure(model,cmd,true);
+void configure_tiled_int4(MuseGlimmerModel& model, MgFakeSubmission* cmd) {
     model.cfg = ink::MuseGlimmerConfig{};
     model.cfg.vocab_size = 128;
     model.num_snapshots = 0;
@@ -242,6 +236,19 @@ void check_short_tiled_prefill() {
     p->p_df2_concat_taps = p->p_df2_rmsnorm = s;
     weight(p->df2_fc,6656,6656);
     weight(p->df2_layers[0].k_proj,1024,6656); weight(p->df2_layers[0].v_proj,1024,6656);
+}
+
+// The original 2048-row projection and split choices must survive even if
+// only 128, 256 or 384 rows are sent to this fake Metal command encoder.
+void check_short_tiled_prefill() {
+    MgFakeSubmission* cmd = [MgFakeSubmission new];
+    set_fault(cmd, Fault::None);
+    MuseGlimmerModel model;
+    configure(model,cmd,true);
+    configure_tiled_int4(model,cmd);
+    auto* p = MgTestAccess::impl(model);
+    auto s = (id<MTLComputePipelineState>)cmd;
+    auto& bank = p->int4_psos;
     const auto supported = [&] { return model.supports_short_tiled_prefill_reuse(); };
     CHECK(supported());
     auto deny = [&](auto& field, auto bad) {
@@ -1162,8 +1169,11 @@ public:
 };
 } // namespace
 
+#include "test_mg_tree_commands.inc"
+
 int main() {
     @autoreleasepool {
+        check_mg_tree_commands();
         check_native_nvfp4_tiles();
         check_context_bounds();
         check_prefill_commands();

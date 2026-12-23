@@ -1,5 +1,6 @@
 #pragma once
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/tree_round.hpp"
 #include "models/muse_glimmer/snapshot_reuse.hpp"
 #include "ngram_drafter.hpp"
 #include "prefix_cache.hpp"
@@ -147,6 +148,7 @@ public:
         uint64_t light_prepack_qkvg_calls = 0;
         uint64_t light_prepack_weight_bytes = 0;
         uint64_t light_df2_chained_calls = 0;
+        uint64_t tree_split_calls = 0, tree_cpu_calls = 0, tree_gpu_calls = 0;
         uint64_t light_target_verify_calls = 0;
         uint64_t light_qkvg_fused_reduce_calls = 0;
         uint64_t light_qkvg_fused_reduce_decode_calls = 0;
@@ -185,6 +187,10 @@ public:
     void begin_bench_trial(bool count_dispatches);
     void mark_bench_decode_start();
     void flush_pending_dspark_commit();
+    // A one-shot CPU callback while the current GPU command owns the
+    // model's shared scratch. It may inspect host metadata. Do not change
+    // fields, destroy the model or call back into its compute or cache APIs.
+    // Model instances require external serialization across threads.
     void set_inflight_hook(std::function<void()> fn);
     BenchDiagnostics end_bench_trial();
     BenchDiagnostics startup_diagnostics() const;
@@ -307,6 +313,15 @@ public:
     std::string df2_shadow_json(int32_t anchor, int nd, const int32_t* drafts,
                                 const std::function<bool(int32_t)>& stop) const;
 
+    void configure_df2_tree(int32_t eos, int32_t eos_alt, bool can_collect_shadow);
+    const MgTreeConfig& df2_tree_config() const { return tree_config_; }
+    bool supports_dflash2_tree() const { return tree_config_.active(); }
+    // False means no tree dispatch. A submitted failure throws and must not
+    // be retried as a chain. A client disconnect is reported in the result.
+    bool run_df2_tree_round(int32_t anchor, int pos, int k, int remaining, int slot,
+                            MgTreeRound& result, const std::atomic<bool>* cancelled = nullptr);
+    std::string df2_tree_trace_json() const;
+
     bool draft_and_verify_greedy_round(int32_t anchor_tok, int start_pos, int k,
                                        int32_t* h_out_drafts, int32_t* h_out_verify,
                                        int slot_id = 0);
@@ -334,11 +349,7 @@ public:
         const float* min_ps = nullptr,
         const DryRepetitionTracker* const* dry_trackers = nullptr);
     void rollback_conv_states(int accepted_len, int slot_id = 0);
-    void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B) {
-        for (int b = 0; b < B; ++b) {
-            rollback_conv_states(h_accepted_lens[b], h_slot_ids[b]);
-        }
-    }
+    void rollback_conv_states_batch(const int32_t* h_accepted_lens, const int32_t* h_slot_ids, int B);
     template <typename... Args> void forward_ragged_prefill_greedy(Args&&...) {}
     void reset_profile();
     void print_profile();
@@ -348,6 +359,7 @@ public:
     void shutdown_tp_workers() {}
 
 private:
+    MgTreeConfig tree_config_{};
     friend struct MgTestAccess;
     struct Impl;
     std::unique_ptr<Impl> impl_;

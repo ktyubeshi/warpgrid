@@ -40,8 +40,8 @@ src/metal/exl3_kernels.air: src/metal/exl3_kernels.metal
 src/metal/deepseek_v41_kernels.air: src/metal/deepseek_v41_kernels.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/metal/deepseek_v41_kernels.metal -o src/metal/deepseek_v41_kernels.air
 
-src/metal/muse_glimmer_kernels.air: src/models/muse_glimmer/metal/kernels.metal
-	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/muse_glimmer/metal/kernels.metal -o src/metal/muse_glimmer_kernels.air
+src/metal/muse_glimmer_kernels.air: src/models/muse_glimmer/metal/kernels.metal src/models/muse_glimmer/metal/tree_ops.metal src/models/muse_glimmer/metal/tree_plan.metal Makefile
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -DMG_TREE_KERNELS=1 -c src/models/muse_glimmer/metal/kernels.metal -o src/metal/muse_glimmer_kernels.air
 
 src/metal/muse_glimmer_int4_three_row.air: src/models/muse_glimmer/metal/int4_m3n2x8.metal src/models/muse_glimmer/metal/int4_heads.h Makefile
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -DMG_ORDERED_HEADS=1 -c $< -o $@
@@ -163,7 +163,7 @@ endif
 test: test-mg-tree
 
 # The fake Metal command queue tests the real submission code without a device.
-tests/test_mg_metal_commands: tests/test_mg_metal_commands.mm tests/mg_mock/metal/kernels_source_embed.hpp src/models/muse_glimmer/metal/model.mm src/models/muse_glimmer/metal/model.hpp $(COMMON_HDRS)
+tests/test_mg_metal_commands: tests/test_mg_metal_commands.mm tests/test_mg_tree_commands.inc tests/mg_mock/metal/kernels_source_embed.hpp src/models/muse_glimmer/metal/model.mm src/models/muse_glimmer/metal/model.hpp $(COMMON_HDRS)
 	$(CXX) -Itests/mg_mock $(OBJCXXFLAGS) -UWARPGRID_METAL_PRECOMPILED $< -o $@ $(LDFLAGS)
 
 tests/test_mg_cache_probe: tests/test_mg_cache_probe.cpp src/models/muse_glimmer/cache_probe.hpp
@@ -180,6 +180,7 @@ test: tests/test_host tests/test_mg_cache_probe tests/test_mg_id_range tests/tes
 	./tests/test_metal_kernels
 
 clean:
+	rm -f tests/test_mg_tree_plan tests/test_mg_tree_metal tests/mg_tree_plan.metallib tests/mg_tree_plan.metallib.air
 	rm -rf $(TARGET) tests/test_mg_cache_probe tests/test_mg_id_range tests/test_mg_metal_commands tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_wave17_o tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else

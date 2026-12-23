@@ -14,6 +14,7 @@
 #include "models/muse_glimmer/cache_probe.hpp"
 #endif
 #include "models/muse_glimmer/width_trace.hpp"
+#include "models/muse_glimmer/tree_round.hpp"
 #include "sampling.hpp"
 #include "vision_preprocess.hpp"
 #include <atomic>
@@ -524,12 +525,21 @@ class OpenAIServer : public HttpServerBase {
                              tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer;
         struct DispatchCounts {
             uint64_t chained = 0, target = 0, down = 0, out = 0;
+            uint64_t tree_cpu = 0, tree_gpu = 0, tree_split = 0;
+            bool tree_configured = false;
         } dispatch_start;
         auto read_dispatch = [&]() -> DispatchCounts {
             if constexpr (requires { model_.startup_diagnostics().int4_three_row; }) {
                 const auto d = model_.startup_diagnostics();
-                return {d.light_df2_chained_calls, d.light_target_verify_calls,
-                        d.light_int4_three_row_down_calls, d.light_int4_three_row_o_calls};
+                DispatchCounts counts{d.light_df2_chained_calls, d.light_target_verify_calls,
+                                      d.light_int4_three_row_down_calls, d.light_int4_three_row_o_calls};
+                if constexpr (requires { d.tree_cpu_calls; model_.df2_tree_config(); }) {
+                    counts.tree_configured = model_.df2_tree_config().explicit_mode;
+                    counts.tree_cpu = d.tree_cpu_calls;
+                    counts.tree_gpu = d.tree_gpu_calls;
+                    counts.tree_split = d.tree_split_calls;
+                }
+                return counts;
             }
             return {};
         };
@@ -600,13 +610,20 @@ class OpenAIServer : public HttpServerBase {
 #if defined(WARPGRID_METAL)
             if (sid == 0 && dispatch_req_id) {
                 const auto end = read_dispatch();
+                char tree_counts[144]{};
+                if (end.tree_configured)
+                    std::snprintf(tree_counts, sizeof(tree_counts),
+                        " tree_cpu_calls=%llu tree_gpu_calls=%llu tree_split_calls=%llu",
+                        (unsigned long long)(end.tree_cpu - dispatch_start.tree_cpu),
+                        (unsigned long long)(end.tree_gpu - dispatch_start.tree_gpu),
+                        (unsigned long long)(end.tree_split - dispatch_start.tree_split));
                 fprintf(stderr, "[mg-dispatch] req=%llu light_df2_chained_calls=%llu "
                         "light_target_verify_calls=%llu light_int4_three_row_down_calls=%llu "
-                        "light_int4_three_row_o_calls=%llu\n", (unsigned long long)dispatch_req_id,
+                        "light_int4_three_row_o_calls=%llu%s\n", (unsigned long long)dispatch_req_id,
                         (unsigned long long)(end.chained - dispatch_start.chained),
                         (unsigned long long)(end.target - dispatch_start.target),
                         (unsigned long long)(end.down - dispatch_start.down),
-                        (unsigned long long)(end.out - dispatch_start.out));
+                        (unsigned long long)(end.out - dispatch_start.out), tree_counts);
                 dispatch_req_id = 0;
             }
             // Include cancellation, but never attribute the last request's
@@ -1770,7 +1787,55 @@ class OpenAIServer : public HttpServerBase {
                                      503, "server_error", "kv_cache_exhausted", false);
                     continue;
                 }
-                if (can_chain) {
+                MgTreeRound tree;
+                const char* tree_reason = nullptr;
+#if defined(WARPGRID_METAL)
+                if constexpr (requires {
+                    model_.df2_tree_config();
+                    { model_.run_df2_tree_round(r->last_tok, r->pos, cur_k, rem, 0, tree, &r->cancelled) }
+                        -> std::same_as<bool>;
+                }) {
+                    const auto& tc = model_.df2_tree_config();
+                    if (tc.active()) {
+                        if (r->temperature > 0.0f) tree_reason = "sampling";
+                        else if (r->grammar_active()) tree_reason = "grammar";
+                        else if (need_logits_verify) tree_reason = "budget";
+                        else if (w8_route_s.active()) tree_reason = "w8";
+                        else if (!can_chain || !r->images.empty() || r->dry_tracker.is_armed()) tree_reason = "route";
+                        else if (cur_k != 7) tree_reason = "tail";
+                        else {
+                            try {
+                                // Only cur_k+1 input positions were reserved. A larger
+                                // node budget changes the private scratch rows only.
+                                if (model_.run_df2_tree_round(r->last_tok, r->pos, cur_k, rem, 0, tree, &r->cancelled)) {
+                                    if (tree.cancelled) {
+                                        if (trace_width)
+                                            width_traces[r->slot_id].append(r->req_id, r->slot_id,
+                                                {r->pos, rem, planned_k, cur_k, tc.nodes, tc.nodes + 1,
+                                                 0, 0, "cancel", "cancel", false, 0, 0, "cancel"});
+                                        finish_active_at(0, "", 500, "server_error", "cancelled", false);
+                                        continue;
+                                    }
+                                    if (tree.rows != tc.nodes + 1 || tree.count < 1 || tree.count > cur_k + 1 ||
+                                        tree.count > rem || tree.input[0] != r->last_tok)
+                                        throw std::logic_error("Tree DF2 returned an invalid path");
+                                    verify_k = tree.rows - 1;
+                                    std::copy_n(tree.input.begin() + 1, tree.accepted(), drafts);
+                                    tree_reason = "ok";
+                                } else tree_reason = "unsupported";
+                            } catch (const std::exception& e) {
+                                // A submitted command may have changed the durable KV.
+                                // Never retry this request or reuse the slot's old prefix.
+                                fprintf(stderr, "[mg-tree] round failed: %s\n", e.what());
+                                finish_active_at(0, "Tree DF2 verification failed", 500, "server_error",
+                                                 "tree_verification_failed", false);
+                                continue;
+                            }
+                        }
+                    } else if (tc.explicit_mode) tree_reason = tc.reason;
+                }
+#endif
+                if (can_chain && !tree.rows) {
                     if (!did_w8_cpu_verify) {
                         if constexpr (requires(ModelT& m, int32_t a, int p, int k, int32_t* d, int32_t* v, int s) {
                             { m.draft_and_verify_greedy_round(a, p, k, d, v, s) } -> std::same_as<bool>;
@@ -1780,7 +1845,9 @@ class OpenAIServer : public HttpServerBase {
                         }
                     }
                 }
-                if (did_w8_cpu_verify) {
+                if (tree.rows) {
+                    // The selected path has already been gathered and committed.
+                } else if (did_w8_cpu_verify) {
                     // CPU candidate already staged in drafts[0..verify_k-1]; target verify runs below.
                 } else if (did_chained_verify) {
                     verify_k = cur_k;
@@ -1848,13 +1915,16 @@ class OpenAIServer : public HttpServerBase {
                     skip_batched_spec = true;
                 } else {
                 verify_in[0] = r->last_tok;
-                for (int j = 0; j < verify_k; ++j) verify_in[j + 1] = drafts[j];
-                if (!did_chained_verify && !need_logits_verify && r->dry_tracker.may_penalize_block(drafts, verify_k)) {
+                std::copy_n(drafts, tree.rows ? tree.accepted() : verify_k, verify_in + 1);
+                if (!tree.rows && !did_chained_verify && !need_logits_verify && r->dry_tracker.may_penalize_block(drafts, verify_k)) {
                     need_logits_verify = true;
                 }
                 int acc = 0;
                 int32_t next_tok = 0;
-                if (did_chained_verify) {
+                if (tree.rows) {
+                    acc = tree.accepted();
+                    next_tok = tree.next();
+                } else if (did_chained_verify) {
                     for (int j = 0; j < verify_k; ++j) {
                         if (verify_out[j] == drafts[j]) ++acc;
                         else break;
@@ -1886,6 +1956,10 @@ class OpenAIServer : public HttpServerBase {
                 const auto extent = mg_metal
                     ? mg_draft_commit(drafts, acc, next_tok, rem, [&](int32_t t) { return tok_.is_stop_token(t); })
                     : MgDraftCommit{acc, std::min(acc + 1, rem), false};
+                if (tree.rows && (extent.emitted != tree.count || extent.accepted != tree.accepted())) {
+                    finish_active_at(0, "Tree DF2 commit mismatch", 500, "server_error", "tree_commit_failed", false);
+                    continue;
+                }
                 acc = extent.accepted;
                 r->spec_steps.fetch_add(1, std::memory_order_relaxed);
                 r->spec_drafted.fetch_add(verify_k, std::memory_order_relaxed);
@@ -1898,22 +1972,24 @@ class OpenAIServer : public HttpServerBase {
                 const int emitted = extent.emitted;
                 if (trace_width) {
                     const int actual = (did_w8_cpu_verify || !is_df2) ? verify_k : cur_k;
-                    const char* source = did_w8_cpu_verify ? "history" : !is_df2 ? "ngram"
+                    const char* source = tree.rows ? tree.source : did_w8_cpu_verify ? "history" : !is_df2 ? "ngram"
                         : did_chained_verify ? "chained" : need_logits_verify ? "sampled" : "df2";
                     width_traces[r->slot_id].append(r->req_id, r->slot_id,
                         {r->pos, rem, planned_k, actual, verify_k, verify_k + 1, acc, emitted, source,
                          mg_width_limit(model_.draft_k, planned_k, actual, verify_k, rem, ctx_rem + 1,
-                                        did_w8_cpu_verify, false), extent.stop});
+                                        did_w8_cpu_verify, false), extent.stop,
+                         tree.depth, tree.branches, tree_reason});
                 }
-                if (emitted < verify_k + 1) model_.rollback_conv_states(emitted);
+                if (!tree.rows && emitted < verify_k + 1) model_.rollback_conv_states(emitted);
                 if (use_inplace_cache && (r->images.empty() || !r->cache_keys.empty())) {
-                    slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id], r->pos + verify_k + 1);
+                    slot_inplace_hwm[r->slot_id] = std::max(slot_inplace_hwm[r->slot_id],
+                                                             r->pos + (tree.rows ? emitted : verify_k + 1));
                     slot_inplace_toks[r->slot_id].insert(
                         slot_inplace_toks[r->slot_id].end(),
                         verify_in,
                         verify_in + emitted);
                 }
-                model_.commit_dspark_context(emitted, r->pos);
+                if (!tree.rows) model_.commit_dspark_context(emitted, r->pos);
                 note_dspark(r->slot_id, r->pos, r->pos + emitted);
                 if (is_df2) {
                     double round_ms = std::chrono::duration<double, std::milli>(

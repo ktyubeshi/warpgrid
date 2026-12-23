@@ -5798,6 +5798,21 @@ kernel void mg_qk_norm_rope_kv_write_batch(
     }
 }
 
+// A tree row has its own logical timeline. The prefix ends immediately
+// before the anchor. Each subsequent position names one verified ancestor.
+// x = depth, y = one four-bit scratch row per depth, including the anchor.
+// The ordinary specialization has no tree arguments or extra memory reads.
+struct MgTreeKV {
+    device const uint2* paths;
+    device const bfloat* keys;
+    device const bfloat* values;
+};
+
+MG_INL uint mg_tree_row(uint2 path, uint depth) {
+    return (path.y >> (4u * min(depth, path.x))) & 15u;
+}
+
+template <bool Tree = false>
 inline void mg_attn_head_impl(
     device const bfloat* q_head,
     device const bfloat* gate_head,
@@ -5816,7 +5831,7 @@ inline void mg_attn_head_impl(
     uint tid,
     uint sg_id,
     uint lane,
-    uint tpg)
+    uint tpg, MgTreeKV branch = {}, uint2 path = uint2(0))
 {
     uint k_start = (sliding_window > 0u && pos >= sliding_window) ? (pos - sliding_window + 1u) : 0u;
     uint k_end = pos + 1u;
@@ -5831,13 +5846,21 @@ inline void mg_attn_head_impl(
     for (uint k = k_start + sg_id; k < k_end; k += n_sgs) {
         uint slot_k = k % kv_cap;
         ulong off = (ulong(slot_k) * ulong(Hkv) + ulong(kv_head)) * ulong(HD);
-        float4 kv = float4(reinterpret_cast<device const bfloat4*>(k_cache + off)[lane]);
+        device const bfloat* keys = k_cache + off;
+        device const bfloat* values = v_cache + off;
+        if (Tree && k >= pos - path.x) {
+            const uint row = mg_tree_row(path, k - (pos - path.x));
+            const ulong idx = (ulong(row) * Hkv + kv_head) * HD;
+            keys = branch.keys + idx;
+            values = branch.values + idx;
+        }
+        float4 kv = float4(reinterpret_cast<device const bfloat4*>(keys)[lane]);
         float dot_v = simd_sum(dot(q_reg, kv)) * scale;
         float m_new = max(m_w, dot_v);
         float alpha = exp(m_w - m_new);
         float pv = exp(dot_v - m_new);
         l_w = l_w * alpha + pv;
-        float4 vv = float4(reinterpret_cast<device const bfloat4*>(v_cache + off)[lane]);
+        float4 vv = float4(reinterpret_cast<device const bfloat4*>(values)[lane]);
         o_reg = fma(float4(pv), vv, o_reg * alpha);
         m_w = m_new;
     }
@@ -5897,23 +5920,62 @@ kernel void mg_attn_gated_decode(
         pos, kv_head, p.Hkv, p.HD, p.kv_cap, p.sliding_window, tid, sg_id, lane, tpg2.x);
 }
 
-kernel void mg_attn_gated_decode_splitkv(
+#if __METAL_VERSION__ >= 400
+kernel void mg_tree_decode(
     device const bfloat* q           [[buffer(0)]],
-    device const bfloat* k_cache     [[buffer(1)]],
-    device const bfloat* v_cache     [[buffer(2)]],
-    device float2* part_ml           [[buffer(3)]],
-    device float* part_o             [[buffer(4)]],
-    constant MgAttnSplitKvParams& p  [[buffer(5)]],
-    uint3 tgid                       [[threadgroup_position_in_grid]],
+    device const bfloat* gate        [[buffer(1)]],
+    device const bfloat* k_cache     [[buffer(2)]],
+    device const bfloat* v_cache     [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    constant MgAttnParams& p         [[buffer(5)]],
+    device const uint2* paths           [[buffer(6)]],
+    device const bfloat* tree_k          [[buffer(7)]],
+    device const bfloat* tree_v          [[buffer(8)]],
+    uint2 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]],
     uint sg_id                       [[simdgroup_index_in_threadgroup]],
-    uint lane                        [[thread_index_in_simdgroup]])
+    uint lane                        [[thread_index_in_simdgroup]],
+    uint2 tpg2                       [[threads_per_threadgroup]])
+{
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.Hq || t >= p.T) return;
+    threadgroup float sh_m[4];
+    threadgroup float sh_l[4];
+    threadgroup float sh_o[4 * 128];
+    uint2 path = paths[t];
+    uint pos = p.start_pos + path.x;
+    uint kv_head = h / (p.Hq / p.Hkv);
+    ulong q_off = (ulong(t) * ulong(p.Hq) + ulong(h)) * ulong(p.HD);
+    ulong base_slot = ulong(p.slot_id) * p.slot_stride;
+    mg_attn_head_impl<true>(
+        q + q_off, gate + q_off, k_cache + base_slot, v_cache + base_slot, out + q_off,
+        sh_m, sh_l, sh_o,
+        pos, kv_head, p.Hkv, p.HD, p.kv_cap, p.sliding_window, tid, sg_id, lane, tpg2.x,
+        {paths, tree_k, tree_v}, path);
+}
+#endif
+
+template <bool Tree>
+MG_INL void mg_attn_gated_decode_splitkv_impl(
+    device const bfloat* q,
+    device const bfloat* k_cache,
+    device const bfloat* v_cache,
+    device float2* part_ml,
+    device float* part_o,
+    constant MgAttnSplitKvParams& p,
+    uint3 tgid,
+    uint sg_id,
+    uint lane,
+    MgTreeKV branch)
 {
     uint h = tgid.x * 4u + sg_id;
     uint t = tgid.y;
     uint sp = tgid.z;
     if (h >= p.Hq || t >= p.T || sp >= p.num_splits || p.HD != 128u) return;
 
-    uint pos = p.start_pos + t;
+    const uint2 path = Tree ? branch.paths[t] : uint2(t, 0u);
+    uint pos = p.start_pos + path.x;
     uint k_start = (p.sliding_window > 0u && pos >= p.sliding_window) ? (pos - p.sliding_window + 1u) : 0u;
     uint k_end = pos + 1u;
     uint kv_len = k_end - k_start;
@@ -5938,13 +6000,21 @@ kernel void mg_attn_gated_decode_splitkv(
     uint slot_k = ks % p.kv_cap;
     for (uint k = ks; k < ke; ++k) {
         ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul;
-        float4 kv = float4(reinterpret_cast<device const bfloat4*>(k_cache + off)[lane]);
+        device const bfloat* keys = k_cache + off;
+        device const bfloat* values = v_cache + off;
+        if (Tree && k >= p.start_pos) {
+            const uint row = mg_tree_row(path, k - (p.start_pos));
+            const ulong idx = (ulong(row) * p.Hkv + kv_head) * 128ul;
+            keys = branch.keys + idx;
+            values = branch.values + idx;
+        }
+        float4 kv = float4(reinterpret_cast<device const bfloat4*>(keys)[lane]);
         float dot_v = simd_sum(dot(q_reg, kv)) * scale;
         float m_new = max(m_w, dot_v);
         float alpha = (l_w > 0.0f) ? exp(m_w - m_new) : 0.0f;
         float pv = exp(dot_v - m_new);
         l_w = l_w * alpha + pv;
-        float4 vv = float4(reinterpret_cast<device const bfloat4*>(v_cache + off)[lane]);
+        float4 vv = float4(reinterpret_cast<device const bfloat4*>(values)[lane]);
         o_reg = fma(float4(pv), vv, o_reg * alpha);
         m_w = m_new;
         if (++slot_k == p.kv_cap) slot_k = 0u;
@@ -5952,6 +6022,41 @@ kernel void mg_attn_gated_decode_splitkv(
     if (lane == 0u) part_ml[part_idx] = float2(m_w, l_w);
     reinterpret_cast<device float4*>(part_o + part_idx * 128ul)[lane] = o_reg;
 }
+
+kernel void mg_attn_gated_decode_splitkv(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* k_cache     [[buffer(1)]],
+    device const bfloat* v_cache     [[buffer(2)]],
+    device float2* part_ml           [[buffer(3)]],
+    device float* part_o             [[buffer(4)]],
+    constant MgAttnSplitKvParams& p  [[buffer(5)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    mg_attn_gated_decode_splitkv_impl<false>(
+        q, k_cache, v_cache, part_ml, part_o, p, tgid, sg_id, lane, {});
+}
+
+#if __METAL_VERSION__ >= 400
+kernel void mg_tree_decode_splitkv(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* k_cache     [[buffer(1)]],
+    device const bfloat* v_cache     [[buffer(2)]],
+    device float2* part_ml           [[buffer(3)]],
+    device float* part_o             [[buffer(4)]],
+    constant MgAttnSplitKvParams& p  [[buffer(5)]],
+    device const uint2* paths           [[buffer(6)]],
+    device const bfloat* tree_k          [[buffer(7)]],
+    device const bfloat* tree_v          [[buffer(8)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint sg_id                       [[simdgroup_index_in_threadgroup]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    mg_attn_gated_decode_splitkv_impl<true>(
+        q, k_cache, v_cache, part_ml, part_o, p, tgid, sg_id, lane, {paths, tree_k, tree_v});
+}
+#endif
 
 kernel void mg_attn_gated_decode_reduce(
     device const float2* part_ml     [[buffer(0)]],
@@ -6437,17 +6542,25 @@ kernel void mg_attn_gqa_splitkv_reduce(
     reinterpret_cast<device bfloat4*>(out + q_off)[lane] = bfloat4((o_all * inv_l) * sig);
 }
 
-kernel void mg_attn_gqa_sram_32x64(
-    device const bfloat* q           [[buffer(0)]],
-    device const bfloat* gate        [[buffer(1)]],
-    device const bfloat* k_cache     [[buffer(2)]],
-    device const bfloat* v_cache     [[buffer(3)]],
-    device bfloat* out               [[buffer(4)]],
-    device float2* part_ml           [[buffer(5)]],
-    device float* part_o             [[buffer(6)]],
-    constant MgAttnGqaParams& p      [[buffer(7)]],
-    uint3 tgid                       [[threadgroup_position_in_grid]],
-    uint tid                         [[thread_index_in_threadgroup]])
+template <bool Tree>
+MG_INL void mg_attn_gqa_sram_32x64_impl(
+    device const bfloat* q,
+    device const bfloat* gate,
+    device const bfloat* k_cache,
+    device const bfloat* v_cache,
+    device bfloat* out,
+    device float2* part_ml,
+    device float* part_o,
+    constant MgAttnGqaParams& p,
+    uint3 tgid,
+    uint tid,
+    threadgroup bfloat* sQ,
+    threadgroup bfloat* sKV,
+    threadgroup bfloat* sP,
+    threadgroup float* sM,
+    threadgroup float* sL,
+    threadgroup float* sAlpha,
+    MgTreeKV branch)
 {
     constexpr uint HD = 128u;
     constexpr uint MT = 32u;
@@ -6459,13 +6572,17 @@ kernel void mg_attn_gqa_sram_32x64(
     uint G = p.Hq / p.Hkv;
     if (G == 0u || G > MT || (MT % G) != 0u) return;
     uint B_t = MT / G;
-    uint q_base = tgid.y * B_t;
+    // One node per tree group. Its prefix split boundaries are those
+    // of the equal-width chain at this depth, independent of row order.
+    uint q_base = Tree ? tgid.y : tgid.y * B_t;
     if (q_base >= p.T) return;
-    uint nt = min(B_t, p.T - q_base);
+    uint nt = Tree ? 1u : min(B_t, p.T - q_base);
     uint valid_rows = nt * G;
 
-    uint min_pos = p.start_pos + q_base;
-    uint max_pos = p.start_pos + q_base + nt - 1u;
+    const uint2 path = Tree ? branch.paths[q_base] : uint2(q_base, 0u);
+    const uint tile = Tree ? path.x / B_t * B_t : q_base;
+    uint min_pos = p.start_pos + tile;
+    uint max_pos = min_pos + min(B_t, p.T - tile) - 1u;
     uint k_begin = (p.sliding_window > 0u && min_pos >= p.sliding_window) ? (min_pos - p.sliding_window + 1u) : 0u;
     uint k_limit = max_pos + 1u;
     uint n_kv_tiles = (k_limit - k_begin + BK - 1u) / BK;
@@ -6499,12 +6616,6 @@ kernel void mg_attn_gqa_sram_32x64(
     float scale2 = rsqrt(float(HD)) * 1.4426950408889634f;
     ulong base_slot = ulong(p.slot_id) * p.slot_stride;
 
-    threadgroup bfloat sQ[MT * HD];
-    threadgroup bfloat sKV[BK * HD];
-    threadgroup bfloat sP[MT * BK];
-    threadgroup float sM[MT];
-    threadgroup float sL[MT];
-    threadgroup float sAlpha[MT];
 
     uint r_load = tid >> 3u;
     uint c_load = (tid & 7u) * 16u;
@@ -6545,7 +6656,7 @@ kernel void mg_attn_gqa_sram_32x64(
     uint sub_c = tid & 7u;
     uint j0 = sub_c * 8u;
     uint row_dt = q_row / G;
-    uint qp = p.start_pos + q_base + row_dt;
+    uint qp = p.start_pos + path.x + row_dt;
     uint q_k_start = (p.sliding_window > 0u && qp >= p.sliding_window) ? (qp - p.sliding_window + 1u) : 0u;
 
     for (uint kp0 = ks; kp0 < ke; kp0 += BK) {
@@ -6556,7 +6667,12 @@ kernel void mg_attn_gqa_sram_32x64(
             if (rr < n_kv) {
                 uint slot_k = (kp0 + rr) % p.kv_cap;
                 ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_load);
-                device const bfloat4* kp4 = reinterpret_cast<device const bfloat4*>(k_cache + off);
+                device const bfloat* src = k_cache + off;
+                if (Tree && kp0 + rr >= p.start_pos) {
+                    const uint row = mg_tree_row(path, kp0 + rr - p.start_pos);
+                    src = branch.keys + (ulong(row) * p.Hkv + kv_head) * 128ul + c_load;
+                }
+                device const bfloat4* kp4 = reinterpret_cast<device const bfloat4*>(src);
                 kv_dst4[0] = kp4[0]; kv_dst4[1] = kp4[1]; kv_dst4[2] = kp4[2]; kv_dst4[3] = kp4[3];
             } else {
                 kv_dst4[0] = bfloat4(0.0bf); kv_dst4[1] = bfloat4(0.0bf); kv_dst4[2] = bfloat4(0.0bf); kv_dst4[3] = bfloat4(0.0bf);
@@ -6649,7 +6765,12 @@ kernel void mg_attn_gqa_sram_32x64(
             if (rr < n_kv) {
                 uint slot_k = (kp0 + rr) % p.kv_cap;
                 ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_load);
-                device const bfloat4* vp4 = reinterpret_cast<device const bfloat4*>(v_cache + off);
+                device const bfloat* src = v_cache + off;
+                if (Tree && kp0 + rr >= p.start_pos) {
+                    const uint row = mg_tree_row(path, kp0 + rr - p.start_pos);
+                    src = branch.values + (ulong(row) * p.Hkv + kv_head) * 128ul + c_load;
+                }
+                device const bfloat4* vp4 = reinterpret_cast<device const bfloat4*>(src);
                 kv_dst4[0] = vp4[0]; kv_dst4[1] = vp4[1]; kv_dst4[2] = vp4[2]; kv_dst4[3] = vp4[3];
             } else {
                 kv_dst4[0] = bfloat4(0.0bf); kv_dst4[1] = bfloat4(0.0bf); kv_dst4[2] = bfloat4(0.0bf); kv_dst4[3] = bfloat4(0.0bf);
@@ -6709,6 +6830,59 @@ kernel void mg_attn_gqa_sram_32x64(
         }
     }
 }
+
+kernel void mg_attn_gqa_sram_32x64(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* gate        [[buffer(1)]],
+    device const bfloat* k_cache     [[buffer(2)]],
+    device const bfloat* v_cache     [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    device float2* part_ml           [[buffer(5)]],
+    device float* part_o             [[buffer(6)]],
+    constant MgAttnGqaParams& p      [[buffer(7)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    constexpr uint MT = 32u, BK = 64u, HD = 128u;
+    threadgroup bfloat sQ[MT * HD];
+    threadgroup bfloat sKV[BK * HD];
+    threadgroup bfloat sP[MT * BK];
+    threadgroup float sM[MT];
+    threadgroup float sL[MT];
+    threadgroup float sAlpha[MT];
+    mg_attn_gqa_sram_32x64_impl<false>(
+        q, gate, k_cache, v_cache, out, part_ml, part_o, p, tgid, tid,
+        sQ, sKV, sP, sM, sL, sAlpha, {});
+}
+
+#if __METAL_VERSION__ >= 400
+kernel void mg_tree_gqa_sram_32x64(
+    device const bfloat* q           [[buffer(0)]],
+    device const bfloat* gate        [[buffer(1)]],
+    device const bfloat* k_cache     [[buffer(2)]],
+    device const bfloat* v_cache     [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    device float2* part_ml           [[buffer(5)]],
+    device float* part_o             [[buffer(6)]],
+    constant MgAttnGqaParams& p      [[buffer(7)]],
+    device const uint2* paths           [[buffer(8)]],
+    device const bfloat* tree_k          [[buffer(9)]],
+    device const bfloat* tree_v          [[buffer(10)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    constexpr uint MT = 32u, BK = 64u, HD = 128u;
+    threadgroup bfloat sQ[MT * HD];
+    threadgroup bfloat sKV[BK * HD];
+    threadgroup bfloat sP[MT * BK];
+    threadgroup float sM[MT];
+    threadgroup float sL[MT];
+    threadgroup float sAlpha[MT];
+    mg_attn_gqa_sram_32x64_impl<true>(
+        q, gate, k_cache, v_cache, out, part_ml, part_o, p, tgid, tid,
+        sQ, sKV, sP, sM, sL, sAlpha, {paths, tree_k, tree_v});
+}
+#endif
 
 // Single-slot, unsplit full attention. K and V are dense [position,2,128].
 // Cap each view at this query group's causal end to exclude stale cache rows.
@@ -6891,17 +7065,24 @@ kernel void mg_attn_gqa_direct_64x64(
     }
 }
 
-kernel void mg_attn_gqa_devq_64x64(
-    device const bfloat* q_gqa       [[buffer(0)]],
-    device const bfloat* gate        [[buffer(1)]],
-    device const bfloat* k_cache     [[buffer(2)]],
-    device const bfloat* v_cache     [[buffer(3)]],
-    device bfloat* out               [[buffer(4)]],
-    device float2* part_ml           [[buffer(5)]],
-    device float* part_o             [[buffer(6)]],
-    constant MgAttnGqaParams& p      [[buffer(7)]],
-    uint3 tgid                       [[threadgroup_position_in_grid]],
-    uint tid                         [[thread_index_in_threadgroup]])
+template <bool Tree>
+MG_INL void mg_attn_gqa_devq_64x64_impl(
+    device const bfloat* q_gqa,
+    device const bfloat* gate,
+    device const bfloat* k_cache,
+    device const bfloat* v_cache,
+    device bfloat* out,
+    device float2* part_ml,
+    device float* part_o,
+    constant MgAttnGqaParams& p,
+    uint3 tgid,
+    uint tid,
+    threadgroup bfloat* sKV,
+    threadgroup bfloat* sP,
+    threadgroup float* sM,
+    threadgroup float* sL,
+    threadgroup float* sAlpha,
+    MgTreeKV branch)
 {
     constexpr uint HD = 128u;
     constexpr uint MT = 64u;
@@ -6913,13 +7094,17 @@ kernel void mg_attn_gqa_devq_64x64(
     uint G = p.Hq / p.Hkv;
     if (G == 0u || G > MT || (MT % G) != 0u) return;
     uint B_t = MT / G;
-    uint q_base = tgid.y * B_t;
+    // One node per tree group. Its prefix split boundaries are those
+    // of the equal-width chain at this depth, independent of row order.
+    uint q_base = Tree ? tgid.y : tgid.y * B_t;
     if (q_base >= p.T) return;
-    uint nt = min(B_t, p.T - q_base);
+    uint nt = Tree ? 1u : min(B_t, p.T - q_base);
     uint valid_rows = nt * G;
 
-    uint min_pos = p.start_pos + q_base;
-    uint max_pos = p.start_pos + q_base + nt - 1u;
+    const uint2 path = Tree ? branch.paths[q_base] : uint2(q_base, 0u);
+    const uint tile = Tree ? path.x / B_t * B_t : q_base;
+    uint min_pos = p.start_pos + tile;
+    uint max_pos = min_pos + min(B_t, p.T - tile) - 1u;
     uint k_begin = (p.sliding_window > 0u && min_pos >= p.sliding_window) ? (min_pos - p.sliding_window + 1u) : 0u;
     uint k_limit = max_pos + 1u;
     uint n_kv_tiles = (k_limit - k_begin + BK - 1u) / BK;
@@ -6956,11 +7141,6 @@ kernel void mg_attn_gqa_devq_64x64(
     float scale2 = rsqrt(float(HD)) * 1.4426950408889634f;
     ulong base_slot = ulong(p.slot_id) * p.slot_stride;
 
-    threadgroup bfloat sKV[BK * HD];
-    threadgroup bfloat sP[MT * BK];
-    threadgroup float sM[MT];
-    threadgroup float sL[MT];
-    threadgroup float sAlpha[MT];
 
     if (tid < MT) {
         sM[tid] = -FLT_MAX;
@@ -6993,7 +7173,7 @@ kernel void mg_attn_gqa_devq_64x64(
     uint sub_c = tid & 3u;
     uint j0 = sub_c * 16u;
     uint row_dt = q_row / G;
-    uint qp = p.start_pos + q_base + row_dt;
+    uint qp = p.start_pos + path.x + row_dt;
     uint q_k_start = (p.sliding_window > 0u && qp >= p.sliding_window) ? (qp - p.sliding_window + 1u) : 0u;
 
     for (uint kp0 = ks; kp0 < ke; kp0 += BK) {
@@ -7004,7 +7184,12 @@ kernel void mg_attn_gqa_devq_64x64(
             if (rr < n_kv) {
                 uint slot_k = (kp0 + rr) % p.kv_cap;
                 ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_load);
-                device const bfloat4* kp4 = reinterpret_cast<device const bfloat4*>(k_cache + off);
+                device const bfloat* src = k_cache + off;
+                if (Tree && kp0 + rr >= p.start_pos) {
+                    const uint row = mg_tree_row(path, kp0 + rr - p.start_pos);
+                    src = branch.keys + (ulong(row) * p.Hkv + kv_head) * 128ul + c_load;
+                }
+                device const bfloat4* kp4 = reinterpret_cast<device const bfloat4*>(src);
                 kv_dst4[0] = kp4[0]; kv_dst4[1] = kp4[1]; kv_dst4[2] = kp4[2]; kv_dst4[3] = kp4[3];
             } else {
                 kv_dst4[0] = bfloat4(0.0bf); kv_dst4[1] = bfloat4(0.0bf); kv_dst4[2] = bfloat4(0.0bf); kv_dst4[3] = bfloat4(0.0bf);
@@ -7095,7 +7280,12 @@ kernel void mg_attn_gqa_devq_64x64(
             if (rr < n_kv) {
                 uint slot_k = (kp0 + rr) % p.kv_cap;
                 ulong off = base_slot + (ulong(slot_k) * ulong(p.Hkv) + ulong(kv_head)) * 128ul + ulong(c_load);
-                device const bfloat4* vp4 = reinterpret_cast<device const bfloat4*>(v_cache + off);
+                device const bfloat* src = v_cache + off;
+                if (Tree && kp0 + rr >= p.start_pos) {
+                    const uint row = mg_tree_row(path, kp0 + rr - p.start_pos);
+                    src = branch.values + (ulong(row) * p.Hkv + kv_head) * 128ul + c_load;
+                }
+                device const bfloat4* vp4 = reinterpret_cast<device const bfloat4*>(src);
                 kv_dst4[0] = vp4[0]; kv_dst4[1] = vp4[1]; kv_dst4[2] = vp4[2]; kv_dst4[3] = vp4[3];
             } else {
                 kv_dst4[0] = bfloat4(0.0bf); kv_dst4[1] = bfloat4(0.0bf); kv_dst4[2] = bfloat4(0.0bf); kv_dst4[3] = bfloat4(0.0bf);
@@ -7155,6 +7345,57 @@ kernel void mg_attn_gqa_devq_64x64(
         }
     }
 }
+
+kernel void mg_attn_gqa_devq_64x64(
+    device const bfloat* q_gqa       [[buffer(0)]],
+    device const bfloat* gate        [[buffer(1)]],
+    device const bfloat* k_cache     [[buffer(2)]],
+    device const bfloat* v_cache     [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    device float2* part_ml           [[buffer(5)]],
+    device float* part_o             [[buffer(6)]],
+    constant MgAttnGqaParams& p      [[buffer(7)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    constexpr uint MT = 64u, BK = 64u, HD = 128u;
+    threadgroup bfloat sKV[BK * HD];
+    threadgroup bfloat sP[MT * BK];
+    threadgroup float sM[MT];
+    threadgroup float sL[MT];
+    threadgroup float sAlpha[MT];
+    mg_attn_gqa_devq_64x64_impl<false>(
+        q_gqa, gate, k_cache, v_cache, out, part_ml, part_o, p, tgid, tid,
+        sKV, sP, sM, sL, sAlpha, {});
+}
+
+#if __METAL_VERSION__ >= 400
+kernel void mg_tree_gqa_devq_64x64(
+    device const bfloat* q_gqa       [[buffer(0)]],
+    device const bfloat* gate        [[buffer(1)]],
+    device const bfloat* k_cache     [[buffer(2)]],
+    device const bfloat* v_cache     [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    device float2* part_ml           [[buffer(5)]],
+    device float* part_o             [[buffer(6)]],
+    constant MgAttnGqaParams& p      [[buffer(7)]],
+    device const uint2* paths           [[buffer(8)]],
+    device const bfloat* tree_k          [[buffer(9)]],
+    device const bfloat* tree_v          [[buffer(10)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    constexpr uint MT = 64u, BK = 64u, HD = 128u;
+    threadgroup bfloat sKV[BK * HD];
+    threadgroup bfloat sP[MT * BK];
+    threadgroup float sM[MT];
+    threadgroup float sL[MT];
+    threadgroup float sAlpha[MT];
+    mg_attn_gqa_devq_64x64_impl<true>(
+        q_gqa, gate, k_cache, v_cache, out, part_ml, part_o, p, tgid, tid,
+        sKV, sP, sM, sL, sAlpha, {paths, tree_k, tree_v});
+}
+#endif
 #else
 kernel void mg_attn_gated_prefill(
     device const bfloat* q           [[buffer(0)]],
@@ -8511,4 +8752,8 @@ kernel void mg_df2_block_attn_gqa_32x64(
         }
     }
 }
+#endif
+
+#if __METAL_VERSION__ >= 400 && defined(MG_TREE_KERNELS)
+#include "tree_ops.metal"
 #endif

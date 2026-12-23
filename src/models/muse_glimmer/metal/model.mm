@@ -27,6 +27,9 @@
 #include <thread>
 #include <unordered_set>
 
+#include "models/muse_glimmer/tree_plan.hpp"
+#include <utility>
+
 namespace ink {
 
 namespace {
@@ -871,6 +874,38 @@ struct MuseGlimmerModel::Impl {
         uint32_t num_splits = 1u;
         uint32_t split_stride = 0u;
     };
+    // Allocated once, only for a supported, explicitly requested single-slot run.
+    struct TreeBuffers {
+        id<MTLComputePipelineState> score = nil, build = nil, prepare = nil, qk = nil;
+        id<MTLComputePipelineState> decode = nil, split = nil, sram = nil, devq = nil;
+        id<MTLComputePipelineState> gather = nil, gather_taps = nil;
+        id<MTLBuffer> k = nil, v = nil, scores = nil, plan = nil, paths = nil, ready = nil;
+        TreePlanParams params{};
+        uint32_t rows = 0, sequence = 0;
+        bool busy = false;
+        std::string trace_json;
+        size_t layer_bytes() const { return size_t(rows) * 256 * sizeof(uint16_t); }
+    };
+    std::unique_ptr<TreeBuffers> tree;
+
+    // In-flight hooks may run arbitrary CPU code. While a Tree-enabled
+    // model lends its scratch to any route, reject reentry before changing
+    // cache state, replacing buffers or exposing pending readbacks.
+    void require_tree_idle() const {
+        if (tree && tree->busy)
+            throw std::logic_error("inconsistent Tree DF2 round state (reentrant model access)");
+    }
+    struct TreeScratchScope {
+        TreeBuffers* owner;
+        explicit TreeScratchScope(Impl& p) : owner(p.tree.get()) {
+            p.require_tree_idle();
+            if (owner) owner->busy = true;
+        }
+        TreeScratchScope(const TreeScratchScope&) = delete;
+        TreeScratchScope& operator=(const TreeScratchScope&) = delete;
+        ~TreeScratchScope() { if (owner) owner->busy = false; }
+    };
+
     struct ShortTile {
         int pos = 0, rows = 0;
         uint32_t cold_rows = 0;
@@ -1016,6 +1051,7 @@ struct MuseGlimmerModel::Impl {
     uint64_t light_prepack_qkvg_calls = 0;
     uint64_t light_prepack_weight_bytes = 0;
     uint64_t light_df2_chained_calls = 0;
+    uint64_t tree_split_calls = 0, tree_cpu_calls = 0, tree_gpu_calls = 0;
     uint64_t light_target_verify_calls = 0;
     uint64_t light_qkvg_fused_reduce_calls = 0;
     uint64_t light_qkvg_fused_reduce_decode_calls = 0;
@@ -1141,6 +1177,7 @@ struct MuseGlimmerModel::Impl {
         light_prepack_qkvg_calls = 0;
         light_prepack_weight_bytes = 0;
         light_df2_chained_calls = 0;
+        tree_split_calls = tree_cpu_calls = tree_gpu_calls = 0;
         light_target_verify_calls = 0;
         w9_direct_calls = 0;
         w10_calls = 0;
@@ -4177,6 +4214,7 @@ struct MuseGlimmerModel::Impl {
         p_attn_gqa_devq64 = nil;
         p_attn_gqa_direct = nil;
         p_attn_gqa_reduce = nil;
+        tree.reset();
         p_df2_select_top16 = nil;
         int4_psos = {};
         clear_all_prepack_buffers();
@@ -4332,6 +4370,9 @@ struct MuseGlimmerModel::Impl {
         d.light_prepack_qkvg_calls = light_prepack_qkvg_calls;
         d.light_prepack_weight_bytes = light_prepack_weight_bytes;
         d.light_df2_chained_calls = light_df2_chained_calls;
+        d.tree_split_calls = tree_split_calls;
+        d.tree_cpu_calls = tree_cpu_calls;
+        d.tree_gpu_calls = tree_gpu_calls;
         d.light_target_verify_calls = light_target_verify_calls;
         d.w9_flat = w9_flat;
         d.w9_flat_calls = w9_flat_calls;
@@ -5023,11 +5064,153 @@ struct MuseGlimmerModel::Impl {
         return TapWriteResult{};
     }
 
+    // Keep the unmodified projection and reduction choices for this width.
+    // The live target ring is read-only until a validated path is committed.
+    void encode_tree_attention(id<MTLComputeCommandEncoder> enc, const MetalLayerWeights& w,
+                               const MuseGlimmerConfig& cfg, uint32_t pos, size_t layer) {
+        auto& x = *tree;
+        const uint32_t rows = x.rows, window = w.is_sliding ? cfg.sliding_window : 0;
+        const auto plan = make_attn_plan(w, cfg, rows, pos, 32, 2, 128, gqa_attn_mode);
+        const bool devq = plan.kernel == MgAttnKernel::GqaDevq64;
+        const bool gqa = devq || plan.kernel == MgAttnKernel::GqaSram32;
+        const uint32_t splits = plan.splits_actual, grouped = devq;
+        if ((!gqa && plan.kernel != MgAttnKernel::LegacyDecode) || !splits ||
+            (splits > 1 && (!plan.uses_reduce || size_t(rows) * splits > attn_scratch_records_per_head(32))))
+            throw std::logic_error("unsupported tree attention partition");
+        record_attn_plan_trace(plan);
+        const size_t off = layer * x.layer_bytes();
+        MgQkRopeParams qk{rows, pos, 32, 2, 128, w.kv_cap, 0, w.slot_stride,
+                          w.rope_theta, cfg.rms_norm_eps, cfg.qk_scale_factor};
+        [enc setComputePipelineState:x.qk];
+        [enc setBuffer:d_q offset:0 atIndex:0];
+        [enc setBuffer:d_k offset:0 atIndex:1];
+        [enc setBuffer:d_v offset:0 atIndex:2];
+        [enc setBuffer:x.k offset:off atIndex:3];
+        [enc setBuffer:x.v offset:off atIndex:4];
+        [enc setBytes:&qk length:sizeof(qk) atIndex:5];
+        [enc setBuffer:x.paths offset:0 atIndex:6];
+        [enc setBuffer:d_q_gqa offset:0 atIndex:7];
+        [enc setBytes:&grouped length:sizeof(grouped) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(34, rows, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        const auto bind_path = [&](int first) {
+            [enc setBuffer:x.paths offset:0 atIndex:first];
+            [enc setBuffer:x.k offset:off atIndex:first+1];
+            [enc setBuffer:x.v offset:off atIndex:first+2];
+        };
+        const auto reduce = [&](id<MTLComputePipelineState> pipeline, const auto& params) {
+            [enc setComputePipelineState:pipeline];
+            [enc setBuffer:d_attn_part_ml offset:0 atIndex:0];
+            [enc setBuffer:d_attn_part_o offset:0 atIndex:1];
+            [enc setBuffer:d_gate offset:0 atIndex:2];
+            [enc setBuffer:d_attn_out offset:0 atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(8, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+        if (gqa) {
+            MgAttnGqaParams a{w.slot_stride, rows, pos, 32, 2, 128, w.kv_cap, window,
+                              0, splits, rows, gqa_balanced_split_enabled ? 1u : 0u, 0};
+            [enc setComputePipelineState:(devq ? x.devq : x.sram)];
+            [enc setBuffer:(devq ? d_q_gqa : d_q) offset:0 atIndex:0];
+            [enc setBuffer:d_gate offset:0 atIndex:1];
+            [enc setBuffer:w.k_cache offset:0 atIndex:2];
+            [enc setBuffer:w.v_cache offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBuffer:d_attn_part_ml offset:0 atIndex:5];
+            [enc setBuffer:d_attn_part_o offset:0 atIndex:6];
+            [enc setBytes:&a length:sizeof(a) atIndex:7];
+            bind_path(8);
+            [enc dispatchThreadgroups:MTLSizeMake(2, rows, splits) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            if (splits > 1) reduce(p_attn_gqa_reduce, a);
+        } else if (splits > 1) {
+            MgAttnSplitKvParams a{w.slot_stride, rows, pos, 32, 2, 128, w.kv_cap, window, 0, splits, 0};
+            [enc setComputePipelineState:x.split];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:w.k_cache offset:0 atIndex:1];
+            [enc setBuffer:w.v_cache offset:0 atIndex:2];
+            [enc setBuffer:d_attn_part_ml offset:0 atIndex:3];
+            [enc setBuffer:d_attn_part_o offset:0 atIndex:4];
+            [enc setBytes:&a length:sizeof(a) atIndex:5];
+            bind_path(6);
+            [enc dispatchThreadgroups:MTLSizeMake(8, rows, splits) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            reduce(p_attn_d_reduce, a);
+        } else {
+            MgAttnParams a{rows, pos, 32, 2, 128, w.kv_cap, window, 0, w.slot_stride};
+            [enc setComputePipelineState:x.decode];
+            [enc setBuffer:d_q offset:0 atIndex:0];
+            [enc setBuffer:d_gate offset:0 atIndex:1];
+            [enc setBuffer:w.k_cache offset:0 atIndex:2];
+            [enc setBuffer:w.v_cache offset:0 atIndex:3];
+            [enc setBuffer:d_attn_out offset:0 atIndex:4];
+            [enc setBytes:&a length:sizeof(a) atIndex:5];
+            bind_path(6);
+            [enc dispatchThreadgroups:MTLSizeMake(32, rows, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+    }
+
+    void encode_tree_gather(id<MTLComputeCommandEncoder> enc, const TreeDecision& walk,
+                            const MuseGlimmerConfig& cfg, uint32_t pos) {
+        const auto& x = *tree;
+        struct Params { uint32_t count, capacity, pos, rows, path[8]; };
+        static_assert(sizeof(Params) == 48 && offsetof(Params, path) == 16);
+        Params g{walk.count, 0, pos, x.rows, {}};
+        if (!walk.valid || !walk.count || walk.count > 8)
+            throw std::logic_error("invalid tree path count");
+        for (uint32_t j = 0; j < walk.count; ++j) {
+            if (walk.path[j] >= x.rows) throw std::logic_error("invalid tree path index");
+            g.path[j] = walk.path[j];
+        }
+        [enc setComputePipelineState:x.gather];
+        for (size_t l = 0; l < layers.size(); ++l) {
+            const auto& w = layers[l];
+            g.capacity = w.kv_cap;
+            const size_t off = l * x.layer_bytes();
+            [enc setBuffer:x.k offset:off atIndex:0];
+            [enc setBuffer:x.v offset:off atIndex:1];
+            [enc setBuffer:w.k_cache offset:0 atIndex:2];
+            [enc setBuffer:w.v_cache offset:0 atIndex:3];
+            [enc setBytes:&g length:sizeof(g) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(1, g.count, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+        uint32_t shape[]{uint32_t(df2_aux_stride), uint32_t(cfg.hidden_size / 4)};
+        [enc setComputePipelineState:x.gather_taps];
+        [enc setBuffer:b_aux_taps offset:0 atIndex:0];
+        [enc setBytes:&g length:sizeof(g) atIndex:1];
+        [enc setBytes:shape length:sizeof(shape) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((shape[1]+127)/128, g.count, df2_target_layer_ids.size())
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        // The ordinary DFlash2 encoder consumes these compact taps exactly
+        // once, in the same ordered command as the target cache gather.
+        encode_df2_commit_context(enc, PendingDf2Commit{true, int(g.count), int(pos), 0, 0, 0});
+    }
+
+    void encode_tree_rows(id<MTLComputeCommandEncoder> enc, const MuseGlimmerConfig& cfg,
+                          int pos, bool logits) {
+        auto& x = *tree;
+        if (!x.sequence || pos < 0 || (x.rows != 8 && x.rows != 16) || size_t(df2_aux_stride) < x.rows + 16)
+            throw std::logic_error("invalid tree scratch state");
+        const uint32_t data[]{x.rows, uint32_t(cfg.vocab_size), x.sequence, uint32_t(x.params.anchor)};
+        [enc setComputePipelineState:x.prepare];
+        [enc setBuffer:x.plan offset:0 atIndex:0];
+        [enc setBuffer:d_tokens offset:0 atIndex:1];
+        [enc setBuffer:x.paths offset:0 atIndex:2];
+        [enc setBuffer:x.ready offset:0 atIndex:3];
+        [enc setBytes:data length:sizeof(data) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        encode_forward_single_slot_enc(enc, cfg, x.rows, uint32_t(pos), 0,
+            logits ? MgOutputNeed::AllLogits : MgOutputNeed::AllGreedy, 16, 0, -1, 0, true);
+    }
+
     void encode_forward_single_slot_enc(id<MTLComputeCommandEncoder> enc,
                                         const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                         uint32_t slot_id, MgOutputNeed need,
                                         uint32_t aux_row_offset = 0u,
-                                        int first_layer = 0, int layer_end = -1, uint32_t cold_rows = 0) {
+                                        int first_layer = 0, int layer_end = -1, uint32_t cold_rows = 0,
+                                        bool tree_verify = false) {
+        if (tree_verify && (!tree || T != tree->rows || slot_id || aux_row_offset != 16 || cold_rows ||
+            first_layer || layer_end != -1 ||
+            (need != MgOutputNeed::AllGreedy && need != MgOutputNeed::AllLogits)))
+            throw std::logic_error("invalid tree verification scope");
         if (layer_end < 0) layer_end = cfg.num_hidden_layers;
         const bool all_logits = (need == MgOutputNeed::AllLogits || need == MgOutputNeed::AllGreedy);
         const bool want_output = (need != MgOutputNeed::KvOnly);
@@ -5080,7 +5263,8 @@ struct MuseGlimmerModel::Impl {
             parity_capture(enc, l, "v", d_v, KVdim);
             parity_capture(enc, l, "gate", d_gate, Qdim);
 #endif
-            encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, cold_rows);
+            if (tree_verify) encode_tree_attention(enc, lw, cfg, start_pos, size_t(l));
+            else encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD, cold_rows);
 #ifdef WARPGRID_MG_PARITY_PROBE
             parity_capture(enc, l, "attention", d_attn_out, Qdim);
 #ifdef WARPGRID_MG_O_REPLAY
@@ -5188,6 +5372,7 @@ struct MuseGlimmerModel::Impl {
     template<class Encode>
     bool submit_forward_layers(int layers, int limit, uint32_t T, uint32_t start_pos, Encode encode,
                                const std::atomic<bool>* cancelled = nullptr) {
+        TreeScratchScope scratch(*this);
         auto hook = std::move(inflight_hook);
         inflight_hook = nullptr;
         int first = 0;
@@ -5596,6 +5781,8 @@ static int mg_checked_aux_stride(size_t rows, uint32_t hidden) {
 }
 
 void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
+    impl_->require_tree_idle();
+    tree_config_ = {};
     auto t0 = std::chrono::steady_clock::now();
     impl_->optional_pso_status.clear();
     impl_->reset_trace();
@@ -7113,6 +7300,7 @@ void MuseGlimmerModel::fill_runtime_profile(RuntimeProfile& p) const {
 }
 
 void MuseGlimmerModel::begin_bench_trial(bool count_dispatches) {
+    impl_->require_tree_idle();
     impl_->saved_trace_dispatch = impl_->trace_dispatch;
     impl_->bench_trial_active = true;
     impl_->reset_trace();
@@ -7121,14 +7309,17 @@ void MuseGlimmerModel::begin_bench_trial(bool count_dispatches) {
 }
 
 void MuseGlimmerModel::mark_bench_decode_start() {
+    impl_->require_tree_idle();
     impl_->in_decode_phase = true;
 }
 
 void MuseGlimmerModel::flush_pending_dspark_commit() {
+    impl_->require_tree_idle();
     impl_->flush_pending_df2_commit();
 }
 
 MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::end_bench_trial() {
+    impl_->require_tree_idle();
     impl_->flush_pending_df2_commit();
     BenchDiagnostics d;
     impl_->fill_diagnostics(d);
@@ -7140,6 +7331,7 @@ MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::end_bench_trial() {
 }
 
 const float* MuseGlimmerModel::last_prefill_logits() const {
+    impl_->require_tree_idle();
     return static_cast<const float*>(impl_->d_logits_f32.contents);
 }
 
@@ -7150,6 +7342,7 @@ MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::startup_diagnostics() const
 }
 
 void MuseGlimmerModel::reset_cache(int slot_id) {
+    impl_->require_tree_idle();
     if (slot_id < 0 || slot_id >= max_slots) return;
     impl_->flush_pending_df2_commit();
     impl_->slot_ngram_hist[(size_t)slot_id].clear();
@@ -7361,6 +7554,7 @@ bool MuseGlimmerModel::supports_fine_tiled_append() const {
 
 MuseGlimmerModel::ShortTiledPrefillScope
 MuseGlimmerModel::fine_tiled_append_scope(int base, int previous, int pos, int rows, int slot, int prompt_end) {
+    impl_->require_tree_idle();
     if (impl_->short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
     if (slot || prompt_end > max_seq_len ||
         !mg_fine_append_resume(base, previous, pos, pos, rows, prompt_end))
@@ -7410,6 +7604,7 @@ bool MuseGlimmerModel::supports_fine_tiled_edit() const {
 MuseGlimmerModel::ShortTiledPrefillScope
 MuseGlimmerModel::fine_tiled_edit_scope(int base, int previous, int lcp, int pos, int rows,
                                        int slot, int prompt_end) {
+    impl_->require_tree_idle();
     if (impl_->short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
     if (slot || prompt_end > max_seq_len ||
         !mg_fine_edit_resume(base, previous, lcp, pos, pos, rows, prompt_end))
@@ -7446,6 +7641,7 @@ bool MuseGlimmerModel::supports_first_tiled_append(int alignment) const {
 MuseGlimmerModel::ShortTiledPrefillScope
 MuseGlimmerModel::first_tiled_append_scope(int base, int previous, int pos, int rows, int slot,
                                           int prompt_end, int alignment) {
+    impl_->require_tree_idle();
     auto& p = *impl_;
     if (p.short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
     if (slot || prompt_end > max_seq_len ||
@@ -7489,6 +7685,7 @@ bool MuseGlimmerModel::supports_direct_tiled_append(int panel) const {
 MuseGlimmerModel::ShortTiledPrefillScope
 MuseGlimmerModel::direct_tiled_append_scope(int base, int previous, int pos, int rows, int slot,
                                            int prompt_end, int panel) {
+    impl_->require_tree_idle();
     auto& p = *impl_;
     if (p.short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
     if (slot || prompt_end > max_seq_len || (panel != 32 && panel != 64) ||
@@ -7547,6 +7744,7 @@ MuseGlimmerModel::ShortTiledPrefillScope::operator=(ShortTiledPrefillScope&& fro
 
 MuseGlimmerModel::ShortTiledPrefillScope
 MuseGlimmerModel::short_tiled_prefill_scope(int base, int pos, int rows, int slot) {
+    impl_->require_tree_idle();
     if (impl_->short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
     if (slot || base < 0 || base % kMgReuseChunk || max_seq_len < kMgReuseChunk ||
         base > max_seq_len - kMgReuseChunk || rows <= 0 || rows >= kMgReuseMinRows ||
@@ -7560,6 +7758,7 @@ MuseGlimmerModel::short_tiled_prefill_scope(int base, int pos, int rows, int slo
 
 MuseGlimmerModel::ShortTiledPrefillScope
 MuseGlimmerModel::short_final_tiled_prefill_scope(int base, int pos, int rows, int slot, int prompt_end) {
+    impl_->require_tree_idle();
     if (impl_->short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
     static_assert(Impl::kPrefillMpp32Min == kMgReuseMinPartialRows);
     // A later chunk starts at or beyond the DevQ64 threshold. Skipping
@@ -7580,10 +7779,12 @@ int MuseGlimmerModel::dspark_kv_cap() const {
 }
 
 void MuseGlimmerModel::set_inflight_hook(std::function<void()> fn) {
+    impl_->require_tree_idle();
     impl_->inflight_hook = std::move(fn);
 }
 
 void MuseGlimmerModel::set_slot_block_table(int slot_id, const int32_t* blocks, int num_blocks) {
+    impl_->require_tree_idle();
     if (slot_id < 0 || slot_id >= max_slots) return;
     if ((size_t)slot_id >= impl_->slot_block_table.size()) return;
     if (blocks && num_blocks > 0) {
@@ -7594,6 +7795,7 @@ void MuseGlimmerModel::set_slot_block_table(int slot_id, const int32_t* blocks, 
 }
 
 bool MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id, bool include_df2) {
+    impl_->require_tree_idle();
     if (num_snapshots <= 0 || (!impl_->full_layer_ids.empty() && impl_->kv_pool_k.empty())) return false;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return false;
     if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return false;
@@ -7773,6 +7975,7 @@ bool MuseGlimmerModel::save_boundary_snapshot(int slot_id, int snap_id, bool inc
 }
 
 bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id, int expected_pos, bool require_df2) {
+    impl_->require_tree_idle();
     if (num_snapshots <= 0 || (!impl_->full_layer_ids.empty() && impl_->kv_pool_k.empty())) return false;
     if (slot_id < 0 || slot_id >= max_slots || snap_id < 0 || snap_id >= num_snapshots) return false;
     if ((size_t)snap_id >= impl_->snapshots.size() || (size_t)slot_id >= impl_->slot_block_table.size()) return false;
@@ -7971,6 +8174,7 @@ void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start
 
 bool MuseGlimmerModel::forward_kv_only_checked(const int32_t* h_tokens, int T, int start_pos, int slot_id,
                                                int cancel_layers, const std::atomic<bool>* cancelled) {
+    impl_->require_tree_idle();
     impl_->short_tile.validate(start_pos, T, slot_id, true);
     if (cancel_layers && (!cancelled || (cancel_layers != 4 && cancel_layers != 8 && cancel_layers != 16) ||
         slot_id || T != kMgReuseChunk || start_pos % kMgReuseChunk || impl_->short_tile.rows ||
@@ -8030,6 +8234,7 @@ bool MuseGlimmerModel::forward_kv_only_checked(const int32_t* h_tokens, int T, i
 }
 
 int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    impl_->require_tree_idle();
     impl_->short_tile.validate(start_pos, T, slot_id);
     if (T == 0) return 0;
     mg_check_target_span(*this, slot_id, start_pos, T);
@@ -8080,6 +8285,7 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
 
 void MuseGlimmerModel::forward_logits(
     const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
+    impl_->require_tree_idle();
     impl_->short_tile.validate(start_pos, T, slot_id);
     if (T == 0) return;
     mg_check_target_span(*this, slot_id, start_pos, T);
@@ -8132,6 +8338,7 @@ void MuseGlimmerModel::forward_logits(
 void MuseGlimmerModel::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int32_t* h_out_tokens) {
+    impl_->require_tree_idle();
     if (B == 0) return;
     mg_check_target_batch(*this, B, 1, h_slots, h_positions, impl_->df2_loaded, impl_->df2_aux_stride);
     if (!h_tokens || !h_out_tokens) throw std::invalid_argument("MuseGlimmer missing decode buffers");
@@ -8162,6 +8369,7 @@ void MuseGlimmerModel::forward_batch_decode_greedy(
 void MuseGlimmerModel::forward_batch_decode_logits(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, std::vector<float>& h_logits_flat) {
+    impl_->require_tree_idle();
     if (B == 0) return;
     mg_check_target_batch(*this, B, 1, h_slots, h_positions, impl_->df2_loaded, impl_->df2_aux_stride);
     if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing decode buffers");
@@ -8196,6 +8404,7 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
     const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
     const int* top_ks, const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers) {
+    impl_->require_tree_idle();
     if (B == 0) return;
     std::vector<float> logits_flat;
     forward_batch_decode_logits(h_tokens, h_slots, h_positions, B, logits_flat);
@@ -8220,6 +8429,7 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
 }
 
 void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_id, int aux_tok_offset) {
+    impl_->require_tree_idle();
     auto& tile = impl_->short_tile;
     if (tile.rows && (!tile.forwarded || tile.committed || aux_tok_offset || slot_id ||
                       count != tile.rows || start_pos != tile.pos))
@@ -8259,6 +8469,7 @@ void MuseGlimmerModel::commit_dspark_context(int count, int start_pos, int slot_
 void MuseGlimmerModel::commit_dspark_context_batch(
     const int32_t* counts, const int32_t* start_pos,
     const int32_t* slot_ids, const int32_t* aux_tok_offsets, int B) {
+    impl_->require_tree_idle();
     for (int b = 0; b < B; ++b) {
         commit_dspark_context(counts[b], start_pos[b], slot_ids[b], aux_tok_offsets ? aux_tok_offsets[b] : 0);
     }
@@ -8269,6 +8480,7 @@ bool MuseGlimmerModel::has_pending_dspark_commit() const {
 }
 
 bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n, bool reset) {
+    impl_->require_tree_idle();
     if (impl_->df2_loaded || slot_id < 0 || slot_id >= max_slots) return false;
     auto& h = impl_->slot_ngram_hist[(size_t)slot_id];
     if (reset) {
@@ -8283,6 +8495,7 @@ bool MuseGlimmerModel::spec_seed_history(int slot_id, const int32_t* toks, int n
 
 int MuseGlimmerModel::try_draft_tokens(
     int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id) {
+    impl_->require_tree_idle();
     if (impl_->df2_loaded) {
         if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
         if (anchor_pos < 0 || anchor_pos >= max_seq_len) return 0;
@@ -8306,6 +8519,7 @@ int MuseGlimmerModel::try_draft_tokens(
 void MuseGlimmerModel::draft_tokens(
     int32_t anchor_tok, int anchor_pos, int num_draft, int32_t* h_out_drafts, int slot_id,
     const DFlash2SelectParams* sel_params, DraftTokenDist* h_out_q) {
+    impl_->require_tree_idle();
     if (!impl_->df2_loaded) {
         (void)try_draft_tokens(anchor_tok, anchor_pos, num_draft, h_out_drafts, slot_id);
         return;
@@ -8568,6 +8782,7 @@ void MuseGlimmerModel::draft_tokens_batch(
     const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
     int B_seq, int num_draft, int32_t* h_out_drafts,
     const DFlash2SelectParams* h_sel_params, DraftTokenDist* h_out_q) {
+    impl_->require_tree_idle();
     if (B_seq <= 0 || num_draft <= 0 || !h_out_drafts) return;
     if (B_seq > max_slots || !h_anchors || !h_pos || !h_slots)
         throw std::out_of_range("MuseGlimmer invalid draft batch");
@@ -8585,6 +8800,7 @@ std::string MuseGlimmerModel::df2_shadow_json(
     int32_t anchor, int nd, const int32_t* drafts,
     const std::function<bool(int32_t)>& stop) const {
 #pragma clang fp contract(off)
+    Impl::TreeScratchScope scratch(*impl_);
     if (!impl_->df2_loaded || !drafts || nd < 1 || nd >= impl_->df2_block ||
         nd > 15 || anchor < 0 || anchor >= cfg.vocab_size)
         throw std::runtime_error("invalid DF2 shadow round");
@@ -8635,9 +8851,294 @@ std::string MuseGlimmerModel::df2_shadow_json(
     return out.str() + "]";
 }
 
+void MuseGlimmerModel::configure_df2_tree(int32_t eos, int32_t eos_alt, bool can_collect_shadow) {
+    impl_->require_tree_idle();
+    auto& p = *impl_;
+    if (p.tree) throw std::logic_error("Tree DF2 configured twice");
+    const char* mode = std::getenv("WARPGRID_MG_TREE_MODE");
+    auto c = mg_parse_tree_config(mode, std::getenv("WARPGRID_MG_TREE_NODES"),
+                                   std::getenv("WARPGRID_MG_TREE_TRACE"), std::getenv("WARPGRID_MG_W14_TREE"));
+    const int rows = c.nodes + 1;
+    const auto policy = MgSpecPolicy(muse_glimmer_parse_spec_policy_env(std::getenv("WARPGRID_MG_SPEC_POLICY")).mode);
+    const auto route = parse_mg_w8_route_env(std::getenv("WARPGRID_MG_W8_ROUTE"));
+    const char* lookup = std::getenv("WARPGRID_MG_LOOKUP");
+    if (c.trace && !can_collect_shadow)
+        throw std::invalid_argument("TREE_TRACE requires a diagnostic --bench-jsonl run");
+    if (c.requested == MgTreeMode::Shadow) {
+        if (!can_collect_shadow || !p.df2_loaded)
+            throw std::invalid_argument("TREE_MODE=shadow requires DF2 and --bench-jsonl");
+        c.effective = c.requested;
+        c.reason = "ok";
+    } else if (c.requested == MgTreeMode::Off) {
+        c.reason = "off";
+    } else if (!p.df2_loaded || p.df2_block <= 7 || draft_k != 7 || !p.p_df2_select_top16 ||
+               p.df2_sel_rank < 1 || p.df2_sel_rank > 512 ||
+               p.gpu_df2_verify_mode != MgGpuDf2VerifyMode::Chained) {
+        c.reason = "draft";
+    } else if (spec_ngram || route.mode != MgW8RouteMode::Off ||
+               (lookup && *lookup && std::strcmp(lookup, "off") != 0)) {
+        c.reason = "route";
+    } else if (policy != MgSpecPolicy::Fixed && !(policy == MgSpecPolicy::Auto && prefers_fixed_spec_k())) {
+        c.reason = "policy";
+    } else if (p.linear_multi_m_max != 3u || p.sg8_mode != -1 || p.verify_v2_min_m != 9u ||
+               p.gate_up_sg8_mode != MgGateUpSg8Mode::TwoPlane) {
+        // Keep the M3 Ultra INT4 profile's original M=8 and M=16 dispatch.
+        c.reason = "projection";
+    } else if (max_slots != 1 || num_snapshots || profile_stages || max_batch_tokens != 2048 ||
+               !p.metal4_lib || !p.has_int4_weights || p.has_nvfp4_weights ||
+               cfg.num_hidden_layers != 52 || cfg.vocab_size != 202048 ||
+               !supports_fine_tiled_append()) {
+        c.reason = "profile";
+    } else if (rows == 16 && !p.p_attn_gqa_sram32) {
+        // At M=16 the short-prefix planner needs the ordinary SRAM32 PSO.
+        // Its fallback is legacy prefill, which cannot mask sibling nodes.
+        c.reason = "attention";
+    } else if (target_verify_capacity < rows || p.df2_aux_stride < 16 + rows ||
+               p.d_out_ids.length < size_t(rows) * sizeof(int32_t) || p.df2_kv_cap < 8 ||
+               p.df2_top_i.length < kMgTreeIdCount * 4 || p.df2_top_v.length < kMgTreeIdCount * 4) {
+        c.reason = "capacity";
+    } else {
+        // Top IDs index both BF16 codebooks. load_bf16 checks the dtype
+        // but a short tensor cannot be safely reused by the ordinary chain.
+        const size_t row_bytes = size_t(p.df2_sel_rank) * sizeof(uint16_t);
+        if (p.df2_sel_pred_cb.length < size_t(cfg.vocab_size) * row_bytes ||
+            p.df2_sel_succ_cb.length < size_t(cfg.vocab_size) * row_bytes ||
+            p.df2_sel_hproj.length < size_t(p.df2_hidden) * row_bytes ||
+            p.df2_h_sel.length < 7u * row_bytes)
+            throw std::invalid_argument("invalid Tree DF2 selector storage");
+        auto buffers = std::make_unique<Impl::TreeBuffers>();
+        auto& x = *buffers;
+        x.rows = uint32_t(rows);
+        x.params = {0, uint32_t(cfg.vocab_size), uint32_t(c.nodes), 7, 0, {}};
+        for (int32_t stop : {eos, eos_alt}) {
+            if (stop < 0 || (x.params.stop_count && stop == x.params.stop_ids[0])) continue;
+            if (stop >= cfg.vocab_size) throw std::invalid_argument("invalid Tree DF2 stop token");
+            x.params.stop_ids[x.params.stop_count++] = stop;
+        }
+        const auto load = [&](const char* name, NSUInteger threads) -> id<MTLComputePipelineState> {
+            auto ps = p.make_pso_optional(name);
+            return ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= threads ? ps : nil;
+        };
+        x.score = load("mg_tree_scores", 256);
+        x.build = load("mg_tree_build", kMgTreeBuildThreads);
+        x.prepare = load("mg_tree_prepare", 32);
+        x.qk = load("mg_tree_qk", 32);
+        x.decode = load("mg_tree_decode", 128);
+        x.split = load("mg_tree_decode_splitkv", 128);
+        x.sram = load("mg_tree_gqa_sram_32x64", 256);
+        x.devq = load("mg_tree_gqa_devq_64x64", 256);
+        x.gather = load("mg_tree_gather_kv", 64);
+        x.gather_taps = load("mg_tree_gather_taps", 128);
+        if (!x.score || !x.build || !x.prepare || !x.qk || !x.decode || !x.split ||
+            !x.sram || !x.devq || !x.gather || !x.gather_taps) {
+            c.reason = "pipeline";
+        } else {
+            x.k = p.alloc_private(x.layer_bytes() * p.layers.size());
+            x.v = p.alloc_private(x.layer_bytes() * p.layers.size());
+            x.scores = p.alloc_shared(kMgTreeScoreCount * sizeof(float));
+            x.plan = p.alloc_shared(sizeof(TreePlan));
+            x.ready = p.alloc_shared(x.rows * sizeof(uint32_t));
+            x.paths = p.alloc_private(x.rows * 2 * sizeof(uint32_t));
+            c.scratch_bytes = x.k.length + x.v.length + x.scores.length +
+                              x.plan.length + x.ready.length + x.paths.length;
+            c.effective = c.requested;
+            c.reason = "ok";
+            p.tree = std::move(buffers);
+        }
+    }
+    tree_config_ = c;
+    if (mode || c.trace)
+        fprintf(stderr, "[mg-tree-startup] requested=%s effective=%s nodes=%d reason=%s scratch_bytes=%llu depth=7 capacity=%d\n",
+                mg_tree_mode_name(c.requested), mg_tree_mode_name(c.effective), c.nodes, c.reason,
+                (unsigned long long)c.scratch_bytes, target_verify_capacity);
+}
+
+std::string MuseGlimmerModel::df2_tree_trace_json() const {
+    impl_->require_tree_idle();
+    return impl_->tree && tree_config_.trace ? impl_->tree->trace_json : std::string{};
+}
+
+bool MuseGlimmerModel::run_df2_tree_round(int32_t anchor, int pos, int k, int remaining, int slot,
+                                          MgTreeRound& result, const std::atomic<bool>* cancelled) {
+    Impl::TreeScratchScope scratch(*impl_);
+    result = {};
+    auto& p = *impl_;
+    if (!tree_config_.active() || !p.tree ||
+        !mg_tree_fits(anchor, cfg.vocab_size, pos, max_seq_len, k, remaining, slot,
+                      p.tree->rows, target_verify_capacity, p.df2_aux_stride)) return false;
+    auto& x = *p.tree;
+    if (p.short_tile.rows || p.df2_precommitted_len.at(0))
+        throw std::logic_error("inconsistent Tree DF2 round state");
+    // Claim this round's callback before anything that can cancel or fail.
+    // An unsupported attempt returns above so an ordinary chain can use it.
+    auto hook = std::exchange(p.inflight_hook, nullptr);
+    x.trace_json.clear();
+    const auto stop = [&]() {
+        if (!cancelled || !cancelled->load(std::memory_order_relaxed)) return false;
+        result.cancelled = true;
+        return true;
+    };
+    if (stop()) return true;
+    @autoreleasepool {
+        using Clock = std::chrono::steady_clock;
+        const auto mode = tree_config_.effective;
+        const bool chain = mode == MgTreeMode::Split, gpu = mode == MgTreeMode::Gpu;
+        const bool trace = tree_config_.trace;
+        auto stamp = trace ? Clock::now() : Clock::time_point{};
+        const auto elapsed = [&]() {
+            if (!trace) return 0.0;
+            auto now = Clock::now();
+            return std::chrono::duration<double, std::milli>(now - std::exchange(stamp, now)).count();
+        };
+        const auto finish = [&](id<MTLCommandBuffer> command, const char* label) {
+            [command waitUntilCompleted];
+            p.record_cb_completed(command);
+            mg_require_completed(command, label);
+        };
+        if (++x.sequence == 0) {
+            std::memset(x.ready.contents, 0, x.ready.length);
+            ++x.sequence;
+        }
+        x.params.anchor = anchor;
+        auto cb = [p.queue commandBuffer];
+        auto enc = mg_checked_compute(cb, "Metal Tree DF2 draft");
+        p.encode_pending_df2_commit(enc);
+        const int nd = p.encode_df2_draft_to_topk(enc, cfg, anchor, pos, k, slot);
+        if (nd != 7) throw std::logic_error("unexpected Tree DF2 draft width");
+        MgDf2SelectParams sp{7, uint32_t(p.df2_sel_rank), uint32_t(cfg.vocab_size), anchor, 0};
+        [enc setComputePipelineState:x.score];
+        [enc setBuffer:p.df2_top_v offset:0 atIndex:0];
+        [enc setBuffer:p.df2_top_i offset:0 atIndex:1];
+        [enc setBuffer:p.df2_h_sel offset:0 atIndex:2];
+        [enc setBuffer:p.df2_sel_pred_cb offset:0 atIndex:3];
+        [enc setBuffer:p.df2_sel_succ_cb offset:0 atIndex:4];
+        [enc setBuffer:x.scores offset:0 atIndex:5];
+        [enc setBytes:&sp length:sizeof(sp) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(kMgTreeScoreCount / 16, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        const std::span<const int32_t> ids(static_cast<const int32_t*>(p.df2_top_i.contents), kMgTreeIdCount);
+        const std::span<const float> scores(static_cast<const float*>(x.scores.contents), kMgTreeScoreCount);
+        TreePlan plan{};
+        double submit = 0, wait = 0, search = 0;
+        if (gpu) {
+            [enc setComputePipelineState:x.build];
+            [enc setBuffer:p.df2_top_i offset:0 atIndex:0];
+            [enc setBuffer:x.scores offset:0 atIndex:1];
+            [enc setBuffer:x.plan offset:0 atIndex:2];
+            [enc setBytes:&x.params length:sizeof(x.params) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(kMgTreeBuildThreads, 1, 1)];
+        } else {
+            [enc endEncoding];
+            [cb commit];
+            submit = elapsed();
+            finish(cb, "Metal Tree DF2 scores");
+            wait = elapsed();
+            if (stop()) return true;
+            const bool valid = chain ? mg_tree_build_chain(plan, x.params, ids, scores)
+                                     : mg_tree_build(plan, x.params, ids, scores);
+            if (!valid) throw std::runtime_error("invalid Tree DF2 scores " + std::to_string(plan.error));
+            std::memcpy(x.plan.contents, &plan, sizeof(plan));
+            search = elapsed();
+            cb = [p.queue commandBuffer];
+            enc = mg_checked_compute(cb, "Metal Tree DF2 verify");
+        }
+        p.encode_tree_rows(enc, cfg, pos, false);
+        [enc endEncoding];
+        [cb commit];
+        const double verify_submit = elapsed();
+        // As with the chained path, do not publish results or leave a live
+        // command behind if the user callback throws.
+        std::exception_ptr error;
+        if (hook) {
+            try { hook(); } catch (...) { error = std::current_exception(); }
+        }
+        finish(cb, "Metal Tree DF2 verify");
+        const double verify_wait = elapsed();
+        if (error) std::rethrow_exception(error);
+        if (stop()) return true;
+        if (gpu) std::memcpy(&plan, x.plan.contents, sizeof(plan));
+        const auto* ready = static_cast<const uint32_t*>(x.ready.contents);
+        if (!std::all_of(ready, ready + x.rows, [&](uint32_t v) { return v == x.sequence; }) ||
+            !mg_tree_validate_sources(plan, x.params, ids, scores, chain))
+            throw std::runtime_error("invalid Tree DF2 plan " + std::to_string(plan.error));
+        const std::span<const int32_t> target(static_cast<const int32_t*>(p.d_out_ids.contents), x.rows);
+        TreeDecision walk{};
+        if (!mg_tree_walk(walk, plan, x.params, target, uint32_t(remaining), chain))
+            throw std::runtime_error("invalid Tree DF2 walk " + std::to_string(walk.error));
+        const double walk_ms = elapsed();
+        if (stop()) return true;
+        cb = [p.queue commandBuffer];
+        enc = mg_checked_compute(cb, "Metal Tree DF2 gather");
+        p.encode_tree_gather(enc, walk, cfg, uint32_t(pos));
+        [enc endEncoding];
+        [cb commit];
+        finish(cb, "Metal Tree DF2 gather");
+        const double gather = elapsed();
+        if (stop()) return true;
+
+        if (chain) ++p.tree_split_calls;
+        else if (gpu) ++p.tree_gpu_calls;
+        else ++p.tree_cpu_calls;
+        result.rows = int(x.rows);
+        result.count = int(walk.count);
+        result.depth = int(plan.max_depth);
+        result.source = chain ? "df2_split" : gpu ? "tree_gpu" : "tree_cpu";
+        int children[kMgTreeMaxRows]{};
+        for (uint32_t i = 1; i < x.rows; ++i)
+            if (++children[plan.node[i].parent] == 2) ++result.branches;
+        for (uint32_t i = 0; i < walk.count; ++i) {
+            const auto& n = plan.node[walk.path[i]];
+            result.input[i] = n.token;
+            result.output[i] = walk.output[i];
+            if (i && n.source_rank) ++result.nonfirst;
+        }
+        if (trace) {
+            std::ostringstream os;
+            os.precision(std::numeric_limits<float>::max_digits10);
+            const auto array = [&](const auto* data, uint32_t n) {
+                os << '[';
+                for (uint32_t i = 0; i < n; ++i) os << (i ? "," : "") << data[i];
+                os << ']';
+            };
+            os << ",\"pos\":" << pos << ",\"levels\":[";
+            for (int l = 0; l < 7; ++l) {
+                os << (l ? "," : "") << "{\"ids\":";
+                array(ids.data() + 16 * l, 16);
+                os << ",\"scores\":[";
+                for (int j = 0; j < (l ? 16 : 1); ++j) {
+                    if (j) os << ',';
+                    array(scores.data() + (l ? 16 + (l - 1) * 256 + j * 16 : 0), 16);
+                }
+                os << "]}";
+            }
+            os << "],\"nodes\":[";
+            for (uint32_t i = 0; i < x.rows; ++i) {
+                const auto& node = plan.node[i];
+                os << (i ? "," : "") << "{\"token\":" << node.token << ",\"parent\":" << node.parent
+                   << ",\"depth\":" << node.depth << ",\"rank\":" << node.source_rank
+                   << ",\"mask\":" << node.ancestors_lo << '}';
+            }
+            os << "],\"target\":";
+            array(target.data(), x.rows);
+            os << ",\"path\":";
+            array(walk.path, walk.count);
+            os << ",\"output\":";
+            array(walk.output, walk.count);
+            os << ",\"stops\":";
+            array(x.params.stop_ids, x.params.stop_count);
+            os << ",\"timings_ms\":{\"draft_score_submit\":" << submit << ",\"draft_score_wait\":" << wait
+               << ",\"cpu_search\":" << search << ",\"verify_submit\":" << verify_submit
+               << ",\"verify_wait\":" << verify_wait << ",\"walk\":" << walk_ms << ",\"gather\":" << gather << "}";
+            x.trace_json = os.str();
+        }
+    }
+    return true;
+}
+
 bool MuseGlimmerModel::draft_and_verify_greedy_round(
     int32_t anchor_tok, int start_pos, int k,
     int32_t* h_out_drafts, int32_t* h_out_verify, int slot_id) {
+    Impl::TreeScratchScope scratch(*impl_);
     if (impl_->gpu_df2_verify_mode != MgGpuDf2VerifyMode::Chained ||
         !impl_->df2_loaded || spec_ngram || profile_stages ||
         slot_id != 0 || k < 1 || k >= impl_->df2_block || start_pos < 0 ||
@@ -8708,6 +9209,7 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
 
 void MuseGlimmerModel::forward_verify_greedy(
     const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id) {
+    impl_->require_tree_idle();
     if (L == 0 || !h_tokens || !h_out_tokens) return;
     mg_check_target_batch(*this, 1, L, &slot_id, &start_pos, impl_->df2_loaded, impl_->df2_aux_stride);
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
@@ -8735,6 +9237,7 @@ void MuseGlimmerModel::forward_verify_greedy(
 void MuseGlimmerModel::forward_batch_verify_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int L, int32_t* h_out_tokens) {
+    impl_->require_tree_idle();
     if (B == 0 || L == 0 || !h_tokens || !h_out_tokens) return;
     mg_check_target_batch(*this, B, L, h_slots, h_positions, impl_->df2_loaded, impl_->df2_aux_stride);
     for (int b = 0; b < B; ++b) {
@@ -8753,6 +9256,7 @@ void MuseGlimmerModel::forward_batch_verify_greedy(
 }
 
 void MuseGlimmerModel::rollback_conv_states(int accepted_len, int slot_id) {
+    impl_->require_tree_idle();
     if (!spec_ngram || slot_id < 0 || slot_id >= max_slots) return;
     const int committed = std::max(0, accepted_len);
     const size_t keep = impl_->slot_ngram_pre_verify_len[(size_t)slot_id] + (size_t)committed;
@@ -8760,6 +9264,13 @@ void MuseGlimmerModel::rollback_conv_states(int accepted_len, int slot_id) {
     if (h.size() > keep) h.resize(keep);
     auto& ng = impl_->slot_ngram_gate[(size_t)slot_id];
     if (ng.last_drafted > 0) ngram_gate_record_commit(ng, committed);
+}
+
+void MuseGlimmerModel::rollback_conv_states_batch(const int32_t* h_accepted_lens,
+                                                  const int32_t* h_slot_ids, int B) {
+    impl_->require_tree_idle();
+    for (int b = 0; b < B; ++b)
+        rollback_conv_states(h_accepted_lens[b], h_slot_ids[b]);
 }
 
 SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
@@ -8771,6 +9282,7 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     float min_p,
     const DryRepetitionTracker* dry_tracker,
     int slot_id) {
+    impl_->require_tree_idle();
     (void)draft_dists;
     SpecVerifyResult res{};
     if (L == 0 || !h_tokens) return res;
@@ -8830,6 +9342,7 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
     const std::vector<std::vector<std::pair<double, int32_t>>>* const* draft_dists,
     const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers) {
+    impl_->require_tree_idle();
     (void)draft_dists;
     if (B == 0 || L == 0 || !h_tokens || !h_out_results) return;
     mg_check_target_batch(*this, B, L, h_slots, h_positions, impl_->df2_loaded, impl_->df2_aux_stride);
@@ -8887,10 +9400,12 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
 }
 
 void MuseGlimmerModel::reset_profile() {
+    impl_->require_tree_idle();
     impl_->prof = Impl::StageProfile{};
 }
 
 void MuseGlimmerModel::print_profile() {
+    impl_->require_tree_idle();
     if (impl_->trace_dispatch) impl_->print_dispatch_trace();
     const auto& prof = impl_->prof;
     if (prof.steps <= 0) return;
@@ -10173,6 +10688,7 @@ void run_post_norm_e41_direct_probe(
 } // namespace mg_test_internal
 
 void MuseGlimmerModel::run_prepack_microbench(const std::string& out_json_path) {
+    impl_->require_tree_idle();
     auto* impl = impl_.get();
     if (impl->layers.empty()) {
         throw std::runtime_error("run_prepack_microbench called with no loaded layers");

@@ -3144,6 +3144,11 @@ int main(int argc, char** argv) {
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
 #if defined(WARPGRID_METAL)
+            if (const char* n = std::getenv("WARPGRID_MG_TREE_NODES"); n && *n && std::string_view(n) != "7")
+                throw std::invalid_argument("The current CLI and HTTP routes require TREE_NODES=7");
+            mgmodel.configure_df2_tree(tok.eos_id, tok.eos_alt_id,
+                                         bench_mode && !bench_prefill && !bench_jsonl_path.empty());
+            const auto& tree_cfg = mgmodel.df2_tree_config();
             const auto mg_width = ink::mg_draft_width(draft_k, mgmodel.df2.loaded, spec_ngram, bench_mode,
                                                        ink::kMaxDraftTokens, mgmodel.df2.block_size,
                                                        mgmodel.target_verify_capacity);
@@ -3237,6 +3242,13 @@ int main(int argc, char** argv) {
                    << ",\"opt_profile_req\":\"" << wg_json_escape(sd.opt_profile_req) << "\""
                    << ",\"opt_profile\":\"" << wg_json_escape(sd.opt_profile) << "\""
                    << ",\"gpu_df2_verify\":\"" << wg_json_escape(sd.gpu_df2_verify) << "\""
+                   << ",\"tree_req\":\"" << ink::mg_tree_mode_name(tree_cfg.requested) << "\""
+                   << ",\"tree_eff\":\"" << ink::mg_tree_mode_name(tree_cfg.effective) << "\""
+                   << ",\"tree_reason\":\"" << tree_cfg.reason << "\""
+                   << ",\"tree_nodes\":" << tree_cfg.nodes
+                   << ",\"tree_trace\":" << (tree_cfg.trace ? "true" : "false")
+                   << ",\"tree_scratch_bytes\":" << tree_cfg.scratch_bytes
+                   << ",\"target_verify_capacity\":" << mgmodel.target_verify_capacity
                    << ",\"lookup_req\":\"" << wg_json_escape(lreq) << "\""
                    << ",\"lookup_eff\":\"" << wg_json_escape(leff) << "\""
                    << ",\"lookup_reason\":\"" << wg_json_escape(lreason) << "\""
@@ -3351,6 +3363,9 @@ int main(int argc, char** argv) {
                    << ",\"light_prepack_qkvg_calls\":" << d.light_prepack_qkvg_calls
                    << ",\"light_prepack_weight_bytes\":" << d.light_prepack_weight_bytes
                    << ",\"light_df2_chained_calls\":" << d.light_df2_chained_calls
+                   << ",\"tree_split_calls\":" << d.tree_split_calls
+                   << ",\"tree_cpu_calls\":" << d.tree_cpu_calls
+                   << ",\"tree_gpu_calls\":" << d.tree_gpu_calls
                    << ",\"w9_flat_calls\":" << d.w9_flat_calls
                    << ",\"w10_calls\":" << d.w10_calls
                    << ",\"mlp_panel_gate_calls\":" << d.mlp_panel_gate_calls
@@ -3655,6 +3670,13 @@ int main(int argc, char** argv) {
                              << ",\"int4_fast\":\"" << wg_json_escape(sd.int4_fast) << "\""
                              << ",\"verify_v2\":\"" << wg_json_escape(sd.verify_v2) << "\""
                              << ",\"gpu_df2_verify\":\"" << wg_json_escape(sd.gpu_df2_verify) << "\""
+                             << ",\"tree_req\":\"" << ink::mg_tree_mode_name(tree_cfg.requested) << "\""
+                             << ",\"tree_eff\":\"" << ink::mg_tree_mode_name(tree_cfg.effective) << "\""
+                             << ",\"tree_reason\":\"" << tree_cfg.reason << "\""
+                             << ",\"tree_nodes\":" << tree_cfg.nodes
+                             << ",\"tree_trace\":" << (tree_cfg.trace ? "true" : "false")
+                             << ",\"tree_scratch_bytes\":" << tree_cfg.scratch_bytes
+                             << ",\"target_verify_capacity\":" << mgmodel.target_verify_capacity
                              << ",\"lookup_req\":\"" << wg_json_escape(ink::mg_lookup_mode_name(lookup_env.mode)) << "\""
                              << ",\"lookup_eff\":\"" << wg_json_escape(lookup_eff_str) << "\""
                              << ",\"lookup_reason\":\"" << wg_json_escape(lookup_reason_str) << "\""
@@ -3734,11 +3756,13 @@ int main(int argc, char** argv) {
                         os << "}";
                     };
                     const char* tree_mode = std::getenv("WARPGRID_MG_W14_TREE");
-                    const bool tree_shadow = tree_mode && std::string(tree_mode) == "shadow";
-                    if (tree_mode && *tree_mode && !tree_shadow && std::string(tree_mode) != "off")
+                    const bool w14_shadow = tree_mode && std::string(tree_mode) == "shadow";
+                    const bool tree_shadow = w14_shadow || tree_cfg.effective == ink::MgTreeMode::Shadow;
+                    if (tree_mode && *tree_mode && !w14_shadow && std::string(tree_mode) != "off")
                         throw std::runtime_error("W14_TREE supports only off or shadow");
                     if (tree_shadow && (!jf.is_open() || !has_spec_loop))
                         throw std::runtime_error("DF2 shadow requires --bench-jsonl and speculation");
+                    double warmup_ms = 0;
                     auto run_one_gen = [&](bool log_trial, int trial_idx, int pid) {
                         mgmodel.reset_cache(0);
                         mgmodel.spec_seed_history(0, nullptr, 0, true);
@@ -3822,6 +3846,7 @@ int main(int argc, char** argv) {
                             std::string stop_r;
                             const char* source;
                             int64_t lookup_ns;
+                            int tree_depth, tree_branches, tree_nonfirst;
                         };
                         std::vector<RoundRec> rounds;
                         if (has_spec_loop) {
@@ -3965,6 +3990,7 @@ int main(int argc, char** argv) {
                                 int64_t r_chained_ns = -1;
                                 int64_t r_verify_only_ns = -1;
                                 bool did_chained = false;
+                                ink::MgTreeRound tree;
                                 const char* r_source = "df2_chained";
                                 auto te0 = e22_enabled ? std::chrono::steady_clock::now() : tr0;
 
@@ -4038,7 +4064,22 @@ int main(int argc, char** argv) {
                                                 r_anchor_appended_inflight = true;
                                             });
                                         }
-                                        if (mgmodel.draft_and_verify_greedy_round(round_anchor, pos, cur_dk, drafts.data(), vout.data(), 0)) {
+                                        if (tree_cfg.active() && !e22_enabled && !w8_route.active() &&
+                                            mgmodel.run_df2_tree_round(round_anchor, pos, cur_dk, rem_out, 0, tree)) {
+                                            nd = cur_dk;
+                                            vk = tree.rows - 1;
+                                            did_chained = true;
+                                            std::copy_n(tree.input.begin() + 1, tree.accepted(), drafts.begin());
+                                            vout[size_t(tree.accepted())] = tree.next();
+                                            r_source = tree.source;
+                                            verify_ms = std::chrono::duration<double, std::milli>(
+                                                std::chrono::steady_clock::now() - te0).count();
+                                            if (tree_cfg.trace && log_trial)
+                                                jf << "{\"type\":\"tree_trace\",\"trial_idx\":" << trial_idx
+                                                   << ",\"round_idx\":" << rounds.size()
+                                                   << mgmodel.df2_tree_trace_json() << "}\n";
+                                        } else if (mgmodel.draft_and_verify_greedy_round(
+                                                       round_anchor, pos, cur_dk, drafts.data(), vout.data(), 0)) {
                                             nd = cur_dk;
                                             vk = cur_dk;
                                             did_chained = true;
@@ -4104,15 +4145,20 @@ int main(int argc, char** argv) {
                                         }
                                     }
                                 }
-                                int acc = 0;
-                                while (acc < vk && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
+                                int acc = tree.accepted();
+                                if (!tree.rows)
+                                    while (acc < vk && vout[(size_t)acc] == drafts[(size_t)acc]) ++acc;
                                 auto tr_c0 = std::chrono::steady_clock::now();
                                 const auto extent = ink::mg_draft_commit(drafts.data(), acc, vout[(size_t)acc], rem_out,
                                     [&](int32_t id) { return tok.is_stop_token(id); });
                                 acc = extent.accepted;
                                 const int emitted_kv = extent.emitted;
-                                mgmodel.rollback_conv_states(emitted_kv, 0);
-                                mgmodel.commit_dspark_context(emitted_kv, pos, 0, 0);
+                                if (!tree.rows) {
+                                    mgmodel.rollback_conv_states(emitted_kv, 0);
+                                    mgmodel.commit_dspark_context(emitted_kv, pos, 0, 0);
+                                } else if (emitted_kv != tree.count) {
+                                    throw std::logic_error("Tree DF2 commit length mismatch");
+                                }
                                 auto tr_c1 = std::chrono::steady_clock::now();
                                 const double commit_ms = std::chrono::duration<double, std::milli>(tr_c1 - tr_c0).count();
                                 const int64_t r_commit_ns = e22_enabled
@@ -4239,7 +4285,8 @@ int main(int argc, char** argv) {
                                 pos += emitted_kv;
                                 if (broke_eos) rstop = stop_reason = "eos";
                                 else if (gen_steps + 1 >= bench_tokens) rstop = "length";
-                                if (log_trial) rounds.push_back({planned_dk, cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop, r_source, w8_dec.lookup_ns});
+                                if (log_trial) rounds.push_back({planned_dk, cur_dk, vk, vk + 1, acc, emitted_kv, kept, draft_ms, verify_ms, commit_ms, round_ms, rstop, r_source, w8_dec.lookup_ns,
+                                                                   tree.depth, tree.branches, tree.nonfirst});
                                 if (broke_eos) break;
                             }
                         } else {
@@ -4313,6 +4360,7 @@ int main(int argc, char** argv) {
                                << ",\"phase\":\"gen\""
                                << ",\"wall_ms\":" << w_ms
                                << ",\"index_build_ms\":" << idx_ms
+                               << ",\"warmup_ms\":" << warmup_ms
                                << ",\"request_total_ms\":" << req_ms
                                << ",\"ttft_ms\":" << p_ms
                                << ",\"decode_ms\":" << d_ms
@@ -4339,6 +4387,15 @@ int main(int argc, char** argv) {
                                    << ",\"planned_k\":" << rr.planned_k
                                    << ",\"draft_k\":" << rr.draft_k
                                    << ",\"source\":\"" << rr.source << "\""
+                                   << ",\"tree_reason\":\"" << (rr.tree_depth ? "ok" : tree_cfg.active()
+                                       ? (rr.draft_k < 7 ? "tail" : "route") : tree_cfg.reason) << "\""
+                                   << ",\"tree_nodes\":" << (rr.tree_depth ? tree_cfg.nodes : 0)
+                                   << ",\"tree_depth\":" << rr.tree_depth
+                                   << ",\"tree_branches\":" << rr.tree_branches
+                                   << ",\"tree_nonfirst\":" << rr.tree_nonfirst
+                                   << ",\"accepted_edges\":" << std::max(0, rr.committed - 1)
+                                   << ",\"path_count\":" << rr.committed
+                                   << ",\"kv_rows\":" << (rr.tree_depth ? rr.committed : rr.verify_m)
                                    << ",\"w8_lookup_ns\":" << rr.lookup_ns
                                    << ",\"verify_k\":" << rr.verify_k
                                    << ",\"verify_m\":" << rr.verify_m
@@ -4525,12 +4582,16 @@ int main(int argc, char** argv) {
                                gen_steps, d_ms, gen_steps / std::max(d_ms / 1e3, 1e-9),
                                spec_rounds > 0 ? ", spec" : "");
                     };
+                    const auto warm0 = std::chrono::steady_clock::now();
                     if (bench_warmup_tokens > 0) {
                         const int wn = std::min(bench_warmup_tokens, (int)prompt_ids.size());
                         mgmodel.reset_cache(0);
                         (void)mgmodel.forward_and_greedy(prompt_ids.data(), wn, 0, 0);
                     }
                     for (int wi = 0; wi < bench_warmup; ++wi) run_one_gen(false, -1, -1);
+                    if (bench_warmup || bench_warmup_tokens)
+                        warmup_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - warm0).count();
                     for (int ri = 0; ri < bench_repeats; ++ri) {
                         run_one_gen(true, ri, (bench_pair_id >= 0) ? bench_pair_id : ri);
                     }
@@ -4568,6 +4629,16 @@ int main(int argc, char** argv) {
                         bool did_chained = false;
 #if defined(WARPGRID_METAL)
                         if (k > 0 && !profile_mode && mgmodel.df2.loaded) {
+                            ink::MgTreeRound tree;
+                            if (tree_cfg.active() && mgmodel.run_df2_tree_round(next_tok, pos, k, remaining, 0, tree)) {
+                                gen_ids.insert(gen_ids.end(), tree.output.begin(), tree.output.begin() + tree.count);
+                                ++spec_rounds;
+                                spec_accepted += tree.accepted();
+                                pos += tree.count;
+                                gen_steps += tree.count;
+                                next_tok = tree.next();
+                                continue;
+                            }
                             if (mgmodel.draft_and_verify_greedy_round(next_tok, pos, k, drafts.data(), vout.data(), 0)) {
                                 nd = k;
                                 did_chained = true;
