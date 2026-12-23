@@ -1,0 +1,281 @@
+"""Compare fresh-process timings with independent probe evidence.
+
+Create an explicit build attestation immediately after a paired build.
+
+    python3 tools/mg_wave17_compare.py --link C=BUILD_C --link D=BUILD_D \\
+      --attest-build 'make warpgrid tools/mg_server_probe, default Metal flags' --out links.json
+
+Then pass two output directories from the same mg_wave17_server.py driver.
+
+    python3 tools/mg_wave17_compare.py --normal TIMINGS --probe VALIDATION \\
+      --links links.json --baseline C --out report.json
+
+A probe records IDs for its own requests only. No token digests are assigned
+to ordinary requests. The original mg_wave17.py analyzer stays unchanged.
+"""
+import argparse
+from collections import Counter, defaultdict
+import hashlib
+import json
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+
+if __package__:
+    from . import mg_wave17 as wave
+else:
+    import mg_wave17 as wave
+
+require = wave.require
+OBJECTS = [f"src/models/{name}/metal/model.o" for name in ("inkling", "qwen4", "muse_glimmer", "nemochonk")]
+OBJECTS.append("src/metal/deepseek_v41_metal.o")
+IDS = ("prompt_sha256", "output_sha256")
+RESULT = ("content_sha256", "prompt_tokens", "cached_tokens", "completion_tokens", "finish_reason")
+CONTROLS = ("model_id", "quant_format", "concurrency", "tokens", "cache", "runner_sha256", "input_sha256")
+
+
+def is_sha(value):
+    return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) is not None
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def fingerprint(root, paths):
+    pairs = sorted((name, sha(root / name)) for name in paths)
+    return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
+
+
+def build(root, recipe):
+    """Fingerprint a declared common build. This cannot infer flags from binaries."""
+    def git(*args):
+        return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+    paths = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "Makefile", "src")
+    paths = [name for name in paths.split("\0") if name]
+    require(set(("Makefile", "src/main.cpp", "src/server.hpp")) <= set(paths), "incomplete source tree")
+    normal, probe = root / "warpgrid", root / "tools/mg_server_probe"
+    newest = max((root / name).stat().st_mtime_ns for name in OBJECTS + ["src/main.cpp", "src/server.hpp"])
+    require(newest <= min(normal.stat().st_mtime_ns, probe.stat().st_mtime_ns), "stale binaries or objects")
+    return dict(revision=git("rev-parse", "HEAD"), source_sha256=fingerprint(root, paths),
+                objects_sha256=fingerprint(root, OBJECTS), common_build=recipe,
+                probe_define="WARPGRID_MG_SERVER_PARITY", normal_sha256=sha(normal), probe_sha256=sha(probe))
+
+
+def links(entries, recipe):
+    require(recipe and recipe.strip(), "attest the shared build recipe and flags with --attest-build")
+    trees, result = {}, {}
+    for text in entries:
+        name, sep, path = text.partition("=")
+        require(sep and path and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}", name) and name not in result,
+                "invalid or duplicate build alias")
+        root = Path(path).resolve()
+        if root not in trees:
+            trees[root] = build(root, recipe)
+        result[name] = trees[root]
+    return dict(schema="mg-wave17-links-v1", variants=result)
+
+
+def read_json(path):
+    return json.loads(path.read_text(), object_pairs_hook=wave.unique_fields,
+                      parse_constant=lambda _: require(False, "nonfinite manifest value"))
+
+
+def load(folder, probe):
+    manifest = read_json(folder / "manifest.json")
+    require(manifest.get("process_mode") == "fresh" and is_sha(manifest.get("runner_sha256"))
+            and is_sha(manifest["model_id"]), "missing fresh-process or runner evidence")
+    require(not (folder / "errors.jsonl").exists(), "run contains driver errors")
+    schedule = manifest["schedule"]
+    expected = {(i, lane) for i in range(len(schedule)) for lane in range(manifest["concurrency"])}
+    rows = list(wave.records([folder / "trials.jsonl"]))
+    cells = wave.cells(rows)
+    require(set(cells) == set(manifest["input_sha256"]) and all(map(is_sha, manifest["input_sha256"].values())),
+            "missing prompt digests")
+    groups = defaultdict(list)
+    history = Counter()
+    if any(v["env"].get("WARPGRID_MG_W8_ROUTE", "off") not in ("off", "0", "shadow")
+           for v in manifest["variants"].values()):
+        for event in wave.records([folder / "rounds.jsonl"]):
+            if event["source"] == "history":
+                history[event["run_id"], event["req"]] += 1
+    for i, plan in enumerate(schedule):
+        groups[plan["case_id"], plan["phase"], plan["pair_id"]].append((plan["order"], plan["variant"]))
+    for group in groups.values():
+        require([order for order, _ in group] == list(range(len(group))) and
+                sorted(v for _, v in group) == sorted(manifest["variants"]), "unbalanced process schedule")
+    for row in rows:
+        i = row["run_id"]
+        require(wave.integer(i) and (i, row["lane"]) in expected, "duplicate or unscheduled process/lane")
+        expected.remove((i, row["lane"]))
+        require(all(row[k] == schedule[i][k] for k in ("case_id", "phase", "pair_id", "variant", "order")),
+                "process order or schedule mismatch")
+        flags = manifest["variants"][row["variant"]]
+        first_req = 1 if row["cache"] == "cold" else row["concurrency"] + 1
+        require(row["req"] == first_req + row["lane"], "request sequence is not a fresh-process trial")
+        if (flags["env"].get("WARPGRID_MG_W8_ROUTE", "off") not in ("off", "0", "shadow")
+                and row["phase"] == "measure"):
+            require(row["concurrency"] == 1 and 0 < history[i, row["req"]] <= row["steps"],
+                    "requested W8 route was not exercised")
+        policy = flags["env"].get("WARPGRID_MG_SPEC_POLICY")
+        require(policy in {"plain": (None,), "fixed": ("fixed",), "elastic": ("elastic",),
+                           "adaptive": ("both", "draft_only", "vcap_only")}.get(row["policy"], ()),
+                "unverified or conflicting configured policy")
+        require(flags["assistant"] is None if row["policy"] == "plain" else is_sha(flags["assistant"]),
+                "missing or unexpected assistant fingerprint")
+        require(row["flags"] == dict(flags, id_probe=probe) and row["max_tokens"] == manifest["tokens"] and
+                all(row[k] == manifest[k] for k in ("cache", "model_id", "concurrency", "quant_format")),
+                "sample disagrees with run manifest")
+        require(row["temperature"] == flags["temperature"] == 0 and row["policy"] != "unverified",
+                "need verified greedy samples")
+        require(all((row[k] is not None) == probe for k in IDS) and is_sha(row["content_sha256"]),
+                "wrong source for ID evidence or missing response hash")
+        require(row["visible"] and row["ttft_ms"] and row["ok"] and
+                (row["cache"] == "cold" or (row["warm_parity"] and 0 < row["cached_tokens"] < row["prompt_tokens"])),
+                "failed, invisible, or invalid warm request")
+    require(not expected, "missing scheduled request")
+    return manifest, cells
+
+
+def check_link(link, normal, probe):
+    require(re.fullmatch("[0-9a-f]{40,64}", link["revision"]) and link["common_build"].strip() and
+            is_sha(link["source_sha256"]) and is_sha(link["objects_sha256"]) and
+            link["probe_define"] == "WARPGRID_MG_SERVER_PARITY", "incomplete shared build attestation")
+    require(normal["binary"] != probe["binary"] and all(
+        is_sha(row["binary"]) and link[k] == row["binary"] for row, k in
+        ((normal, "normal_sha256"), (probe, "probe_sha256"))), "unlinked normal or probe binary")
+    require(dict(normal, binary=probe["binary"]) == probe, "probe runtime flags differ")
+
+
+def stable(cell, fields):
+    """One deterministic signature per lane, including all recorded warmups."""
+    signatures = {}
+    for bucket in (cell["measure"], cell["warmup"]):
+        for (_, lane), row in bucket.items():
+            sig = tuple(row.get(k) for k in fields)
+            require(sig == signatures.setdefault(lane, sig), "unstable request or output within a lane")
+    return signatures
+
+
+def compare_case(normal, probe, baseline, flags, allow_width_change, draws, seed):
+    summary = {name: wave.summarize(c) for name, c in normal.items()}
+    ids = {name: wave.summarize(c) for name, c in probe.items()}
+    errors = {}
+    for name in normal:
+        fields = (*wave.CONFIG[1:], "temperature", "seed", *RESULT)
+        reasons = []
+        try:
+            if stable(normal[name], fields) != stable(probe[name], fields):
+                reasons.append("normal_probe_signature_mismatch")
+            stable(probe[name], IDS)
+            stable(normal[name], ("flags",))
+            stable(probe[name], ("flags",))
+        except ValueError:
+            reasons.append("unstable_request_or_output")
+        errors[name] = reasons
+    comparisons = {}
+    for name in normal:
+        if name == baseline:
+            continue
+        a, b = normal[baseline], normal[name]
+        raw = wave.compare(a, b, summary[baseline], summary[name], allow_width_change, draws, seed)
+        proof = wave.compare(probe[baseline], probe[name], ids[baseline], ids[name], allow_width_change, draws, seed)
+        reasons = errors[baseline] + errors[name]
+        reasons.extend("normal_" + x for x in raw["reasons"] if x != "missing_id_hashes")
+        reasons.extend("probe_" + x for x in proof["reasons"])
+        require(raw["id_parity"] is None, "timing requests unexpectedly carry IDs")
+        if proof["id_parity"] is not True:
+            reasons.append("probe_id_parity_unconfirmed")
+        controls = ["context", "chunk", "reasoning_effort", "host_os"]
+        if summary[baseline]["policy"] != "plain" and summary[name]["policy"] != "plain":
+            controls.append("assistant")
+        if any(flags[baseline][k] != flags[name][k] for k in controls):
+            reasons.append("different_execution_controls")
+        result = dict(normal_id_parity=None, normal_missing=raw["missing"], probe_id_parity=proof["id_parity"],
+                      probe_mismatches=proof["mismatches"], normal_mismatches=raw["mismatches"],
+                      probe_pairs=proof["pairs"], timing_process_pairs=raw["pairs"], requests=raw["requests"],
+                      baseline_first_pairs=raw["baseline_first_pairs"], candidate_first_pairs=raw["candidate_first_pairs"],
+                      reasons=sorted(set(reasons)), decode_gain_pct=None, bootstrap95_pct=None,
+                      p95_ttft_change_pct=None, p95_gate=None, decode_gate=None, passes_case_gate=False)
+        comparisons[name] = result
+        if reasons:
+            continue
+        left, right = wave.batches(a["measure"]), wave.batches(b["measure"])
+        if any(not r["decode_tps"] for group in (a, b) for r in group["measure"].values()):
+            result["reasons"].append("missing_decode_rate")
+            continue
+        gains = [median(100 * (y["decode_tps"] / x["decode_tps"] - 1)
+                        for x, y in zip(left[i], right[i])) for i in sorted(left)]
+        interval = wave.bootstrap(gains, draws, seed)
+        gain = median(gains)
+        result.update(decode_gain_pct=gain, bootstrap95_pct=interval)
+        first, second = raw["baseline_first_pairs"], raw["candidate_first_pairs"]
+        if first + second != len(gains) or abs(first - second) > 1:
+            result["reasons"].append("unbalanced_order")
+        if min(summary[k]["warmup_requests"] // summary[k]["concurrency"] for k in (baseline, name)) < 2:
+            result["reasons"].append("fewer_than_two_warmups")
+        if len(gains) < 10:
+            result["reasons"].append("fewer_than_ten_process_pairs")
+        else:
+            result["decode_gate"] = gain >= 3 and interval[0] > 0
+        if summary[baseline]["p95_ready"] and summary[name]["p95_ready"]:
+            old, new = (summary[k]["p95_ttft_ms"] for k in (baseline, name))
+            result.update(p95_ttft_change_pct=100 * (new / old - 1), p95_gate=new <= 1.05 * old)
+        else:
+            result["reasons"].append("fewer_than_thirty_ttft_observations")
+        result["passes_case_gate"] = bool(not result["reasons"] and result["decode_gate"] and result["p95_gate"])
+    return dict(normal=summary, probe=ids, comparisons=comparisons)
+
+
+def analyze(normal, probe, attest, baseline, allow_width_change=False, draws=10000, seed=17):
+    require(wave.integer(draws, 1), "invalid bootstrap count")
+    nm, nc = load(normal, False)
+    pm, pc = load(probe, True)
+    require(all(nm[k] == pm[k] for k in CONTROLS), "different prompts, model, cache, runner or concurrency")
+    names = nm["variants"]
+    require(attest["schema"] == "mg-wave17-links-v1" and set(names) == set(pm["variants"]) and
+            set(names) <= set(attest["variants"]) and baseline in names and len(names) > 1, "missing variant")
+    require({v["binary"] for v in names.values()}.isdisjoint(v["binary"] for v in pm["variants"].values()),
+            "a binary cannot serve both roles")
+    for name in names:
+        check_link(attest["variants"][name], names[name], pm["variants"][name])
+    cases = {wave.case_tag(key): compare_case(nc[key], pc[key], baseline, names, allow_width_change, draws, seed)
+             for key in nc}
+    return dict(baseline=baseline, allow_width_change=allow_width_change, draws=draws, seed=seed,
+                normal_ids_observed=False, evidence="separate_probe", cases=cases)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--link", action="append", default=[], metavar="NAME=BUILD_DIR")
+    parser.add_argument("--attest-build", help="declare same source, compiler flags and linked Metal objects")
+    parser.add_argument("--baseline")
+    parser.add_argument("--allow-width-change", action="store_true")
+    parser.add_argument("--draws", type=int, default=10000)
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--require-gates", action="store_true", help="exit 1 if any case gate is false")
+    for key in ("normal", "probe", "links", "out"):
+        parser.add_argument("--" + key, type=Path, required=key == "out")
+    args = parser.parse_args(argv)
+    try:
+        if args.link:
+            require(not any((args.normal, args.probe, args.links, args.baseline, args.require_gates)), "do not mix link and analysis modes")
+            result = links(args.link, args.attest_build)
+        else:
+            require(all((args.normal, args.probe, args.links, args.baseline)), "missing comparison input")
+            result = analyze(args.normal, args.probe, read_json(args.links), args.baseline,
+                             args.allow_width_change, args.draws, args.seed)
+            result["links_sha256"] = sha(args.links)
+        with args.out.open("x") as out:
+            print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False), file=out)
+        if args.require_gates:
+            return int(any(not entry["passes_case_gate"] for case in result["cases"].values()
+                           for entry in case["comparisons"].values()))
+        return 0
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

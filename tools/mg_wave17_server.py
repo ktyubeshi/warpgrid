@@ -5,7 +5,7 @@
       --pairs 5 --warmup 2 --out RESULTS
 
 Use NAME:plain, NAME:default or NAME:K, optionally followed by :fixed,
-:draft_only, :vcap_only, :both or :unverified. For older or Elastic servers
+:draft_only, :vcap_only, :both, :elastic or :unverified. For older servers
 use e.g. B15:15:unverified --binary-for B15=PATH. Such servers receive no
 forced profile or policy. Add --env B15:OPT_PROFILE=m3_ultra if appropriate.
 The optional --require-token-ids uses the separate mg_server_probe build.
@@ -44,7 +44,7 @@ else:
 
 HOST = "127.0.0.1"
 LINES = {"copy": 0, "2k": 140, "4k": 285, "16k": 1230, "23k": 1800, "32k": 2460}
-POLICIES = ("fixed", "draft_only", "vcap_only", "both", "unverified")
+POLICIES = ("fixed", "draft_only", "vcap_only", "both", "elastic", "unverified")
 SPEC = ("steps", "drafted", "accepted")
 PREFIX = "WARPGRID_MG_"
 
@@ -233,25 +233,31 @@ def read_stream(conn, response, start):
         conn.close()
 
 
-def batch(proc, args, port, before, text):
+def start_stream(workers, args, port, text):
     body = json.dumps(dict(model="Muse-Glimmer-1.5", temperature=0, stream=True, reasoning_effort="low",
                            max_tokens=args.tokens, messages=[dict(role="user", content=text)]))
+    conn = http.client.HTTPConnection(HOST, port, timeout=args.timeout)
+    start = time.perf_counter()
+    try:
+        conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        require(response.status == 200 and response.getheader("Content-Type", "").startswith("text/event-stream"),
+                f"unexpected stream response {response.status}")
+        return workers.submit(read_stream, conn, response, start), start
+    except BaseException:
+        conn.close()
+        raise
+
+
+def batch(proc, args, port, before, text):
     jobs, starts = [], []
     with ThreadPoolExecutor(args.concurrency) as workers:
         # This endpoint emits a constant SSE id. The server assigns its numeric
         # id before sending headers, so wait for headers before opening each lane.
         for lane in range(args.concurrency):
-            conn = http.client.HTTPConnection(HOST, port, timeout=args.timeout)
-            starts.append(time.perf_counter())
-            try:
-                conn.request("POST", "/v1/chat/completions", body, {"Content-Type": "application/json"})
-                response = conn.getresponse()
-                require(response.status == 200 and response.getheader("Content-Type", "").startswith("text/event-stream"),
-                        f"unexpected stream response {response.status}")
-                jobs.append(workers.submit(read_stream, conn, response, starts[-1]))
-            except BaseException:
-                conn.close()
-                raise
+            job, start = start_stream(workers, args, port, text)
+            jobs.append(job)
+            starts.append(start)
         rows, ends = zip(*(job.result() for job in jobs))
     require(min(ends) >= starts[-1], "HTTP requests did not overlap")
     first = before["requests"]["total"] + 1
@@ -273,19 +279,21 @@ def batch(proc, args, port, before, text):
 
 def parse_lines(lines, cfg):
     """Never persist arbitrary stderr, prompts or token IDs."""
-    header, loaded = [], []
+    header, loaded, elastic = [], [], []
     ids, rounds = {}, defaultdict(list)
     for line in lines:
         if line.startswith("[warpgrid] MuseGlimmer DFlash2 loaded:"):
             loaded.append(int(re.search(r"draft_k=(\d+)", line)[1]))
             continue
-        if not line.startswith(("[mg-width]", "[mg-round]", "[mg-ids]")):
+        if not line.startswith(("[mg-width]", "[mg-round]", "[mg-ids]", "[mg-elastic-startup]")):
             continue
         tag, *items = line.split()
         f = dict(part.split("=", 1) for part in items)
         require(len(f) == len(items), "duplicate diagnostic key")
         if tag == "[mg-width]":
             header.append(f)
+        elif tag == "[mg-elastic-startup]":
+            elastic.append(int(f["configured"]))
         elif tag == "[mg-ids]":
             number = int(f["req"])
             require(number not in ids and all(re.fullmatch("[a-f0-9]{64}", f[k]) for k in ("prompt_sha256", "sha256")),
@@ -298,6 +306,13 @@ def parse_lines(lines, cfg):
                     and f["end"] in ("none", "eos", "length") and
                     f["limit"] in ("adaptive", "history", "budget", "context", "batch", "verify", "proposal", "none"),
                     "unknown verification path")
+            if cfg["policy"] == "elastic":
+                b, k = int(f["elastic_b"]), int(f["elastic_k"])
+                cap = 15 if b == 1 else 3 if b == 2 else 2 if b <= 4 else 1
+                require(1 <= b <= 16 and 0 < k == rd["verified"] <= rd["planned"] <= cap and
+                        f["elastic_mode"] == ("solo_adaptive" if b == 1 else "batch_elastic"),
+                        "invalid Elastic verification")
+                rd.update(elastic_batch=b, elastic_mode=f["elastic_mode"])
             rounds[int(f["req"])].append(dict(rd, source=f["source"], limit=f["limit"], end=f["end"]))
     plain = cfg["policy"] == "plain"
     require(len(loaded) == int(not plain), "unexpected assistant startup")
@@ -310,6 +325,7 @@ def parse_lines(lines, cfg):
     require(h["source"] == ("plain" if plain else "df2") and
             h["requested"] == ("omitted" if requested is None else str(requested)), "wrong startup width")
     cap, selected = int(h["configured"]), int(h["selected"])
+    require(elastic == ([cap] if cfg["policy"] == "elastic" else []), "wrong Elastic startup")
     if plain:
         require(cap == selected == 0, "plain configured drafts")
     else:
@@ -325,10 +341,11 @@ def parse_lines(lines, cfg):
 def observed(row, rounds, cap, args):
     hist = {k: Counter() for k in ("planned_widths", "draft_widths", "widths", "verify_rows", "shorten_reasons")}
     consumed = accepted = drafted = committed = 0
+    tokens = args.tokens[row["lane"]] if isinstance(args.tokens, list) else args.tokens
     for i, rd in enumerate(rounds):
         remaining = rd["remaining"]
         # Gaps correspond to scalar fallback tokens, including batch fallback.
-        offset = args.tokens - 1 - remaining
+        offset = tokens - 1 - remaining
         a, n, k = rd["accepted"], rd["committed"], rd["verified"]
         require(rd["i"] == i and 0 <= rd["slot"] < args.concurrency and rd["slot"] == rounds[0]["slot"]
                 and offset >= consumed and rd["pos"] == row["prompt_tokens"] + offset,
@@ -382,7 +399,8 @@ def join(rows, delta, cfg, diagnostics, args):
                 "trace and status counters disagree")
 
 
-def measure(args, cfg, text):
+@contextmanager
+def launch(args, cfg):
     check_idle()
     with socket.socket() as sock:
         sock.bind((HOST, 0))
@@ -408,10 +426,7 @@ def measure(args, cfg, text):
             require(st["backend"] == "metal" and st["max_seq_len"] == args.context and
                     st["max_slots"] == args.concurrency and st["dflash2_enabled"] is (cfg["policy"] != "plain"),
                     "unexpected server geometry or assistant")
-            prime = None
-            if args.cache == "warm":
-                prime, prime_delta, st = batch(proc, args, port, st, text)
-            rows, delta, st = batch(proc, args, port, st, text)
+            yield proc, port, st, lines
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -424,6 +439,14 @@ def measure(args, cfg, text):
             finally:
                 reader.join()
     require(proc.returncode == 0, f"server exit {proc.returncode}")
+
+
+def measure(args, cfg, text):
+    with launch(args, cfg) as (proc, port, st, lines):
+        prime = None
+        if args.cache == "warm":
+            prime, prime_delta, st = batch(proc, args, port, st, text)
+        rows, delta, st = batch(proc, args, port, st, text)
     diagnostics = parse_lines(lines, cfg)
     expected = set(range(1, st["requests"]["total"] + 1))
     require((diagnostics[1].keys() | diagnostics[2].keys()) <= expected, "orphan diagnostic")
@@ -466,6 +489,8 @@ def collect(args):
                      temperature=0, reasoning_effort="low", host_os=platform.platform())
              for k, c in configs.items()}
     manifest = dict(variants=flags, model_id=model_id, schedule=schedule, cache=args.cache,
+                    process_mode="fresh", runner_sha256=sha(Path(__file__)),
+                    input_sha256={k: digest(v) for k, v in inputs.items()},
                     concurrency=args.concurrency, tokens=args.tokens, quant_format=args.quant_format)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2))
