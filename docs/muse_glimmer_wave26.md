@@ -20,6 +20,9 @@ end, round down to a full chunk, and then check the high water and both
 retained intervals at that earlier position. The same decision drives
 scheduling and admission. If the earlier position falls outside retention,
 recompute from scratch. A shorter branch must retain the old high water.
+When the first retained assistant projection straddles the start of the
+required history, project its whole input chunk. This preserves its shape
+across changes in prompt length. The live ring still bounds retention.
 
 The tradeoff is extra prefill work. A prompt shorter than one full chunk
 gets no aligned hit. In the 10241-token case the eligible prefix is 8192,
