@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include "models/muse_glimmer/draft_width.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -425,6 +426,39 @@ inline MgEnvParseResult parse_mg_prefix_blit_coalesce_env(const char* raw) {
 inline bool resolve_mg_prefix_blit_coalesce_enabled(int mode) {
     return mode == 1;
 }
+
+// A boundary snapshot is resumed at exactly its saved position. It never
+// serves an in-place rewind. Keep the larger live ring for prefill and
+// rollback, and optionally pack only the forward-visible history on save.
+struct MgSnapshotRing {
+    uint32_t capacity = 0;
+    uint32_t stored = 0;
+
+    static MgSnapshotRing layout(uint32_t cap, int window, bool compact) {
+        return {cap, compact && window > 0 ? std::min(cap, (uint32_t)window) : cap};
+    }
+
+    struct Span {
+        uint32_t live_row = 0;
+        uint32_t saved_row = 0;
+        uint32_t count = 0;
+    };
+
+    std::array<Span, 2> spans(uint32_t pos) const {
+        std::array<Span, 2> result{};
+        if (!pos || !stored || stored > capacity) return result;
+        if (stored == capacity) {
+            result[0].count = capacity; // preserve the original full-ring representation
+            return result;
+        }
+        const uint32_t count = std::min(pos, stored);
+        const uint32_t begin = (pos - count) % capacity;
+        const uint32_t first = std::min(count, capacity - begin);
+        result[0] = {begin, 0, first};
+        result[1] = {0, first, count - first};
+        return result;
+    }
+};
 
 struct MgBlitBlockRun {
     int logical_start = 0;

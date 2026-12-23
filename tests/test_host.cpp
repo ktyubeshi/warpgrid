@@ -28147,6 +28147,34 @@ int main(int argc, char** argv) {
     });
 
 
+    run_test("muse_glimmer_snapshot_ring_window", []() {
+        using ink::MgSnapshotRing;
+        const auto full = MgSnapshotRing::layout(10240, 2048, false);
+        EXPECT_EQ(full.stored, 10240u);
+        EXPECT_EQ(full.spans(64)[0].count, 10240u);
+        EXPECT_EQ(MgSnapshotRing::layout(256, 2048, true).stored, 256u);
+        EXPECT_EQ(MgSnapshotRing::layout(10240, 0, true).stored, 10240u);
+        EXPECT_EQ(MgSnapshotRing::layout(0, 2048, true).spans(512)[0].count, 0u);
+        for (uint32_t cap : {65u, 128u, 10240u}) {
+            const auto r = MgSnapshotRing::layout(cap, cap > 128u ? 2048 : 64, true);
+            for (uint32_t pos : {0u, 1u, 64u, r.stored, cap-1u, cap, cap+1u,
+                                 2u*cap-1u, 2u*cap+64u, 65536u, UINT32_MAX}) {
+                const uint32_t visible = std::min(pos, r.stored);
+                uint32_t copied = 0;
+                for (const auto& span : r.spans(pos)) {
+                    if (!span.count) continue;
+                    EXPECT_EQ(span.saved_row, copied);
+                    EXPECT_TRUE(span.live_row + span.count <= cap);
+                    EXPECT_TRUE(span.saved_row + span.count <= r.stored);
+                    for (uint32_t j = 0; j < span.count; ++j)
+                        EXPECT_EQ(span.live_row + j, (pos - visible + copied + j) % cap);
+                    copied += span.count;
+                }
+                EXPECT_EQ(copied, visible);
+            }
+        }
+    });
+
     run_test("muse_glimmer_e11c_prefix_blit_coalesce_runs_and_env", []() {
         // Fully contiguous 0..127 -> 1 run
         std::vector<int32_t> contig(128);

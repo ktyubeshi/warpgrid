@@ -66,6 +66,7 @@ public:
         bool w9_direct = false;
         uint64_t w9_direct_calls = 0;
         std::string prefix_snaps;
+        std::string snapshot_rows;
         std::string prefix_blit_coalesce;
         std::string kv_only_prefill;
         std::string resident_bf16;

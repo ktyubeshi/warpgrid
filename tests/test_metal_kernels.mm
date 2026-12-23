@@ -14901,10 +14901,12 @@ int main(int argc, char** argv) {
                 sf.write((const char*)payload.data(), (std::streamsize)payload.size());
             }
 
-            {
+            for (const char* rows : {"full", "window"}) {
+                EnvGuard layout("WARPGRID_MG_SNAPSHOT_ROWS", rows);
                 EnvGuard eg("WARPGRID_MG_PREFIX_SNAPS", "4");
                 ink::MuseGlimmerModel model;
                 model.load(base.string(), 512, 128, 2);
+                EXPECT_TRUE(model.startup_diagnostics().snapshot_rows == rows);
                 EXPECT_TRUE(model.num_snapshots == 4);
                 EXPECT_TRUE(model.num_kv_blocks >= 16);
 
@@ -14915,7 +14917,7 @@ int main(int argc, char** argv) {
                 for (auto& t : suf1) t = tdist(rng);
                 for (auto& t : suf2) t = tdist(rng);
 
-                // Prefill 192 tokens (3 blocks, wrapping sliding_window=64 ring) on slot 0 and save snap 1
+                // Prefill three blocks (three attention windows) on slot 0 and save snap 1
                 model.reset_cache(0);
                 const int32_t bt_save[3] = {2, 5, 9};
                 model.set_slot_block_table(0, bt_save, 3);
@@ -15082,45 +15084,60 @@ int main(int argc, char** argv) {
                     sf.write((const char*)dpay.data(), (std::streamsize)dpay.size());
                 }
 
-                EnvGuard eg("WARPGRID_MG_PREFIX_SNAPS", "4");
-                ink::MuseGlimmerModel df2_model;
-                df2_model.dflash2_dir = df2_dir.string();
-                df2_model.draft_k = 5;
-                df2_model.load(base.string(), 512, 128, 2);
-                EXPECT_TRUE(df2_model.snapshots_include_dspark());
-                EXPECT_TRUE(df2_model.dspark_kv_cap() == ink::MuseGlimmerConfig::dflash2_kv_cap_for(64));
+                for (const char* rows : {"full", "window"}) {
+                    EnvGuard layout("WARPGRID_MG_SNAPSHOT_ROWS", rows);
+                    EnvGuard eg("WARPGRID_MG_PREFIX_SNAPS", "4");
+                    ink::MuseGlimmerModel df2_model;
+                    df2_model.dflash2_dir = df2_dir.string();
+                    df2_model.draft_k = 5;
+                    df2_model.load(base.string(), 512, 128, 2);
+                    EXPECT_TRUE(df2_model.startup_diagnostics().snapshot_rows == rows);
+                    EXPECT_TRUE(df2_model.snapshots_include_dspark());
+                    EXPECT_TRUE(df2_model.dspark_kv_cap() == ink::MuseGlimmerConfig::dflash2_kv_cap_for(64));
 
-                std::vector<int32_t> pfx(192), ov(90);
-                std::uniform_int_distribution<int32_t> tdist2(0, V - 1);
-                for (auto& t : pfx) t = tdist2(rng);
-                for (auto& t : ov) t = tdist2(rng);
+                    std::vector<int32_t> pfx(192), ov(90);
+                    std::uniform_int_distribution<int32_t> tdist2(0, V - 1);
+                    for (auto& t : pfx) t = tdist2(rng);
+                    for (auto& t : ov) t = tdist2(rng);
 
-                const int32_t bt_d0[3] = {1, 3, 7};
-                df2_model.reset_cache(0);
-                df2_model.set_slot_block_table(0, bt_d0, 3);
-                int32_t anchor0 = df2_model.forward_and_greedy(pfx.data(), 192, 0, 0);
-                df2_model.commit_dspark_context(192, 0, 0, 0);
-                EXPECT_TRUE(df2_model.save_boundary_snapshot(0, 0, true));
-                EXPECT_TRUE(df2_model.save_boundary_snapshot(0, 1, false));
-                (void)df2_model.forward_and_greedy(ov.data(), 90, 192, 0);
-                df2_model.commit_dspark_context(90, 192, 0, 0);
+                    const int32_t bt_d0[3] = {1, 3, 7};
+                    df2_model.reset_cache(0);
+                    df2_model.set_slot_block_table(0, bt_d0, 3);
+                    int32_t anchor0 = df2_model.forward_and_greedy(pfx.data(), 192, 0, 0);
+                    df2_model.commit_dspark_context(192, 0, 0, 0);
+                    EXPECT_TRUE(df2_model.save_boundary_snapshot(0, 0, true));
+                    EXPECT_TRUE(df2_model.save_boundary_snapshot(0, 1, false));
+                    (void)df2_model.forward_and_greedy(ov.data(), 90, 192, 0);
+                    df2_model.commit_dspark_context(90, 192, 0, 0);
 
-                df2_model.reset_cache(1);
-                int32_t anchor_ref = df2_model.forward_and_greedy(pfx.data(), 192, 0, 1);
-                df2_model.commit_dspark_context(192, 0, 1, 0);
-                int32_t drafts_ref[5] = {};
-                df2_model.draft_tokens(anchor_ref, 192, 5, drafts_ref, 1);
-                EXPECT_TRUE(anchor0 == anchor_ref);
+                    df2_model.reset_cache(1);
+                    int32_t anchor_ref = df2_model.forward_and_greedy(pfx.data(), 192, 0, 1);
+                    df2_model.commit_dspark_context(192, 0, 1, 0);
+                    int32_t drafts_ref[5] = {};
+                    df2_model.draft_tokens(anchor_ref, 192, 5, drafts_ref, 1);
+                    EXPECT_TRUE(anchor0 == anchor_ref);
 
-                const int32_t bt_d1[4] = {1, 3, 7, 10};
-                df2_model.reset_cache(1);
-                df2_model.set_slot_block_table(1, bt_d1, 4);
-                EXPECT_TRUE(!df2_model.restore_boundary_snapshot(1, 1, 192, true));
-                EXPECT_TRUE(df2_model.restore_boundary_snapshot(1, 0, 192, true));
-                int32_t drafts_got[5] = {};
-                df2_model.draft_tokens(anchor_ref, 192, 5, drafts_got, 1);
-                for (int i = 0; i < 5; ++i) {
-                    EXPECT_TRUE(drafts_got[i] == drafts_ref[i]);
+                    std::vector<float> ref_logits;
+                    df2_model.forward_logits(ov.data(), 9, 192, ref_logits, 1);
+                    // Replace the old history so a skipped or partial restore cannot pass.
+                    df2_model.reset_cache(1);
+                    const std::vector<int32_t> poison(192, 123);
+                    (void)df2_model.forward_and_greedy(poison.data(), 192, 0, 1);
+                    df2_model.commit_dspark_context(192, 0, 1, 0);
+
+                    const int32_t bt_d1[4] = {1, 3, 7, 10};
+                    df2_model.reset_cache(1);
+                    df2_model.set_slot_block_table(1, bt_d1, 4);
+                    EXPECT_TRUE(!df2_model.restore_boundary_snapshot(1, 1, 192, true));
+                    EXPECT_TRUE(df2_model.restore_boundary_snapshot(1, 0, 192, true));
+                    int32_t drafts_got[5] = {};
+                    df2_model.draft_tokens(anchor_ref, 192, 5, drafts_got, 1);
+                    for (int i = 0; i < 5; ++i) {
+                        EXPECT_TRUE(drafts_got[i] == drafts_ref[i]);
+                    }
+                    std::vector<float> restored_logits;
+                    df2_model.forward_logits(ov.data(), 9, 192, restored_logits, 1);
+                    EXPECT_TRUE(ref_logits.size() == (size_t)V && restored_logits == ref_logits);
                 }
             }
             {

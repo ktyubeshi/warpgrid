@@ -3190,6 +3190,7 @@ int main(int argc, char** argv) {
                    << ",\"w9_prefill\":\"" << (sd.w9_direct ? "direct" : sd.w9_sg4 ? "sg4" : sd.w9_flat ? "flat" : "off") << "\""
                    << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
                    << ",\"prefix_snaps\":\"" << wg_json_escape(sd.prefix_snaps) << "\""
+                   << ",\"snapshot_rows\":\"" << wg_json_escape(sd.snapshot_rows) << "\""
                    << ",\"prefix_blit_coalesce\":\"" << wg_json_escape(sd.prefix_blit_coalesce) << "\""
                    << ",\"kv_only_prefill\":\"" << wg_json_escape(sd.kv_only_prefill) << "\""
                    << ",\"resident_bf16\":\"" << wg_json_escape(sd.resident_bf16) << "\""
