@@ -172,6 +172,9 @@ public:
     void set_inflight_hook(std::function<void()> fn);
     BenchDiagnostics end_bench_trial();
     BenchDiagnostics startup_diagnostics() const;
+    // Borrowed until the next dispatch, only after a completed single-row
+    // readout (LastGreedy or LastLogits).
+    const float* last_prefill_logits() const;
     int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
     size_t kv_bytes_allocated() const;

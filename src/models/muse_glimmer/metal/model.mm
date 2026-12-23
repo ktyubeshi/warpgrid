@@ -6629,6 +6629,10 @@ MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::end_bench_trial() {
     return d;
 }
 
+const float* MuseGlimmerModel::last_prefill_logits() const {
+    return static_cast<const float*>(impl_->d_logits_f32.contents);
+}
+
 MuseGlimmerModel::BenchDiagnostics MuseGlimmerModel::startup_diagnostics() const {
     BenchDiagnostics d;
     impl_->fill_diagnostics(d);

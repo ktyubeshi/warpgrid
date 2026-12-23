@@ -23,6 +23,11 @@
 #include <thread>
 #include <vector>
 
+#ifdef WARPGRID_MG_SERVER_PARITY
+// The probe is a standalone build of main.cpp.
+namespace { static std::string wg_sha256_bytes_hex(const void*, size_t); }
+#endif
+
 namespace ink {
 
 template <typename> struct member_fn_owner;
@@ -533,6 +538,23 @@ class OpenAIServer : public HttpServerBase {
                     if (use_inplace_cache) {
                         int hwm = std::max(slot_inplace_hwm[best_slot], (int)slot_inplace_toks[best_slot].size());
                         const int inplace_hit = inplace_hit_for(best_slot, req_cview);
+#ifdef WARPGRID_MG_SERVER_PARITY
+                        if (mg_metal) {
+                            const auto& old = slot_inplace_toks[best_slot];
+                            const auto end = std::mismatch(old.begin(), old.end(), req_cview.begin(), req_cview.end());
+                            const int lcp = (int)(end.first - old.begin());
+                            const int candidate = match_inplace_slot_prefix_lcp(old, req_cview, inplace_max_trunc);
+                            const bool swa = can_resume_sliding_kv_in_place(candidate, hwm, inplace_max_trunc,
+                                slot_inplace_min_swa[best_slot], model_.cfg.sliding_window_size);
+                            const char* reason = inplace_hit ? "ok" : old.empty() ? "cold" : !lcp ? "no_match" :
+                                                 swa ? "df2" : "swa";
+                            fprintf(stderr, "[mg-cache] req=%llu slot=%d committed=%zu hwm=%d lcp=%d hit=%d "
+                                    "ds_start=%d ds_end=%d source=%s reason=%s\n",
+                                    (unsigned long long)req->req_id, best_slot, old.size(), hwm, lcp, inplace_hit,
+                                    slot_dspark_start[best_slot], slot_dspark_written[best_slot],
+                                    inplace_hit ? "inplace" : "none", reason);
+                        }
+#endif
                         slot_used[best_slot] = true;
                         req->slot_id = best_slot;
                         req->hit_snap_id = -1;
@@ -696,6 +718,15 @@ class OpenAIServer : public HttpServerBase {
                     model_.reset_cache(r->slot_id);
                     r->pos = 0;
                 }
+#ifdef WARPGRID_MG_SERVER_PARITY
+                if (mg_metal && !use_inplace_cache) {
+                    fprintf(stderr, "[mg-cache] req=%llu slot=%d committed=0 hwm=0 lcp=%d hit=%d "
+                            "ds_start=%d ds_end=%d source=%s reason=%s\n",
+                            (unsigned long long)r->req_id, r->slot_id, r->matched_prefix, r->cached_tokens,
+                            slot_dspark_start[r->slot_id], slot_dspark_written[r->slot_id],
+                            r->cached_tokens ? "snapshot" : "none", r->cached_tokens ? "ok" : "cold");
+                }
+#endif
                 if constexpr (requires { model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens); }) {
                     if (r->cached_tokens > 0 &&
                         model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens)) {
@@ -979,6 +1010,19 @@ class OpenAIServer : public HttpServerBase {
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
+#ifdef WARPGRID_MG_SERVER_PARITY
+                if constexpr (requires { model_.last_prefill_logits(); }) {
+                    if (last && !encoder_only && mg_metal) {
+                        const float* raw = model_.last_prefill_logits();
+                        const int v = model_.cfg.vocab_size;
+                        const bool finite = std::all_of(raw, raw + v, [](float x) { return std::isfinite(x); });
+                        const auto digest = ::wg_sha256_bytes_hex(raw, size_t(v) * sizeof(float));
+                        const int best = (int)(std::max_element(raw, raw + v) - raw);
+                        fprintf(stderr, "[mg-logits] req=%llu count=%d sha256=%s finite=%d argmax=%d\n",
+                                (unsigned long long)r->req_id, v, digest.c_str(), int(finite), best);
+                    }
+                }
+#endif
                 if (encoder_only) {
                     r->decoder_suffix_origin = splan.suffix_origin;
                     if (use_inplace_cache) {
@@ -2105,6 +2149,9 @@ class OpenAIServer : public HttpServerBase {
         std::string pending_reasoning_utf8, pending_content_utf8;
         std::vector<json::Value> tool_calls;
         int completion_tokens = 0;
+#ifdef WARPGRID_MG_SERVER_PARITY
+        std::vector<int32_t> consumed_ids;
+#endif
         std::string finish_reason = "length";
         const json::Value* req_tools = (req.contains("tools") && req["tools"].is_array()) ? &req["tools"] : nullptr;
 
@@ -2262,6 +2309,9 @@ class OpenAIServer : public HttpServerBase {
                 ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
             }
             ++completion_tokens;
+#ifdef WARPGRID_MG_SERVER_PARITY
+            consumed_ids.push_back(tid);  // include EOS before parsing into channels
+#endif
             if (tok_.is_stop_token(tid)) {
                 client_ok = flush_muse_atem() && client_ok;
                 client_ok = flush_pending_utf8() && client_ok;
@@ -2497,6 +2547,15 @@ class OpenAIServer : public HttpServerBase {
         }
         RequestErrorInfo worker_err = st->read_error();
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
+#ifdef WARPGRID_MG_SERVER_PARITY
+            if (!consumed_ids.empty() && tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
+                const auto prompt_digest = ::wg_sha256_bytes_hex(st->prompt_ids.data(), st->prompt_ids.size()*sizeof(int32_t));
+                const auto digest = ::wg_sha256_bytes_hex(consumed_ids.data(), consumed_ids.size()*sizeof(int32_t));
+                fprintf(stderr, "[mg-ids] req=%llu prompt_count=%zu prompt_sha256=%s count=%zu sha256=%s\n",
+                        (unsigned long long)st->req_id, st->prompt_ids.size(), prompt_digest.c_str(),
+                        consumed_ids.size(), digest.c_str());
+            }
+#endif
             RequestTelemetryInput tin;
             tin.req_id = st->req_id;
             tin.slot_id = st->slot_id;
