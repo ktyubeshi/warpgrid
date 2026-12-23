@@ -12,6 +12,21 @@ from tools import mg_wave17_ttft as bench
 
 
 class Resident(unittest.TestCase):
+    def test_whole_prompt_and_partitioned_hits(self):
+        def ok(mode, hit, snaps="off"):
+            return bench.srv.valid_warm_hit(dict(prompt_tokens=12288, cached_tokens=hit), {
+                "WARPGRID_MG_PREFIX_SNAPS": snaps,
+                "WARPGRID_MG_INPLACE_REUSE": mode}, 2048)
+        self.assertTrue(ok("exact", 12288))
+        self.assertTrue(ok("tiled", 11776))
+        self.assertTrue(ok("aligned", 10240))
+        self.assertTrue(ok("lcp", 12287))
+        self.assertFalse(ok("exact", 12287))
+        self.assertFalse(ok("exact", 12288, "auto"))
+        self.assertFalse(ok("aligned", 11776))
+        self.assertFalse(ok("tiled", 12160))
+        self.assertFalse(ok("lcp", 12288))
+
     def run_cli(self, *extra, code=0, samples=3, name="probe", variants=("x:15",)):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

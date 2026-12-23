@@ -81,10 +81,7 @@ def resident(args, cfg, text):
         srv.join([row], delta, cfg, diag, args)
         cached = row["cached_tokens"]
         if i and args.cache == "warm":
-            hit = 0 < cached < row["prompt_tokens"]
-            if (cfg["env"].get(srv.PREFIX + "PREFIX_SNAPS") == "off" and
-                    cfg["env"].get(srv.PREFIX + "INPLACE_REUSE") != "aligned"):
-                hit &= cached == row["prompt_tokens"] - 1
+            hit = srv.valid_warm_hit(row, cfg["env"], args.chunk)
         else:
             hit = cached == 0
         row.update(stage="prime" if i == 0 else "warmup" if i <= args.warmup else "resident",

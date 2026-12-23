@@ -132,7 +132,8 @@ def load(folder, probe):
         require(all((row[k] is not None) == probe for k in IDS) and is_sha(row["content_sha256"]),
                 "wrong source for ID evidence or missing response hash")
         require(row["visible"] and row["ttft_ms"] and row["ok"] and
-                (row["cache"] == "cold" or (row["warm_parity"] and 0 < row["cached_tokens"] < row["prompt_tokens"])),
+                (row["cache"] == "cold" or
+                 (row["warm_parity"] and wave.valid_warm_hit(row, flags["env"], flags["chunk"]))),
                 "failed, invisible, or invalid warm request")
     require(not expected, "missing scheduled request")
     return manifest, cells

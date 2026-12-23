@@ -37,9 +37,9 @@ import threading
 import time
 
 if __package__:
-    from .mg_wave17 import require, validate
+    from .mg_wave17 import require, validate, valid_warm_hit
 else:
-    from mg_wave17 import require, validate
+    from mg_wave17 import require, validate, valid_warm_hit
 
 
 HOST = "127.0.0.1"
@@ -459,7 +459,7 @@ def measure(args, cfg, text):
             r["warm_parity"] = all(prime[i][k] == r[k] for k in
                                    ("prompt_tokens", "completion_tokens", "finish_reason", "content_sha256",
                                     "prompt_sha256", "output_sha256"))
-            r["ok"] &= r["warm_parity"] and r["cached_tokens"] > 0
+            r["ok"] &= r["warm_parity"] and valid_warm_hit(r, cfg["env"], args.chunk)
     return rows, diagnostics[1]
 
 

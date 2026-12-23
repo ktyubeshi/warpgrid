@@ -81,6 +81,24 @@ def integer(value, minimum=0):
     return type(value) is int and minimum <= value < 2**63
 
 
+def valid_warm_hit(row, env, chunk):
+    """Check a primed identical prompt against the requested cache policy."""
+    prompt, hit = row["prompt_tokens"], row["cached_tokens"]
+    if not integer(prompt, 1) or not integer(hit, 1) or not integer(chunk, 1):
+        return False
+    if env.get("WARPGRID_MG_PREFIX_SNAPS") != "off":
+        return hit < prompt
+    mode = env.get("WARPGRID_MG_INPLACE_REUSE")
+    if mode == "exact":
+        return hit == prompt
+    if mode == "aligned":
+        return hit < prompt and hit % chunk == 0
+    if mode == "tiled":
+        return hit < prompt and (hit % chunk == 0 or
+                                 (chunk == 2048 and hit % 128 == 0 and prompt - hit >= 385))
+    return hit == prompt - 1
+
+
 def ratio(top, bottom):
     if top is None or not bottom:
         return None
