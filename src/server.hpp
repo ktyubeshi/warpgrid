@@ -7,6 +7,7 @@
 #include "models/ergo/hicache.hpp"
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/tiled_reuse.hpp"
+#include "models/muse_glimmer/greedy_replay.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
 #ifdef WARPGRID_MG_SERVER_PARITY
 #include "models/muse_glimmer/cache_probe.hpp"
@@ -238,7 +239,15 @@ class OpenAIServer : public HttpServerBase {
             tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer
             ? std::getenv("WARPGRID_MG_INPLACE_REUSE") : nullptr;
         const bool request_tiles = reuse_policy && std::strcmp(reuse_policy, "tiled") == 0;
-        const bool align_prefill = request_tiles || (reuse_policy && std::strcmp(reuse_policy, "aligned") == 0);
+        const bool request_exact = reuse_policy && std::strcmp(reuse_policy, "exact") == 0;
+        const bool replay_enabled = [&] {
+            if constexpr (requires { model_.last_prefill_logits(); model_.spec_ngram;
+                                     model_.flush_pending_dspark_commit(); })
+                return request_exact && !model_.spec_ngram && inplace_max_trunc > 0;
+            return false;
+        }();
+        const bool align_prefill = request_tiles || request_exact ||
+            (reuse_policy && std::strcmp(reuse_policy, "aligned") == 0);
         const bool tiled_prefill = [&] {
             if constexpr (requires(const ModelT& m) { m.supports_tiled_prefill_reuse(); })
                 return request_tiles && model_.supports_tiled_prefill_reuse();
@@ -246,11 +255,14 @@ class OpenAIServer : public HttpServerBase {
         }();
         if (request_tiles)
             fprintf(stderr, "[mg-startup] inplace_reuse=%s requested=tiled\n", tiled_prefill ? "tiled" : "aligned");
+        if (request_exact)
+            fprintf(stderr, "[mg-startup] inplace_reuse=%s requested=exact\n", replay_enabled ? "exact" : "aligned");
 #else
-        constexpr bool align_prefill = false, tiled_prefill = false;
+        constexpr bool align_prefill = false, tiled_prefill = false, replay_enabled = false;
 #endif
         std::vector<int> slot_chunk_end(align_prefill ? max_slots : 0, 0);
         std::vector<int> slot_prompt_end(tiled_prefill ? max_slots : 0, 0);
+        std::vector<MgGreedyReplay> greedy_replay(replay_enabled ? max_slots : 0);
         RadixPrefixCache prefix_cache;
         prefix_cache.init(model_.num_kv_blocks, model_.num_snapshots);
 
@@ -277,16 +289,21 @@ class OpenAIServer : public HttpServerBase {
             return tiled_prefill && text
                 ? mg_tiled_prefill_hit(raw, aligned, slot_prompt_end[sid], plen) : aligned;
         };
-        auto inplace_hit_for = [&](int sid, const std::vector<int64_t>& keys, bool text) {
-            const int raw = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
-            const int hit = partition_hit(sid, raw, (int)keys.size(), text);
-            return mg_checked_prefill_hit(hit, tiled_prefill, [&](int pos) {
+        auto inplace_hit_for = [&](int sid, const RequestState& r) {
+            const auto& keys = r.cache_keys;
+            auto retained = [&](int pos) {
                 return can_resume_sliding_kv_in_place(pos, slot_inplace_hwm[sid], inplace_max_trunc,
                                                       slot_inplace_min_swa[sid], model_.cfg.sliding_window_size) &&
                        (inplace_df2 <= 0 || sid >= model_.max_dspark_slots() ||
                         can_resume_dspark_in_place(slot_dspark_valid[sid] ? slot_dspark_start[sid] : -1,
                                                     slot_dspark_written[sid], pos, (int)keys.size(), df2_swa, df2_cap));
-            });
+            };
+            if (replay_enabled && MgGreedyReplay::eligible(r) &&
+                greedy_replay[sid].matches(slot_inplace_toks[sid], keys) && retained((int)keys.size()))
+                return (int)keys.size();
+            const int raw = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
+            const int hit = partition_hit(sid, raw, (int)keys.size(), r.images.empty());
+            return mg_checked_prefill_hit(hit, tiled_prefill, retained);
         };
         auto save_snapshot = [&](const std::shared_ptr<RequestState>& r, int32_t sid, int pos) {
             bool includes_df2 = true;
@@ -359,6 +376,7 @@ class OpenAIServer : public HttpServerBase {
                 slot_inplace_hwm[victim] = 0;
                 if (align_prefill) slot_chunk_end[victim] = 0;
                 if (tiled_prefill) slot_prompt_end[victim] = 0;
+                if (replay_enabled) greedy_replay[victim].invalidate();
                 slot_inplace_min_swa[victim] = 0;
                 slot_dspark_valid[victim] = false;
                 slot_dspark_start[victim] = -1;
@@ -424,6 +442,7 @@ class OpenAIServer : public HttpServerBase {
                 slot_inplace_hwm[sid] = 0;
                 if (align_prefill) slot_chunk_end[sid] = 0;
                 if (tiled_prefill) slot_prompt_end[sid] = 0;
+                if (replay_enabled) greedy_replay[sid].invalidate();
                 slot_inplace_min_swa[sid] = 0;
                 slot_dspark_valid[sid] = false;
                 slot_dspark_start[sid] = -1;
@@ -607,7 +626,7 @@ class OpenAIServer : public HttpServerBase {
                             size_t best_s_len = std::numeric_limits<size_t>::max();
                             for (int s = 0; s < max_slots; ++s) {
                                 if (slot_used[s]) continue;
-                                const int sh = inplace_hit_for(s, cview, pending_[i]->images.empty());
+                                const int sh = inplace_hit_for(s, *pending_[i]);
                                 size_t slen = slot_inplace_toks[s].size();
                                 if (sh > best_s_hit || (sh == best_s_hit && slen < best_s_len)) {
                                     best_s_hit = sh;
@@ -645,7 +664,7 @@ class OpenAIServer : public HttpServerBase {
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (use_inplace_cache) {
                         int hwm = std::max(slot_inplace_hwm[best_slot], (int)slot_inplace_toks[best_slot].size());
-                        const int inplace_hit = inplace_hit_for(best_slot, req_cview, req->images.empty());
+                        const int inplace_hit = inplace_hit_for(best_slot, *req);
 #ifdef WARPGRID_MG_SERVER_PARITY
                         if (mg_metal) {
                             const auto& old = slot_inplace_toks[best_slot];
@@ -671,7 +690,14 @@ class OpenAIServer : public HttpServerBase {
                         if (tiled_prefill) {
                             slot_chunk_end[best_slot] = inplace_hit - inplace_hit % kMgReuseChunk;
                             slot_prompt_end[best_slot] = 0;
-                        } else if (align_prefill) slot_chunk_end[best_slot] = inplace_hit;
+                        } else if (align_prefill) {
+                            // A replay must not promote the previous final tile to a
+                            // reusable non-final one on the next, longer request.
+                            if (!replay_enabled || !inplace_hit || inplace_hit != (int)req_cview.size()) {
+                                slot_chunk_end[best_slot] = inplace_hit;
+                                if (replay_enabled) greedy_replay[best_slot].invalidate();
+                            }
+                        }
                         if (inplace_hit > 0) {
                             slot_inplace_hwm[best_slot] = hwm;
                             slot_inplace_toks[best_slot].resize(inplace_hit);
@@ -1118,17 +1144,25 @@ class OpenAIServer : public HttpServerBase {
                 int n = splan.chunk_len;
                 bool encoder_only = splan.encoder_only;
                 bool last = (p + n == plen);
+                const bool replay = replay_enabled && r->in_place_hit && r->cached_tokens == plen;
                 if constexpr (requires(ModelT& m, int rem) { m.set_prefill_tail_remaining(rem); }) {
-                    model_.set_prefill_tail_remaining(plen - (p + n));
+                    if (!replay) model_.set_prefill_tail_remaining(plen - (p + n));
                 }
                 if constexpr (requires(ModelT& m, bool eo, int so) { m.set_prefill_decoder_suffix(eo, so); }) {
-                    model_.set_prefill_decoder_suffix(encoder_only, encoder_only ? 0 : splan.suffix_origin);
+                    if (!replay) model_.set_prefill_decoder_suffix(encoder_only, encoder_only ? 0 : splan.suffix_origin);
                 }
                 if constexpr (requires(ModelT& m, bool pf) { m.set_next_forward_is_prefill(pf); }) {
-                    model_.set_next_forward_is_prefill(true);
+                    if (!replay) model_.set_next_forward_is_prefill(true);
                 }
                 int32_t first_tok = 0;
-                if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
+                if (replay) {
+                    // The normal prefill call waits for deferred writes. Make
+                    // the same check before publishing any replayed output.
+                    if constexpr (requires { model_.flush_pending_dspark_commit(); })
+                        model_.flush_pending_dspark_commit();
+                    first_tok = greedy_replay[r->slot_id].first;
+                    r->dspark_ready = r->can_commit_ds && slot_dspark_valid[r->slot_id];
+                } else if (last && (r->temperature > 0.0f || r->grammar_constraining())) {
                     model_.forward_logits(r->prompt_ids.data() + p, n, p, logits, r->slot_id);
                     if (r->grammar_constraining()) {
                         r->grammar->apply_mask(logits.data(), (int)logits.size());
@@ -1146,6 +1180,11 @@ class OpenAIServer : public HttpServerBase {
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
                 }
+                if constexpr (requires { model_.last_prefill_logits(); model_.cfg.vocab_size; }) {
+                    if (replay_enabled && !replay && last && !encoder_only && MgGreedyReplay::eligible(*r) &&
+                        p == slot_chunk_end[r->slot_id] && n > 0 && n <= model_.max_batch_tokens)
+                        greedy_replay[r->slot_id].remember(plen, first_tok, model_.cfg.vocab_size);
+                }
 #ifdef WARPGRID_MG_SERVER_PARITY
                 if (cache_probe.trace) {
                     fprintf(stderr, "[mg-prefill] req=%llu slot=%d pos=%d rows=%d prompt=%d hit=%d "
@@ -1154,9 +1193,19 @@ class OpenAIServer : public HttpServerBase {
                 }
                 if constexpr (requires { model_.last_prefill_logits(); }) {
                     if (last && !encoder_only && mg_metal) {
-                        const float* raw = model_.last_prefill_logits();
                         const int v = model_.cfg.vocab_size;
+                        if (replay && greedy_replay[r->slot_id].logits.size() != (size_t)v) {
+                            finish_active_at(idx, "Missing replay probe logits", 500, "server_error",
+                                             "probe_replay_error", false);
+                            continue;
+                        }
+                        const float* raw = replay ? greedy_replay[r->slot_id].logits.data()
+                                                  : model_.last_prefill_logits();
                         const bool finite = std::all_of(raw, raw + v, [](float x) { return std::isfinite(x); });
+                        if (replay_enabled && !replay && greedy_replay[r->slot_id].prompt_end != 0) {
+                            if (finite && !cache_probe.cut) greedy_replay[r->slot_id].logits.assign(raw, raw + v);
+                            else greedy_replay[r->slot_id].invalidate();
+                        }
                         if (finite && !cache_probe.write_logits(r->req_id, raw, v)) {
                             finish_active_at(idx, "Could not save private probe logits", 500, "server_error",
                                              "probe_io_error", false);
@@ -1201,7 +1250,7 @@ class OpenAIServer : public HttpServerBase {
                         cvec.begin() + p,
                         cvec.begin() + p + n);
                 }
-                if (r->can_commit_ds && !encoder_only) {
+                if (!replay && r->can_commit_ds && !encoder_only) {
                     // Keep the requested DF2 rewind slack for in-place slots. Otherwise
                     // a single attention window suffices at each planned boundary.
                     int next_cp_target = (r->cp_idx < r->cp_positions.size() && r->cp_positions[r->cp_idx] > 0)

@@ -98,7 +98,7 @@ def user(text):
     return dict(role="user", content=text)
 
 
-def plan(name, encode, ring, tokens):
+def plan(name, encode, ring, tokens, *, repeat_length=None, repeat_count=1):
     """Keep the single-output-token seed's physical and logical ends equal."""
     def turn(messages, limit=1):
         body = dict(model="Muse-Glimmer-1.5", messages=messages, temperature=0,
@@ -106,6 +106,8 @@ def plan(name, encode, ring, tokens):
         return Turn(body, encode(body))
 
     size = {"wrap-before": ring - 1, "wrap-after": ring + 1}.get(name, ring + 2048)
+    if name == "repeat" and repeat_length is not None:
+        size = repeat_length
     header = ("Return only the value of answer from this C++ code. Ignore the comment.\n"
               "const int answer = 37;\n//")
     if name == "hwm":
@@ -136,7 +138,7 @@ def plan(name, encode, ring, tokens):
         return turn([user(header + "".join(changed))], limit)
 
     if name == "repeat":
-        return [seed, turn(base, tokens)]
+        return [seed] + [turn(base, tokens)] * repeat_count
     if name == "rewind1":
         # Another user turn replaces just the final 'assistant' header token.
         target = turn(base + [user("Return only that integer.")], tokens)
@@ -279,7 +281,7 @@ def launch(args, slots, fd):
     env.update(WARPGRID_MG_PREFIX_SNAPS="off", WARPGRID_MG_OPT_PROFILE="m3_ultra")
     if not args.smoke:
         env["WARPGRID_MG_INPLACE_REUSE"] = getattr(args, "inplace_reuse", "lcp")
-    if args.split_cold or args.numeric_logits or getattr(args, "inplace_reuse", "") == "tiled":
+    if args.split_cold or args.numeric_logits or getattr(args, "inplace_reuse", "") in ("tiled", "exact"):
         env["WARPGRID_MG_PROBE_PREFILL_TRACE"] = "1"
     if getattr(args, "probe_cut", 0):
         env["WARPGRID_MG_PROBE_PREFILL_CUT"] = str(args.probe_cut)
@@ -337,11 +339,12 @@ def request(session, args, turn, number, steps):
     finish = choice["finish_reason"]
     ttft = status["ttft_ms"]
     rounds = state["speculative"]["steps"] - steps
+    exact = getattr(args, "inplace_reuse", "") == "exact"
     if (state["requests"]["total"] != number or status["req_id"] != f"req-{number}" or
             status["cancelled"] or status["error"] or status["finish_reason"] != finish or
             finish not in ("length", "stop") or not math.isfinite(ttft) or ttft < 0 or rounds < 0 or
             any(type(x) is not int for x in (n, hit, generated)) or n != len(turn.ids) or
-            not 0 <= hit < n or not 1 <= generated <= turn.body["max_tokens"] or
+            not 0 <= hit <= (n if exact else n - 1) or not 1 <= generated <= turn.body["max_tokens"] or
             (n, hit, generated) != (sn, sh, sg) or (n, hit, generated) !=
             (status["prompt_tokens"], status["cached_tokens"], status["completion_tokens"])):
         raise ValueError("inconsistent HTTP usage, token counts, status or request summary")
@@ -360,8 +363,8 @@ def request(session, args, turn, number, steps):
             raise ValueError("nonfinite logits or invalid argmax")
         row.update(cache=cache, logits=logits, ids_sha256=ids["sha256"])
         tiled = getattr(args, "inplace_reuse", "") == "tiled"
-        if tiled or getattr(args, "split_cold", False) or getattr(args, "numeric_logits", False):
-            verify_prefill(row, diags["prefill"], args.max_chunk, getattr(args, "probe_cut", 0), tiled)
+        if exact or tiled or getattr(args, "split_cold", False) or getattr(args, "numeric_logits", False):
+            verify_prefill(row, diags["prefill"], args.max_chunk, getattr(args, "probe_cut", 0), tiled, exact)
         elif diags["prefill"]:
             raise ValueError("unexpected prefill trace")
     return row
@@ -376,6 +379,7 @@ class Geometry:
     df2_ring: int = 0
     aligned_chunk: int = 0
     tiled: bool = False
+    exact: bool = False
 
 
 def verify_tile(geo, slots, previous, current, candidate, hit):
@@ -398,14 +402,20 @@ def verify(row, turn, previous, geo):
     old, prior = previous or (None, {})
     plen = len(old.ids) if old else 0
     raw = common(old.ids, turn.ids) if old else 0
-    candidate = min(raw, n - 1)  # recompute the final token even on an exact repeat
+    replay = geo.exact and old is not None and raw == n == plen and hit == n
+    candidate = n if replay else min(raw, n - 1)
     if old and raw == plen < n and prior["generated"] > 1:
         raise ValueError("cannot infer generated continuation LCP from a hash")
     row.update(lcp=raw, candidate=candidate, prompt_length_delta=n-plen,
                prompt_rewind=plen-candidate if old else None)
     if not 0 <= hit <= candidate:
         raise ValueError("reuse exceeds tokenized LCP or skips final logits")
-    if geo.aligned_chunk and hit:
+    if replay:
+        if ("cache" not in row or row.get("prefill_rows") != [] or
+                not prior.get("logits", {}).get("sha256") or
+                prior["logits"]["sha256"] != row.get("logits", {}).get("sha256")):
+            raise ValueError("a full hit needs a zero-row replay of the same prompt logits")
+    elif geo.aligned_chunk and hit:
         if hit >= plen:
             raise ValueError("reuse includes an incomplete or generated prefill chunk")
         if hit % geo.aligned_chunk:
@@ -453,11 +463,18 @@ def verify(row, turn, previous, geo):
             raise ValueError("reuse exceeds DF2 retention")
 
 
-def verify_prefill(row, parts, chunk, cut, tiled=False):
+def verify_prefill(row, parts, chunk, cut, tiled=False, exact=False):
     """Certify the actual forward-call partition, including both sides of any cut."""
     n, pos = row["prompt_count"], row["cached"]
     if chunk < 1 or (cut and (pos or not 0 < cut < n)):
         raise ValueError("invalid cold cut or prefill size")
+    if exact and pos == n:
+        expected = dict(req=row["req"], slot=row["slot"], pos=n, rows=0,
+                        prompt=n, hit=n, cut=0, checkpoint=0, encoder=0)
+        if list(parts) != [expected]:
+            raise ValueError("missing or ambiguous zero-row replay")
+        row.update(prefill_cut=0, prefill_rows=[])
+        return
     sizes = []
     for part in parts:
         limit = cut if pos < cut else n
@@ -563,6 +580,8 @@ def run_case(args, name, turns, geo, emit):
                 if not 0 <= row["slot"] < slots:
                     raise ValueError("invalid slot")
                 verify(row, turn, history.get(row["slot"]), geo)
+                if geo.exact and name == "repeat" and number > 1 and row["cached"] != len(turn.ids):
+                    raise ValueError("repeat did not exercise a full greedy replay")
                 if name == "hwm" and number == 1 and args.dflash2 and row["spec_steps"] < 2:
                     raise ValueError("hwm seed failed to exercise multiple DF2 rounds")
                 if name == "switch" and number == 2 and row["slot"] == rows[0]["slot"]:
@@ -618,8 +637,10 @@ def options(argv):
     p.add_argument("--cxx", default="c++")
     p.add_argument("--max-seq-len", type=int, default=65536)
     p.add_argument("--max-chunk", type=int, default=2048)
-    p.add_argument("--inplace-reuse", choices=("lcp", "aligned", "tiled"), default="lcp",
-                   help="reuse the exact LCP, complete non-final chunks, or compatible 128-row tiles")
+    p.add_argument("--inplace-reuse", choices=("lcp", "aligned", "tiled", "exact"), default="lcp",
+                   help="reuse a raw prefix, complete prefill chunks, compatible tiles, or a whole greedy prompt")
+    p.add_argument("--repeat-length", type=int, help="tokenized input length for the repeat case")
+    p.add_argument("--repeat-count", type=int, default=1, help="follow-up requests in the repeat case")
     p.add_argument("--tokens", type=int, default=16)
     p.add_argument("--timeout", type=int, default=300)
     p.add_argument("--out", type=Path, help="fresh hash-only JSONL file")
@@ -638,6 +659,11 @@ def options(argv):
         args.cold_cases = () if cold == "none" else selection(cold, args.cases)
     except ValueError as exc:
         p.error(str(exc))
+    if args.repeat_length is not None and not 0 < args.repeat_length < args.max_seq_len:
+        p.error("repeat length must be inside the context")
+    if args.repeat_count < 1 or ("repeat" not in args.cases and
+                                 (args.repeat_count != 1 or args.repeat_length is not None)):
+        p.error("repeat options require the repeat case and a positive count")
     if not args.plan and (not args.binary or not args.out):
         p.error("supply --binary and --out for a loopback run")
     if args.prefill_cut is not None:
@@ -649,7 +675,9 @@ def options(argv):
     if args.smoke and args.strict_logits:
         p.error("--strict-logits needs the probe")
     if args.smoke and args.inplace_reuse != "lcp":
-        p.error("aligned and tiled reuse need the probe")
+        p.error("aligned, tiled and exact reuse need the probe")
+    if args.split_cold and args.inplace_reuse == "exact":
+        p.error("a complete prompt replay has no interior cut")
     if (not 1 <= args.draft_k <= 15 or not 1 <= args.max_chunk <= SLACK or
             min(args.tokens, args.timeout, args.max_seq_len) < 1):
         p.error("invalid K, chunk, token limit, timeout or context size")
@@ -671,14 +699,15 @@ def main(argv=None):
     geo = Geometry(window, ring, df2_window,
                    (max(2048, df2_window) + (0 if args.smoke else SLACK)) if df2_window else 0,
                    args.max_chunk if args.inplace_reuse != "lcp" else 0,
-                   tiled=args.inplace_reuse == "tiled")
+                   tiled=args.inplace_reuse == "tiled", exact=args.inplace_reuse == "exact")
     tests = {}
     with tokenizer(args) as encode:
         for name in args.cases:
             # Use the same boundary seeds on B and C, except the actual ring
             # wrap tests which straddle each build's physical capacity.
             size = ring if name.startswith("wrap-") else window + SLACK
-            turns = plan(name, encode, size, args.tokens)
+            turns = plan(name, encode, size, args.tokens, repeat_length=args.repeat_length,
+                         repeat_count=args.repeat_count)
             if any(len(t.ids) + t.body["max_tokens"] > args.max_seq_len for t in turns):
                 raise ValueError("context too small for test inputs")
             tests[name] = turns
@@ -689,7 +718,8 @@ def main(argv=None):
                 raw = common(old.ids, turn.ids)
                 print(json.dumps(dict(case=name, req=i+1, prior_prompt_count=len(old.ids),
                                       prompt_count=len(turn.ids), lcp=raw, ring=ring,
-                                      prompt_rewind=len(old.ids)-min(raw, len(turn.ids)-1))))
+                                      prompt_rewind=0 if geo.exact and name == "repeat" else
+                                      len(old.ids)-min(raw, len(turn.ids)-1))))
         return 0
     flags = dict(probe=not args.smoke, dflash2=bool(args.dflash2), profile="m3_ultra",
                  draft_k_requested=args.draft_k if args.dflash2 else 0,
@@ -698,6 +728,8 @@ def main(argv=None):
                  **vars(geo))
     if not geo.tiled:
         del flags["tiled"]
+    if not geo.exact:
+        del flags["exact"]
     if args.split_cold or args.numeric_logits:
         flags.update(split_cold=args.split_cold, numeric_logits=args.numeric_logits,
                      requested_prefill_cut=args.prefill_cut)

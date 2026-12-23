@@ -17156,6 +17156,45 @@ int main(int argc, char** argv) {
     run_test("test_sampling_defaults_and_explicit_greedy", test_sampling_defaults_and_explicit_greedy);
     run_test("test_dflash2_speculative_temperature_gate", test_dflash2_speculative_temperature_gate);
     run_test("test_dflash2_inplace_prefix_resume", test_dflash2_inplace_prefix_resume);
+    run_test("muse_glimmer_greedy_replay_identity", []() {
+        struct Input {
+            float temperature = 0;
+            bool grammar = false;
+            std::vector<int> images;
+            std::vector<int32_t> prompt_ids{11, 22, 33};
+            std::vector<int64_t> cache_keys{11, 22, 33};
+        } r;
+        ink::MgGreedyReplay replay;
+        const std::vector<int64_t> slot{11, 22, 33, 44, 55};
+        EXPECT_TRUE(replay.eligible(r));
+        EXPECT_TRUE(!replay.matches(slot, r.cache_keys));
+        replay.remember(3, 12, 100);
+        EXPECT_TRUE(replay.matches(slot, r.cache_keys));
+        EXPECT_TRUE(!replay.matches({11, 22}, r.cache_keys));
+        EXPECT_TRUE(!replay.matches(slot, {11, 22, 34}));
+        EXPECT_TRUE(!replay.matches(slot, {11, 22}));
+        EXPECT_TRUE(!replay.matches(slot, {11, 22, 33, 44}));
+        r.temperature = 0.1f;
+        EXPECT_TRUE(!replay.eligible(r));
+        r.temperature = 0;
+        r.grammar = true;
+        EXPECT_TRUE(!replay.eligible(r));
+        r.grammar = false;
+        r.images.push_back(1);
+        EXPECT_TRUE(!replay.eligible(r));
+        r.images.clear();
+        r.prompt_ids.pop_back();
+        EXPECT_TRUE(!replay.eligible(r));
+        replay.invalidate();
+        EXPECT_TRUE(!replay.matches(slot, r.cache_keys));
+        replay.remember(3, 100, 100);
+        EXPECT_TRUE(!replay.matches(slot, r.cache_keys));
+        replay.remember(3, -1, 100);
+        EXPECT_TRUE(!replay.matches(slot, r.cache_keys));
+        replay.remember(3, 0, 100);
+        EXPECT_TRUE(replay.matches(slot, r.cache_keys));
+    });
+
     run_test("muse_glimmer_tiled_prefill_reuse", []() {
         using namespace ink;
         MuseGlimmerConfig cfg;

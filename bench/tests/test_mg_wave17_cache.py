@@ -72,6 +72,42 @@ class Cases(unittest.TestCase):
 
 
 class Oracle(unittest.TestCase):
+    def test_whole_prompt_replay(self):
+        seed, first, again = cache.plan("repeat", encode, 10240, 16, repeat_length=610, repeat_count=2)
+        self.assertEqual(len(seed.ids), 610)
+        self.assertEqual(first.ids, again.ids)
+        geo = cache.Geometry(2048, 10240, 2048, 10240, 2048, exact=True)
+        prior = dict(diagnostic(None, seed, 0), logits={"sha256": "a"*64})
+        row = dict(diagnostic(seed, first, 610), prompt_count=610, req=2, logits=prior["logits"])
+        part = dict(req=2, slot=0, pos=610, rows=0, prompt=610, hit=610, cut=0,
+                    checkpoint=0, encoder=0)
+        cache.verify_prefill(row, [part], 2048, 0, exact=True)
+        cache.verify(row, first, (seed, prior), geo)
+        self.assertEqual(row["selected_rewind"], 0)
+        self.assertEqual(row["prefill_rows"], [])
+        with self.assertRaises(ValueError):
+            cache.verify(row, first, (seed, prior), GEO)
+        for bad in (dict(row, logits={"sha256": "b"*64}), dict(row, prefill_rows=[1]),
+                    dict(row, cache=dict(row["cache"], ds_end=609)),
+                    dict(row, cache=dict(row["cache"], ds_start=1))):
+            with self.assertRaises(ValueError):
+                cache.verify(bad, first, (seed, prior), geo)
+        altered = cache.Turn(first.body, first.ids[:-1] + (99,))
+        with self.assertRaises(ValueError):
+            cache.verify(row, altered, (seed, prior), geo)
+        for parts in ([], [part, part], [dict(part, rows=1)], [dict(part, pos=609)]):
+            with self.assertRaises(ValueError):
+                cache.verify_prefill(row, parts, 2048, 0, exact=True)
+
+    def test_exact_options(self):
+        base = ["--model", ".", "--binary", "./probe", "--out", "unused", "--inplace-reuse", "exact"]
+        args = cache.options(base + ["--cases", "repeat", "--repeat-count", "2", "--repeat-length", "610"])
+        self.assertEqual((args.repeat_count, args.repeat_length), (2, 610))
+        for bad in (["--repeat-count", "0"], ["--repeat-length", "-2"], ["--prefill-cut", "4"],
+                    ["--split-cold"], ["--cases", "rewind1", "--repeat-count", "2"]):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                cache.options(base + bad)
+
     def test_aligned_reuse_excludes_partial_and_generated_rows(self):
         seed, turn = trial("wrap-after")
         geo = cache.Geometry(GEO.window, GEO.ring, GEO.df2_window, GEO.df2_ring, 2048)
