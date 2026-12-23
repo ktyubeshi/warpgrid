@@ -56,3 +56,41 @@ the final conversation.
 This is a functional diagnostic. A 128K conversation has eight repetitions
 of each edit, with changing context length. It does not establish a p95
 for a fixed context or prove correctness for arbitrary coding tasks.
+
+## Measured baseline for a growing history
+
+On the M3 Ultra, the saved Wave 36 binary from `32845e1` and the driver
+from `a774e47` completed both sessions below. Each used INT4 with INT4
+assistant, K=7, one slot, low effort, temperature zero, 2048-token chunks,
+the default seed, 128 output tokens, snapshots off and exact+tiled.
+The 16K and 128K contexts reserved 32768 and 135168 slots for sequence
+positions respectively. In each case all resident requests returned the
+right values in the requested format. The last edit, its repeat and the
+independent fresh process matched on response hashes, finish, generated
+IDs and all 202048 first-step FP32 logits (zero max absolute and relative
+L2 errors). The 128K reference found the three definitions near token
+offsets 153, 65560 and 131033.
+
+| Final input | Requests | Recomputed inputs (cumulative) | Shared rows recomputed just on appends | KV MiB |
+|---:|---:|---:|---:|---:|
+| 16384 | 11 | 30592 | 9088 | 1006 |
+| 131072 | 88 | 259072 | 87040 | 2306 |
+
+In the last 16K interval of the larger session:
+
+| Operation | Templated input | Reused | Computed | Visible seconds |
+|---|---:|---:|---:|---:|
+| Grow by 512 | 124672 | 122880 | 1792 | 6.650 |
+| Grow by 4096 | 124160 | 118784 | 5376 | 18.445 |
+| Edit three turns back | 128640 | 124032 | 4608 | 16.760 |
+| Grow by 2432 | 131072 | 126976 | 4096 | 14.542 |
+| Late edit | 131072 | 130560 | 512 | 2.932 |
+| Repeat | 131072 | 131072 | 0 | 0.698 |
+| Fresh reference | 131072 | 0 | 131072 | 349.196 |
+
+These are one-off diagnostic observations including SSE processing. There
+was no concurrent inference. A CPU build overlapped the fresh control,
+and some CPU tests and builds overlapped the growing session. Peak child
+RSS was 30.30 GiB. Swap usage was zero before and after both trials.
+The exercise demonstrates retrieval in this conversation. It does not
+establish fixed-context p95, general coding accuracy or full 1M support.

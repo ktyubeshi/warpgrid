@@ -49,3 +49,27 @@ For these prompts a successful short edit has 128 new rows and a
 corresponding target and assistant trace. The control has 512 new rows.
 Trace-enabled probes establish which path ran. Use normal binaries and
 no dispatch trace for timing.
+
+## M3 Ultra observations
+
+All five model cases in the initial check matched on 443,444,224
+captured BF16 elements, 1,010,240 FP32 logit values and the chosen IDs.
+They included the initial 2048-row chunk, 4K positions, a KV-only step
+with a new tail, and a restart after ring wrap. A KV-only call ends
+before the last layer's output. The observations cover its written KV
+and the subsequent full output. Debug-layer and shader validation passed
+separately for the prefill, KV-only, INT4 and sliding-window checks.
+
+At 4096 input tokens (K=7 fixed), the two independent edit directions
+gave the following first visible response times on normal builds.
+A different process began each four-request sequence. These are medians
+of only two observations per cell, unsuitable for a p95 comparison.
+The corresponding probes compared generated IDs and all first logits in
+both directions. Timed requests compared visible and reasoning hashes,
+token counts, answers and stop conditions.
+
+| Build | Fresh s | Repeat s | Late edit s | Edited repeat s |
+|---|---:|---:|---:|---:|
+| C aligned `4fe3b94` | 9.437 | 5.107 | 5.107 | 5.105 |
+| Exact+tiled `01960d8` | 9.442 | 0.774 | 2.099 | 0.774 |
+| Same build with short suffix | 9.422 | 0.772 | 1.244 | 0.774 |
