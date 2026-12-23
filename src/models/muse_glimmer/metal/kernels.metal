@@ -1673,7 +1673,11 @@ struct MgSplitKReduceParams {
 };
 
 // M3-native 8-row simdgroup_matrix<bfloat, 8, 8> NVFP4 kernels (Metal 3.1 & 4.0 portable)
+#if defined(MG_W17_FP32)
+kernel void mg_w17_linear_fp32(
+#else
 kernel void mg_nvfp4_linear_sg8(
+#endif
     device const bfloat* x           [[buffer(0)]],
     device const uchar* w_fp4        [[buffer(1)]],
     device const uchar* w_sc         [[buffer(2)]],
@@ -1695,8 +1699,16 @@ kernel void mg_nvfp4_linear_sg8(
     uint k_start = uint(min(ulong(p.K), ulong(s) * ulong(t_per) * 64ul));
     uint k_end   = uint(min(ulong(p.K), ulong(s + 1u) * ulong(t_per) * 64ul));
 
-    threadgroup bfloat smX[8 * 68];
-    threadgroup bfloat smW[32 * 68];
+    // The standalone projection diagnostic can isolate weight rounding.
+#if defined(MG_W17_FP32)
+    using Tile = float;
+    using Tile4 = float4;
+#else
+    using Tile = bfloat;
+    using Tile4 = bfloat4;
+#endif
+    threadgroup Tile smX[8 * 68];
+    threadgroup Tile smW[32 * 68];
     threadgroup float smOut[4 * 64];
     simdgroup_matrix<float, 8, 8> acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
@@ -1712,26 +1724,26 @@ kernel void mg_nvfp4_linear_sg8(
 
     for (uint k0 = k_start; k0 < k_end; k0 += 64u) {
         uint xk = k0 + xc;
-        threadgroup bfloat4* dx = reinterpret_cast<threadgroup bfloat4*>(smX + xr * 68u + xc);
+        threadgroup Tile4* dx = reinterpret_cast<threadgroup Tile4*>(smX + xr * 68u + xc);
         if (xr < p.M && xk < k_end) {
-            dx[0] = reinterpret_cast<device const bfloat4*>(x + ulong(xr) * ulong(p.K) + ulong(xk))[0];
+            dx[0] = Tile4(reinterpret_cast<device const bfloat4*>(x + ulong(xr) * ulong(p.K) + ulong(xk))[0]);
         } else {
-            dx[0] = bfloat4(0.0bf);
+            dx[0] = Tile4(Tile(0.0f));
         }
         uint wk = k0 + wc;
-        threadgroup bfloat4* dw = reinterpret_cast<threadgroup bfloat4*>(smW + wr * 68u + wc);
+        threadgroup Tile4* dw = reinterpret_cast<threadgroup Tile4*>(smW + wr * 68u + wc);
         if (gn_load < p.N && wk < k_end) {
             float4 f0, f1, f2, f3;
             mg_load_unpack16_sg8_layout(w_fp4, w_sc, n0, wr, p.K, wk, p.gscale, w_stride, 0u,
                                         cur_g256, sc_c, bias_c, f0, f1, f2, f3);
-            dw[0] = bfloat4(f0); dw[1] = bfloat4(f1); dw[2] = bfloat4(f2); dw[3] = bfloat4(f3);
+            dw[0] = Tile4(f0); dw[1] = Tile4(f1); dw[2] = Tile4(f2); dw[3] = Tile4(f3);
         } else {
-            dw[0] = bfloat4(0.0bf); dw[1] = bfloat4(0.0bf); dw[2] = bfloat4(0.0bf); dw[3] = bfloat4(0.0bf);
+            dw[0] = Tile4(Tile(0.0f)); dw[1] = Tile4(Tile(0.0f)); dw[2] = Tile4(Tile(0.0f)); dw[3] = Tile4(Tile(0.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll
         for (uint kk = 0u; kk < 64u; kk += 8u) {
-            simdgroup_matrix<bfloat, 8, 8> ma, mb;
+            simdgroup_matrix<Tile, 8, 8> ma, mb;
             simdgroup_load(ma, smX + kk, 68u);
             simdgroup_load(mb, smW + sg_c * 68u + kk, 68u, ulong2(0), true);
             simdgroup_multiply_accumulate(acc, ma, mb, acc);

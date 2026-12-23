@@ -43,3 +43,6 @@ tools/mg_wave15
 tools/mg_wave16
 tools/mg_wave16_*.metallib
 tools/mg_wave16_*.metallib.air
+tools/mg_projection
+tools/mg_projection_fp32.metallib
+tools/mg_projection_fp32.metallib.air

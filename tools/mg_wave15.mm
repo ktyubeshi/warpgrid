@@ -6,6 +6,8 @@
 #include <string>
 #include <cmath>
 #include <algorithm>
+#include <functional>
+#include <string_view>
 
 struct Snapshot {
     int layer;
@@ -16,10 +18,12 @@ struct Snapshot {
 static std::vector<Snapshot>* capture;
 static id<MTLComputePipelineState> copy_bf16;
 static size_t capture_row;
+static std::function<void(std::string_view)> projection_switch;
 
 static void parity_capture(id<MTLComputeCommandEncoder> enc, int layer, const char* stage,
                            id<MTLBuffer> buffer, uint32_t count) {
     if (!capture) return;
+    if (projection_switch) projection_switch(stage);
     const size_t bytes = count * sizeof(uint16_t);
     if (!count || count % 4 || buffer.length < bytes * (capture_row+1)) throw std::runtime_error("invalid row");
     id<MTLBuffer> dst = [buffer.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -96,7 +100,7 @@ static void explain(const auto& w, const Snapshot& norm, const Snapshot& a, cons
               << full_wide << ',' << bf_ref << ',' << bf_wide << '\n';
 }
 
-static void probe(const char* path, const char* assistant, const char* fp32) {
+static void probe(const char* path, const char* assistant, const char* fp32, const char* linear) {
     ink::MuseGlimmerModel model;
     int prompt, pos, width, row;
     if (!(std::cin >> prompt >> pos >> width >> row) || row < 0 || row >= width || prompt < 1 || prompt > pos ||
@@ -130,9 +134,31 @@ static void probe(const char* path, const char* assistant, const char* fp32) {
             impl->int4_psos.p_qkvg_sg8 = mg_wave16_pso(impl, fp32, "mg_w16_qkvg_fp32");
         }
         const auto before = impl->light_qkvg_sg8_calls;
+        const auto linear_before = impl->light_linear_sg8_calls;
+        unsigned switched = 0;
+        if (pass && linear) {
+            if (!impl->int4_psos.p_linear_sg8 || !impl->layers[0].o_proj.is_int4)
+                throw std::runtime_error("expected INT4 O projection");
+            auto stock = impl->int4_psos.p_linear_sg8;
+            auto wide = mg_wave16_pso(impl, linear, "mg_w17_linear_fp32");
+            // Both O and down use the linear PSO. Swap it only between
+            // the two capture points bracketing the O projection.
+            projection_switch = [impl, stock, wide, &switched](std::string_view stage) {
+                if (stage == "attention") {
+                    impl->int4_psos.p_linear_sg8 = wide;
+                    ++switched;
+                } else if (stage == "post_attention") {
+                    impl->int4_psos.p_linear_sg8 = stock;
+                }
+            };
+        }
         capture = &rows[pass];
         impl->run_forward_single_slot(model.cfg, m, start, 0, ink::MgOutputNeed::AllLogits, false);
         capture = nullptr;
+        projection_switch = {};
+        if (pass && linear && (switched != unsigned(model.cfg.num_hidden_layers) ||
+            impl->light_linear_sg8_calls - linear_before != 2ull * switched))
+            throw std::runtime_error("FP32 O dispatch count mismatch");
         if (pass && fp32 && impl->light_qkvg_sg8_calls-before != size_t(model.cfg.num_hidden_layers))
             throw std::runtime_error("FP32 QKVG dispatch count mismatch");
         auto* data = static_cast<const float*>(impl->d_logits_f32.contents) + capture_row * model.cfg.vocab_size;
@@ -171,8 +197,9 @@ static void probe(const char* path, const char* assistant, const char* fp32) {
 int main(int argc, char** argv) {
     @autoreleasepool {
         try {
-            if (argc != 3 && argc != 4) throw std::runtime_error("usage: mg_wave15 MODEL ASSISTANT [FP32_LIB] < input");
-            probe(argv[1], argv[2], argc == 4 ? argv[3] : nullptr);
+            if (argc < 3 || argc > 5)
+                throw std::runtime_error("usage: mg_wave15 MODEL ASSISTANT [FP32_QKVG [FP32_O]] < input");
+            probe(argv[1], argv[2], argc >= 4 ? argv[3] : nullptr, argc >= 5 ? argv[4] : nullptr);
         } catch (const std::exception& e) {
             std::cerr << e.what() << '\n';
             return 1;
