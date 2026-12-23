@@ -100,6 +100,7 @@ class Stream:
     def __init__(self, expected):
         self.expected = expected
         self.stats = {}
+        self.content = ""
 
     def __call__(self, port, timeout, body):
         reply = {}
@@ -108,6 +109,7 @@ class Stream:
             content, reasoning, calls = channels
             if calls:
                 raise ValueError("unexpected tool call")
+            self.content = content
             self.stats.update(score(content, self.expected))
             message = dict(content=content, reasoning_content=reasoning)
             reply.update(usage=usage, choices=[dict(message=message, finish_reason=reason)])
@@ -267,8 +269,9 @@ def layout(args):
                                  args.max_chunk, tiled=args.inplace_reuse == "exact+tiled", exact=True)
 
 
-def options(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+def options(argv=None, *, session=False):
+    p = argparse.ArgumentParser(description="Grow one editing session, then check the final history "
+                                "in a fresh process." if session else __doc__)
     p.add_argument("--model", type=Path, required=True)
     p.add_argument("--dflash2", type=Path)
     p.add_argument("--draft-k", type=int, default=7)
@@ -276,16 +279,18 @@ def options(argv=None):
     p.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
     p.add_argument("--cxx", default="c++")
     p.add_argument("--max-seq-len", type=int, default=135168)
-    p.add_argument("--length", type=int, default=131072)
+    p.add_argument("--length", type=int, default=16384 if session else 131072)
     p.add_argument("--layers-per-command", type=int, choices=(0, 4, 8, 16), default=0)
     p.add_argument("--max-chunk", type=int, choices=(512, 1024, 2048), default=2048)
     p.add_argument("--tokens", type=int, default=128)
     p.add_argument("--seed", type=int, default=1760)
     p.add_argument("--timeout", type=int, default=14400)
     p.add_argument("--plan", action="store_true")
-    p.add_argument("--edited-first", action="store_true",
-                   help="cold-start with the edited value to cross-check the other process")
-    p.add_argument("--inplace-reuse", choices=("exact", "exact+tiled"), default="exact")
+    if not session:
+        p.add_argument("--edited-first", action="store_true",
+                       help="cold-start with the edited value to cross-check the other process")
+    p.add_argument("--inplace-reuse", choices=("exact", "exact+tiled"),
+                   default="exact+tiled" if session else "exact")
     p.add_argument("--out", type=Path, required=True)
     p.set_defaults(smoke=False, split_cold=False, numeric_logits=True)
     args = p.parse_args(argv)
@@ -296,6 +301,8 @@ def options(argv=None):
         p.error("invalid timeout or K")
     if args.inplace_reuse == "exact+tiled" and args.max_chunk != 2048:
         p.error("tiled long-prompt edits require 2048-row chunks")
+    if session and (args.length % 16384 or args.length > 131072):
+        p.error("choose a multiple of 16384 up to 131072 for an editing session")
     args.binary = args.binary.resolve()
     args.model = args.model.resolve()
     if args.dflash2:
@@ -324,6 +331,41 @@ def request_sequence(cold, edit, changed, geo):
         yield "edit_repeat", edit, n
 
 
+@contextmanager
+def measured(args, emit, vocab, geo, *, growing=False, label="server"):
+    """Check each request against the live server and this process's previous prompt."""
+    observer = Progress(args)
+    with probe(args, observer) as session:
+        state = cache.http(session[0], args.timeout)
+        observer.commands.verify_startup()
+        rp = state["runtime_profile"]
+        cap, _, _ = observer.diagnostics()
+        if (state["backend"] != "metal" or not rp["available"] or rp["ssd_cache_enabled"] or
+                rp["prefix_snapshots"] or (args.dflash2 and cap != args.draft_k)):
+            raise ValueError("unexpected backend, K or prefix cache")
+        emit(phase=label, configured_k=cap, binary_sha256=server.sha(args.binary), kv_mib=rp["kv_total_mib"])
+        steps, previous, i = 0, None, 0
+
+        def send(turn, expected):
+            nonlocal steps, previous, i
+            i += 1
+            transport = Stream(expected)
+            totals = {}
+            row = cache.request(session, args, turn, i, steps, transport=transport, spec_counts=totals)
+            if row["logits"]["count"] != vocab:
+                raise ValueError("unexpected logits geometry")
+            values = cache.read_logits(session, row)
+            cache.verify(row, turn, previous, geo, allow_reply_prefix=growing)
+            observer.commands.check(row)
+            widths = observer.verify_request(row, totals, args, vocab)
+            row.update(transport.stats, verification=widths, id_range_valid=True)
+            steps += row["spec_steps"]
+            previous = turn, row
+            return row, values, transport.content
+
+        yield send
+
+
 def run(args, emit):
     vocab, geo = layout(args)
     with cache.tokenizer(args) as encode:
@@ -341,34 +383,13 @@ def run(args, emit):
         return
     with server.exclusive():
         server.check_idle()
-        observer = Progress(args)
-        with probe(args, observer) as session:
-            state = cache.http(session[0], args.timeout)
-            observer.commands.verify_startup()
-            rp = state["runtime_profile"]
-            cap, _, _ = observer.diagnostics()
-            if (state["backend"] != "metal" or not rp["available"] or rp["ssd_cache_enabled"] or
-                    rp["prefix_snapshots"] or (args.dflash2 and cap != args.draft_k)):
-                raise ValueError("unexpected backend, K or prefix cache")
-            emit(phase="server", configured_k=cap, binary_sha256=server.sha(args.binary), kv_mib=rp["kv_total_mib"])
+        with measured(args, emit, vocab, geo) as send:
             rows = []
-            steps, previous = 0, None
-            for i, (phase, turn, expected) in enumerate(request_sequence(cold, edit, changed, geo), 1):
-                transport = Stream(numbers[:3] if turn is cold else numbers[:2]+numbers[3:])
-                totals = {}
-                row = cache.request(session, args, turn, i, steps, transport=transport, spec_counts=totals)
-                if row["logits"]["count"] != vocab:
-                    raise ValueError("unexpected logits geometry")
-                cache.read_logits(session, row)
-                cache.verify(row, turn, previous, geo)
-                observer.commands.check(row)
-                widths = observer.verify_request(row, totals, args, vocab)
-                row.update(transport.stats, verification=widths, id_range_valid=True)
+            for phase, turn, expected in request_sequence(cold, edit, changed, geo):
+                row, _, _ = send(turn, numbers[:3] if turn is cold else numbers[:2]+numbers[3:])
                 emit(phase=phase, **row)
                 if row["cached"] != expected:
                     raise ValueError("unexpected prefix hit for selected reuse mode")
-                steps += row["spec_steps"]
-                previous = turn, row
                 rows.append(row)
         same = cache.compare_outputs(rows[0], rows[1])
         if geo.tiled:

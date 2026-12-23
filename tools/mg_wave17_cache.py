@@ -402,7 +402,7 @@ def verify_tile(geo, slots, previous, current, candidate, hit):
         raise ValueError("reuse crosses an incompatible prefill tile")
 
 
-def verify(row, turn, previous, geo):
+def verify(row, turn, previous, geo, *, allow_reply_prefix=False):
     """Validate the selected slot, independently of the server's rejection reason."""
     n = len(turn.ids)
     hit = row["cached"]
@@ -411,7 +411,8 @@ def verify(row, turn, previous, geo):
     raw = common(old.ids, turn.ids) if old else 0
     replay = geo.exact and old is not None and raw == n == plen and hit == n
     candidate = n if replay else min(raw, n - 1)
-    if old and raw == plen < n and prior["generated"] > 1:
+    extends = old is not None and raw == plen < n and prior["generated"] > 1
+    if extends and not (allow_reply_prefix and geo.aligned_chunk and "cache" in row and hit < plen):
         raise ValueError("cannot infer generated continuation LCP from a hash")
     row.update(lcp=raw, candidate=candidate, prompt_length_delta=n-plen,
                prompt_rewind=plen-candidate if old else None)
@@ -438,7 +439,11 @@ def verify(row, turn, previous, geo):
         return
     c = row["cache"]
     end, hwm = c["committed"], c["hwm"]
-    if (c["lcp"] != raw or c["hit"] != hit or c["slot"] != row["slot"] or
+    # A chat template can reproduce a few tokens of the previous assistant
+    # header. Its generated IDs are hashed, so certify only the prompt prefix.
+    # Reuse still must end strictly before the start of that header continuation.
+    lcp_valid = raw <= c["lcp"] <= min(end, n) if extends else c["lcp"] == raw
+    if (not lcp_valid or c["hit"] != hit or c["slot"] != row["slot"] or
             c["source"] != ("inplace" if hit else "none") or (c["reason"] == "ok") != bool(hit)):
         raise ValueError("inconsistent cache diagnostic for selected slot")
     old_hwm = prior["cache"]["hwm"] if prior.get("cached") else 0

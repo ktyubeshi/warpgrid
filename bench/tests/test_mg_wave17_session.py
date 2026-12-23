@@ -1,0 +1,91 @@
+"""CPU-only conversation, retention and replay checks."""
+from contextlib import redirect_stderr
+from dataclasses import replace
+import io
+from types import SimpleNamespace
+import unittest
+
+from tools import mg_wave17_session as session
+from tools import mg_wave17_cache as cache
+
+
+def encode(body):
+    # Stable per-word IDs, including one token per padding word.
+    result = [1] * 140
+    for m in body["messages"]:
+        result.append(2 if m["role"] == "user" else 3)
+        result.extend(int.from_bytes(w.encode(), "big") for w in m["content"].split())
+        result.append(4)
+    return tuple(result + [3])
+
+
+class Session(unittest.TestCase):
+    def test_limits(self):
+        base = ["--model", "m", "--out", "o"]
+        defaults = session.long.options(base, session=True)
+        self.assertEqual((defaults.length, defaults.inplace_reuse), (16384, "exact+tiled"))
+        for extra in (["--length", "8192"], ["--length", "20000"], ["--edited-first"],
+                      ["--length", "147456", "--max-seq-len", "150000"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                session.long.options(base + extra, session=True)
+
+    def test_growth_branch_and_visible_history(self):
+        args = SimpleNamespace(seed=1760, length=32768, tokens=128)
+        seen = []
+
+        def visit(phase, step, turn, expected):
+            messages = turn.body["messages"]
+            self.assertEqual(len(messages), 2*step-1)
+            self.assertFalse(any("reasoning_content" in m for m in messages))
+            if phase == "append":
+                self.assertEqual(messages[-2], dict(role="assistant", content=f"answer {len(seen)}"))
+                self.assertEqual(messages[:-2], seen[-1][0].body["messages"])
+            if phase in ("edit", "rewind", "repeat"):
+                old, values = seen[-1]
+                self.assertEqual(len(old.ids), len(turn.ids))
+                if phase == "repeat":
+                    self.assertEqual((old, values), (turn, expected))
+                else:
+                    self.assertNotEqual(values, expected)
+                    index = -7 if phase == "rewind" else -1
+                    self.assertIn(values[-1], old.body["messages"][index]["content"])
+                    self.assertNotIn(values[-1], messages[index]["content"])
+                    self.assertIn(expected[-1], messages[index]["content"])
+                    self.assertEqual(sum(x != y for x, y in zip(old.ids, turn.ids)), 1)
+            seen.append((turn, expected))
+            return f"answer {len(seen)}"
+
+        turn, expected, places = session.walk(args, encode, visit)
+        self.assertEqual((len(seen), len(turn.ids), len(expected)), (22, 32768, 3))
+        self.assertLess(places[0], 512)
+        self.assertLess(abs(places[1]-16384), 512)
+        self.assertGreater(places[2], 32768-256)
+        with self.assertRaisesRegex(ValueError, "leaked"):
+            session.positions(encode, turn, [expected[0], expected[1], "9999999"])
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            session.replace(encode, turn, -2, "south_key", expected[-1], "x")
+
+    def test_empty_reply_does_not_create_a_synthetic_history(self):
+        args = SimpleNamespace(seed=1760, length=16384, tokens=128)
+        with self.assertRaisesRegex(ValueError, "missing visible"):
+            session.walk(args, encode, lambda *a: " ")
+
+    def test_generated_prefix_is_never_certified_as_reusable(self):
+        geo = cache.Geometry(2048, 10240, 2048, 10240, 2048, tiled=True, exact=True)
+        old = cache.Turn({}, tuple(range(4096)))
+        new = cache.Turn({}, tuple(range(5000)))
+        previous = old, dict(cached=0, generated=6, spec_steps=2)
+        row = dict(slot=0, cached=2048, cache=dict(slot=0, lcp=4098, hit=2048, source="inplace",
+                   reason="ok", hwm=4105, committed=4101, ds_start=0, ds_end=4101))
+        with self.assertRaisesRegex(ValueError, "continuation"):
+            cache.verify(row, new, previous, geo)
+        cache.verify(row, new, previous, geo, allow_reply_prefix=True)
+        self.assertEqual((row["lcp"], row["candidate"]), (4096, 4096))
+        for lcp in (4095, 4102):
+            with self.assertRaisesRegex(ValueError, "diagnostic"):
+                cache.verify(dict(row, cache=dict(row["cache"], lcp=lcp)), new, previous,
+                             geo, allow_reply_prefix=True)
+        for bad, mode in ((dict(row, cached=4096), geo), (dict(cached=0), geo),
+                          (row, replace(geo, aligned_chunk=0))):
+            with self.assertRaisesRegex(ValueError, "continuation"):
+                cache.verify(bad, new, previous, mode, allow_reply_prefix=True)
