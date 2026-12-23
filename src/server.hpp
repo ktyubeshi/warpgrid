@@ -193,7 +193,8 @@ class OpenAIServer : public HttpServerBase {
         std::atomic<int> assigned_slot{-1};
         int pos = 0;
         int cached_tokens = 0;
-        int append_from = 0;  // Completed prompt at fine-append admission.
+        int append_from = 0;  // Completed prompt at append or edit admission.
+        int edit_lcp = 0;     // Proven first mismatch for a checked fine edit only.
         int32_t hit_snap_id = -1;
         bool in_place_hit = false;
         int matched_prefix = 0;
@@ -340,6 +341,16 @@ class OpenAIServer : public HttpServerBase {
             fprintf(stderr, "[mg-startup] first_append=%d requested=%d\n", enabled, align);
             return enabled;
         }();
+        const bool fine_edit = [&] {
+            const char* mode = request_tiles ? std::getenv("WARPGRID_MG_FINE_EDIT") : nullptr;
+            if (!mode || std::strcmp(mode, "1")) return false;
+            bool enabled = false;
+            if constexpr (requires(ModelT& m) { m.supports_fine_tiled_edit();
+                                               m.fine_tiled_edit_scope(0, 0, 0, 0, 0, 0, 0); })
+                enabled = replay_enabled && partial_tiles && append_tiles && model_.supports_fine_tiled_edit();
+            fprintf(stderr, "[mg-startup] fine_edit=%d requested=1\n", int(enabled));
+            return enabled;
+        }();
         if (request_tiles || request_exact) {
             const char* effective = replay_enabled ? (tiled_prefill ? "exact+tiled" : "exact")
                                                    : (tiled_prefill ? "tiled" : "aligned");
@@ -349,7 +360,7 @@ class OpenAIServer : public HttpServerBase {
         constexpr bool nvfp4_tiles = false;
         constexpr bool mg_metal = false, align_prefill = false, tiled_prefill = false, replay_enabled = false;
         constexpr bool short_tiles = false, append_tiles = false, partial_tiles = false, fine_append = false;
-        constexpr bool direct32_append = false, direct64_append = false;
+        constexpr bool direct32_append = false, direct64_append = false, fine_edit = false;
         constexpr int first_append = 0;
 #endif
         const bool direct_append = direct32_append || direct64_append;
@@ -403,7 +414,8 @@ class OpenAIServer : public HttpServerBase {
             return tiled_prefill && text
                 ? mg_tiled_prefill_hit(raw, aligned, slot_prompt_end[sid], plen, tile_options) : aligned;
         };
-        auto inplace_hit_for = [&](int sid, const RequestState& r) {
+        auto inplace_hit_for = [&](int sid, const RequestState& r, int* edit_lcp = nullptr) {
+            if (edit_lcp) *edit_lcp = 0;
             const auto& keys = r.cache_keys;
             auto retained = [&](int pos) {
                 return can_resume_sliding_kv_in_place(pos, slot_inplace_hwm[sid], inplace_max_trunc,
@@ -416,6 +428,17 @@ class OpenAIServer : public HttpServerBase {
                 greedy_replay[sid].matches(slot_inplace_toks[sid], keys) && retained((int)keys.size()))
                 return (int)keys.size();
             const int raw = match_inplace_slot_prefix_lcp(slot_inplace_toks[sid], keys, inplace_max_trunc);
+            if (fine_edit && sid == 0 && MgGreedyReplay::eligible(r) &&
+                greedy_replay[sid].prompt_end == slot_prompt_end[sid] &&
+                inplace_df2 > 0 && sid < model_.max_dspark_slots() && slot_dspark_valid[sid] &&
+                slot_dspark_written[sid] >= slot_prompt_end[sid]) {
+                const int edit = mg_fine_edit_candidate(slot_chunk_end[sid], slot_prompt_end[sid], raw,
+                                                        slot_inplace_toks[sid], keys);
+                if (edit && retained(edit)) {
+                    if (edit_lcp) *edit_lcp = raw;
+                    return edit;
+                }
+            }
             const int hit = partition_hit(sid, raw, (int)keys.size(), r.images.empty());
             return mg_checked_prefill_hit(hit, tiled_prefill, retained,
                                           append_tiles ? slot_chunk_end[sid] : 0);
@@ -802,7 +825,7 @@ class OpenAIServer : public HttpServerBase {
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (use_inplace_cache) {
                         int hwm = std::max(slot_inplace_hwm[best_slot], (int)slot_inplace_toks[best_slot].size());
-                        const int inplace_hit = inplace_hit_for(best_slot, *req);
+                        const int inplace_hit = inplace_hit_for(best_slot, *req, &req->edit_lcp);
 #ifdef WARPGRID_MG_SERVER_PARITY
                         if (mg_metal) {
                             const auto& old = slot_inplace_toks[best_slot];
@@ -828,7 +851,8 @@ class OpenAIServer : public HttpServerBase {
                         // Replays preserve both original boundaries. An append
                         // can promote only the prefix certified at admission.
                         const bool replay = replay_enabled && inplace_hit && inplace_hit == (int)req_cview.size();
-                        req->append_from = (fine_append || direct_append || first_append) && !replay ? slot_prompt_end[best_slot] : 0;
+                        req->append_from = (fine_append || direct_append || first_append || req->edit_lcp) && !replay
+                            ? slot_prompt_end[best_slot] : 0;
                         if (align_prefill && !replay) {
                             slot_chunk_end[best_slot] = tiled_prefill
                                 ? inplace_hit - inplace_hit % kMgReuseChunk : inplace_hit;
@@ -1294,6 +1318,11 @@ class OpenAIServer : public HttpServerBase {
                 bool encoder_only = splan.encoder_only;
                 bool last = (p + n == plen);
                 const bool replay = replay_enabled && r->in_place_hit && r->cached_tokens == plen;
+                const bool edit_step = fine_edit && r->edit_lcp && last && !replay && !encoder_only &&
+                    r->in_place_hit && r->can_commit_ds && r->slot_id == 0 && MgGreedyReplay::eligible(*r) &&
+                    mg_fine_edit_resume(slot_chunk_end[r->slot_id], r->append_from, r->edit_lcp,
+                                        r->cached_tokens, p, n, plen);
+                if (r->edit_lcp && !edit_step) throw std::runtime_error("invalid fine edit partition");
                 const bool first_step = first_append && last && !replay && !encoder_only && r->images.empty() &&
                     mg_first_append_resume(slot_chunk_end[r->slot_id], r->append_from, r->cached_tokens,
                                            p, n, plen, first_append);
@@ -1310,6 +1339,11 @@ class OpenAIServer : public HttpServerBase {
                         if (short_tiles && !replay && p == r->cached_tokens && p % kMgReuseChunk &&
                             n < kMgReuseMinRows) {
                             const int base = slot_chunk_end[r->slot_id];
+                            if constexpr (requires { model_.fine_tiled_edit_scope(0, 0, 0, 0, 0, 0, 0); }) {
+                                if (edit_step)
+                                    return model_.fine_tiled_edit_scope(base, r->append_from, r->edit_lcp,
+                                                                        p, n, r->slot_id, plen);
+                            }
                             if constexpr (requires { model_.first_tiled_append_scope(0, 0, 0, 0, 0, 0, 0); }) {
                                 if (first_step)
                                     return model_.first_tiled_append_scope(base, r->append_from, p, n,
@@ -1380,7 +1414,8 @@ class OpenAIServer : public HttpServerBase {
                     continue;
                 }
                 const bool tile_complete = tiled_prefill && !replay && r->images.empty() && !encoder_only &&
-                    (first_step || direct_panel || fine_step || mg_tiled_complete_step(slot_chunk_end[r->slot_id], r->cached_tokens, p, n, plen, tile_options));
+                    (edit_step || first_step || direct_panel || fine_step ||
+                     mg_tiled_complete_step(slot_chunk_end[r->slot_id], r->cached_tokens, p, n, plen, tile_options));
                 if constexpr (requires { model_.last_prefill_logits(); model_.cfg.vocab_size; }) {
                     if (replay_enabled && !replay && last && !encoder_only && MgGreedyReplay::eligible(*r) &&
                         (tiled_prefill ? tile_complete : p == slot_chunk_end[r->slot_id]) &&

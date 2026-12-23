@@ -1,6 +1,8 @@
 #pragma once
 #include "models/muse_glimmer/config.hpp"
 #include <algorithm>
+#include <cstdint>
+#include <vector>
 
 namespace ink {
 
@@ -136,6 +138,29 @@ inline bool mg_direct_append_attention(const MgAttnPlan& plan, int panel) {
     return (panel == 32 || panel == 64) && plan.kernel == MgAttnKernel::GqaDevq64 &&
            plan.splits_requested == splits && plan.splits_actual == splits &&
            plan.uses_reduce == (splits > 1) && plan.fallback_reason == MgAttnFallback::None;
+}
+
+// Only the final block of two equally long completed prompts. The actual
+// nonfinal endpoint is checked before the scheduler truncates the slot.
+// Keep a single SG8 64-row panel and complete four-query DevQ64 groups.
+inline int mg_fine_edit_hit(int base, int previous, int lcp, int end) {
+    if (end < 2 * kMgReuseChunk || end % kMgReuseChunk || previous != end ||
+        base != end - kMgReuseChunk || lcp < end - 64 || lcp >= end) return 0;
+    return std::min(lcp, end - 33) / 8 * 8;
+}
+
+// The matching helper stops at the penultimate token even for an exact
+// repeat. Require a real mismatch and a complete retained prompt.
+inline int mg_fine_edit_candidate(int base, int previous, int raw,
+                                  const std::vector<int64_t>& old, const std::vector<int64_t>& keys) {
+    if (previous <= 0 || size_t(previous) != keys.size() || old.size() < keys.size()) return 0;
+    const int hit = mg_fine_edit_hit(base, previous, raw, previous);
+    return hit && old[raw] != keys[raw] ? hit : 0;
+}
+
+inline bool mg_fine_edit_resume(int base, int previous, int lcp, int hit, int pos, int rows, int end) {
+    return hit > 0 && pos == hit && mg_fine_edit_hit(base, previous, lcp, end) == hit &&
+           rows == end - pos;
 }
 
 // A strict append can reuse a prefix of the final BF16 panel. Its

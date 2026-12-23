@@ -876,9 +876,10 @@ struct MuseGlimmerModel::Impl {
         bool forwarded = false, committed = false;
         int direct_panel = 0;
         bool first_append = false;
+        bool fine_edit = false;
         void validate(int start, int count, int slot, bool kv_only = false) const {
             if (rows && (slot || pos != start || count != rows || forwarded ||
-                         (kv_only && cold_rows != kMgReuseChunk)))
+                         (kv_only && (fine_edit || cold_rows != kMgReuseChunk))))
                 throw std::logic_error("mismatched MuseGlimmer short tile");
         }
     } short_tile;
@@ -7312,6 +7313,32 @@ MuseGlimmerModel::fine_tiled_append_scope(int base, int previous, int pos, int r
     if (impl_->trace_dispatch)
         fprintf(stderr, "[mg-fine-append] previous=%d pos=%d rows=%d\n", previous, pos, rows);
     impl_->short_tile = {pos, rows, uint32_t(prompt_end - base)};
+    return ShortTiledPrefillScope(this);
+}
+
+bool MuseGlimmerModel::supports_fine_tiled_edit() const {
+    const auto& p = *impl_;
+    return max_seq_len >= 2 * kMgReuseChunk && draft_k == 7 && df2.loaded && p.df2_loaded &&
+           df2.window == kMgReuseChunk && p.df2_block > draft_k && p.df2_fusion_enabled &&
+           p.df2_kv_cap == MuseGlimmerConfig::dflash2_kv_cap_for(kMgReuseChunk) &&
+           p.p_df2_k_rope_store_ring_kv && p.gpu_df2_verify_mode == MgGpuDf2VerifyMode::Chained &&
+           supports_fine_tiled_append();
+}
+
+MuseGlimmerModel::ShortTiledPrefillScope
+MuseGlimmerModel::fine_tiled_edit_scope(int base, int previous, int lcp, int pos, int rows,
+                                       int slot, int prompt_end) {
+    if (impl_->short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
+    if (slot || prompt_end > max_seq_len ||
+        !mg_fine_edit_resume(base, previous, lcp, pos, pos, rows, prompt_end))
+        throw std::invalid_argument("invalid MuseGlimmer fine edit");
+    if (!supports_fine_tiled_edit())
+        throw std::logic_error("unsupported MuseGlimmer fine edit");
+    if (impl_->trace_dispatch)
+        fprintf(stderr, "[mg-fine-edit] base=%d end=%d lcp=%d pos=%d rows=%d\n",
+                base, prompt_end, lcp, pos, rows);
+    impl_->short_tile = {pos, rows, kMgReuseChunk};
+    impl_->short_tile.fine_edit = true;
     return ShortTiledPrefillScope(this);
 }
 

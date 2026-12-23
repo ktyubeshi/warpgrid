@@ -109,6 +109,84 @@ class LongContext(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     long.cache.verify_tile(geo, 1, n-1, n-1, n-15, wrong)
 
+    def test_fine_edit_controls(self):
+        base = ["--model", "m", "--out", "o", "--short-tiles", "--partial-tiles", "--append-tiles"]
+        df = ["--dflash2", "a"]
+        for driver in (dict(session=True), dict(edits=True)):
+            for flags in (base, base[:-1]+df, base+df+["--draft-k","2"], base+df+["--resident-tiles"],
+                          base+df+["--layers-per-command","4"], base+df+["--inplace-reuse","exact"]):
+                with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                    long.options(flags+["--fine-edit"], **driver)
+            for flags in ([], ["--fine-edit"], ["--fine-edit", "--fine-append", "--first-append", "32"]):
+                args = long.options(base+df+flags, **driver)
+                env = {}
+                long.Progress(args).configure(env)
+                self.assertEqual(env.get("WARPGRID_MG_FINE_EDIT"), "1" if flags else None)
+                if flags:
+                    self.assertEqual((args.resident_bf16, args.prepack), ("off", "off"))
+
+    def test_fine_edit_history(self):
+        cache = long.cache
+        geo = cache.Geometry(2048,10240,2048,10240,2048,True,True,
+                             short_tiles=True,partial_tiles=True,append_tiles=True,fine_edit=True)
+        for end in (4096,10240,16384,131072):
+            for d in range(1,65):
+                rows = (max(d,33)+7)//8*8
+                self.assertEqual(long.expected_edit_hit(end,end-d,geo),end-rows)
+            self.assertEqual(long.expected_edit_hit(end,end-65,geo),end-128)
+            self.assertEqual(geo.append_hit(end,end+57),end)
+        self.assertEqual(geo.append_hit(1991,2048),0)
+        for off in ("fine_edit", "tiled", "exact", "append_tiles", "short_tiles", "partial_tiles", "df2_window"):
+            inactive = cache.Geometry(**(vars(geo) | {off: False}))
+            self.assertIsNone(inactive.edit_hit(4096,4096,4057))
+        self.assertIsNone(cache.fine_edit_hit(2048,2048,2025))
+        self.assertIsNone(cache.fine_edit_hit(4095,4096,4057))
+        self.assertIsNone(cache.fine_edit_hit(4096,4096,4096))
+        # Dirty verifier wrote eight rows, only one survived.
+        n, hit, lcp = 16384, 16344, 16361
+        old = cache.Turn({}, (1,)*n)
+        new = cache.Turn({}, (1,)*lcp+(2,)+(1,)*(n-lcp-1))
+        previous = old, dict(cached=0, generated=2, spec_steps=1)
+        state = dict(slot=0, lcp=lcp, hit=hit, committed=n+1, hwm=n+8, ds_start=n+1-10240,
+                     ds_end=n+1, source="inplace", reason="ok")
+        row = dict(slot=0, cached=hit, cache=state, prefill_rows=[40])
+        cache.verify(row, new, previous, geo)
+        for change in (dict(ds_start=hit-2047), dict(ds_end=n-1), dict(hwm=hit+8193),
+                       dict(lcp=lcp-1), dict(committed=n-1)):
+            with self.assertRaises(ValueError):
+                cache.verify(dict(row,cache=state | change), new, previous, geo)
+        for change in (dict(slots=2), dict(prefill_rows=[32,8]), dict(cache={}), dict(slot=1)):
+            with self.assertRaises(ValueError):
+                cache.verify(row | change, new, previous, geo)
+
+    def test_fine_edit_dispatch_evidence(self):
+        row = dict(prompt_count=131072, cached=131032, lcp=131033, prompt_length_delta=0, prefill_rows=[40])
+        events = [b"[mg-fine-edit] base=129024 end=131072 lcp=131033 pos=131032 rows=40",
+                  b"[mg-short-tile] pos=131032 rows=40 need=last_greedy",
+                  b"[mg-short-tile-df2] pos=131032 rows=40"]
+        def check(lines, startup=1, **changes):
+            proof = long.ShortTiles(True, True, partial=True, edit=True)
+            for tag in ("short_tiled_prefill", "partial_tiled_prefill"):
+                proof.observe(f"[mg-startup] {tag}=1 requested=1".encode())
+            proof.observe(f"[mg-startup] fine_edit={startup} requested=1".encode())
+            for line in lines:
+                proof.observe(line)
+            result = row | changes
+            proof.check(result)
+            return result["fine_edit_rows"]
+        self.assertEqual(check(events),40)
+        self.assertEqual(check([],cached=131072,lcp=131072,prefill_rows=[]),0)
+        self.assertEqual(check([],cached=131072,lcp=131072,prompt_count=131129,
+                               prompt_length_delta=57,prefill_rows=[57]),0)
+        for wrong in (events[::-1], events*2, events[1:], events[:-1], events[::2],
+                      [events[0].replace(b"129024",b"126976")]+events[1:]):
+            with self.assertRaises(ValueError):
+                check(wrong)
+        for bad in (dict(startup=0),dict(lcp=131034),dict(prompt_length_delta=1),
+                    dict(cached=130944,prefill_rows=[128]),dict(prefill_rows=[40,1])):
+            with self.assertRaises(ValueError):
+                check(events,**bad)
+
     def test_first_append_controls(self):
         base = ["--model", "m", "--out", "o", "--dflash2", "a", "--draft-k", "7"]
         policy = ["--short-tiles", "--partial-tiles", "--append-tiles"]

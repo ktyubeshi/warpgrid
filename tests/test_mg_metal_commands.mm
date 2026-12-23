@@ -464,6 +464,84 @@ void check_short_tiled_prefill() {
         run_final(2048,1024,rows,true,true);
     }
     model.draft_k=7;
+    // Same-length edits retain the 2048-row cold plan through a deferred
+    // DF2 commit, but cannot run through the stock KV-only scope.
+    {
+        const auto old_df2=model.df2;
+        const int cap=p->df2_kv_cap;
+        model.df2.loaded=p->df2_loaded=p->df2_fusion_enabled=true;
+        p->df2_kv_cap=ink::MuseGlimmerConfig::dflash2_kv_cap_for(2048);
+        p->p_bf16_gemm128_sg8=p->p_bf16_qkvg128_sg8=p->p_bf16_swiglu_ep128_sg8=s;
+        p->p_bf16_gemm64_sg8=p->p_bf16_qkvg64_sg8=p->p_bf16_swiglu_ep64_sg8=watch;
+        CHECK(model.supports_fine_tiled_edit());
+        auto fail=[&](auto& field,auto bad) {
+            auto saved=field;
+            field=bad;
+            CHECK(!model.supports_fine_tiled_edit());
+            reject([&]{ (void)model.fine_tiled_edit_scope(2048,4096,4073,4056,40,0,4096); });
+            field=saved;
+        };
+        fail(model.df2.loaded,false);
+        fail(p->df2_loaded,false);
+        fail(p->df2_fusion_enabled,false);
+        fail(p->df2_block,7);
+        fail(p->df2_kv_cap,8192);
+        fail(p->p_df2_k_rope_store_ring_kv,nil);
+        fail(p->gpu_df2_verify_mode,ink::MgGpuDf2VerifyMode::Auto);
+        fail(p->p_bf16_gemm64_sg8,nil);
+        fail(p->p_bf16_qkvg64_sg8,nil);
+        fail(p->p_bf16_swiglu_ep64_sg8,nil);
+        fail(p->resident_bf16_mode,ink::MgResidentBf16Mode::AllLinear);
+        fail(model.draft_k,2);
+        fail(model.max_slots,2);
+        fail(p->prefill_layers_per_command,4);
+        fail(p->gqa_balanced_split_enabled,true);
+        for (auto [base,previous,lcp,pos,rows,slot,end] : std::vector<std::array<int,7>>{
+                {0,2048,2025,2008,40,0,2048},{2048,4073,4073,4056,40,0,4096},
+                {2048,4096,4073,4056,40,1,4096},{2048,4096,4096,4056,40,0,4096},
+                {2048,4096,4031,4032,64,0,4096},{2048,4096,4073,4048,48,0,4096},
+                {2048,4096,4073,4056,40,0,4097},{16384,18432,18409,18392,40,0,18432}}) {
+            reject([&]{ (void)model.fine_tiled_edit_scope(base,previous,lcp,pos,rows,slot,end); });
+        }
+        cmd.watchSingleY=true;
+        for (int d:{1,23,39,40,41,48,49,55,56,57,64}) {
+            const int end=10240, rows=d<=40?40:d<=48?48:d<=56?56:64, pos=end-rows;
+            reset();
+            cmd.watchedGroupsY=cmd.watchedThreads=0;
+            reject([&]{ (void)model.short_tiled_prefill_scope(8192,pos,rows,0); });
+            {
+                auto hold=model.fine_tiled_edit_scope(8192,end,end-d,pos,rows,0,end);
+                CHECK(p->short_tile.fine_edit && p->short_tile.cold_rows==2048);
+                reject([&]{ model.forward_kv_only(ids.data(),rows,pos); });
+                reject([&]{ (void)model.forward_and_greedy(ids.data(),rows-1,pos); });
+                reject([&]{ (void)model.short_tiled_prefill_scope(8192,10112,128,0); });
+                (void)model.forward_and_greedy(ids.data(),rows,pos);
+                CHECK(p->attn_gqa_devq64_calls==52 && !p->attn_gqa_splitkv_calls);
+                CHECK(p->qkvg_deq_sg8_calls==52 && p->gate_up_deq_sg8_calls==52);
+                CHECK(!p->last_layer_kv_stop_chunks && p->target_lm_head_calls==1);
+                reject([&]{ model.commit_dspark_context(rows-1,pos); });
+                model.commit_dspark_context(rows,pos);
+                CHECK(model.has_pending_dspark_commit() && p->pending_df2_commit.cold_rows==2048);
+            }
+            CHECK(!p->short_tile.rows && !p->short_tile.fine_edit);
+            model.flush_pending_dspark_commit();
+            CHECK(cmd.watchedGroupsY==263 && cmd.watchedThreads==256);
+            reset();
+            (void)model.forward_and_greedy(ids.data(),rows,pos);
+            CHECK(p->qkvg_mpp32_calls==52 && p->attn_gqa_splitkv_calls==52);
+        }
+        set_fault(cmd,Fault::Failed);
+        bool failed=false;
+        try {
+            auto hold=model.fine_tiled_edit_scope(2048,4096,4073,4056,40,0,4096);
+            (void)model.forward_and_greedy(ids.data(),40,4056);
+        } catch (const std::runtime_error&) { failed=true; }
+        CHECK(failed && !p->short_tile.rows && !p->short_tile.fine_edit && !model.has_pending_dspark_commit());
+        set_fault(cmd,Fault::None);
+        cmd.watchSingleY=false;
+        model.df2=old_df2;
+        p->df2_kv_cap=cap;
+    }
     // Legacy QK and attention are independent of the later-chunk DevQ64 guard.
     {
         using Impl = std::remove_pointer_t<decltype(p)>;

@@ -403,6 +403,14 @@ def direct_append_plan(previous, current, allow32, allow64):
     return None
 
 
+def fine_edit_hit(previous, current, lcp):
+    """Select one SG8 64-row panel on an actual late same-length change."""
+    changed = current - lcp
+    if previous != current or current < 4096 or current % 2048 or not 1 <= changed <= 64:
+        return None
+    return current - next(m for m in (40, 48, 56, 64) if m >= changed)
+
+
 def fine_append_hit(previous, current):
     if previous <= 2048 or current - previous < 8:
         return None
@@ -430,6 +438,7 @@ class Geometry:
     direct32_append: bool = False
     direct64_append: bool = False
     first_append: int = 0
+    fine_edit: bool = False
 
     def tile_floor(self, rows):
         if self.nvfp4_tiles:
@@ -438,6 +447,13 @@ class Geometry:
         if self.short_tiles and self.partial_tiles and 513 <= rows < 2048:
             return 17  # Smaller M can enter a verification-specific projection.
         return 128 if self.short_tiles and rows == 2048 else 385
+
+    def edit_hit(self, previous, current, lcp):
+        if (not (self.fine_edit and self.exact and self.tiled and self.short_tiles and
+                 self.partial_tiles and self.append_tiles) or self.nvfp4_tiles or
+                (self.aligned_chunk, self.window, self.df2_window) != (2048, 2048, 2048)):
+            return None
+        return fine_edit_hit(previous, current, lcp)
 
     def append_hit(self, previous, current):
         """Find the latest safe boundary without using the generated continuation."""
@@ -506,6 +522,10 @@ def verify(row, turn, previous, geo, *, allow_reply_prefix=False):
                 not prior.get("logits", {}).get("sha256") or
                 prior["logits"]["sha256"] != row.get("logits", {}).get("sha256")):
             raise ValueError("a full hit needs a zero-row replay of the same prompt logits")
+    elif geo.edit_hit(plen, n, raw) == hit:
+        if (row.get("slots", 1) != 1 or row.get("slot") != 0 or row.get("prefill_rows") != [n-hit] or
+                row.get("cache", {}).get("ds_end", -1) < n):
+            raise ValueError("incompatible fine edit or missing committed prompt")
     elif appending:
         base = (plen-1) // 2048 * 2048
         if ("cache" not in row or row.get("slots", 1) != 1 or
@@ -853,6 +873,8 @@ def main(argv=None):
         del flags["direct64_append"]
     if not geo.first_append:
         del flags["first_append"]
+    if not geo.fine_edit:
+        del flags["fine_edit"]
     if not geo.partial_tiles:
         del flags["partial_tiles"]
     if args.split_cold or args.numeric_logits:

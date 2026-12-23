@@ -17399,6 +17399,49 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(large.back() - large[6] >= 2048);
     });
 
+    run_test("muse_glimmer_fine_edit", []() {
+        using namespace ink;
+        const MgTiledOptions old{.short_tiles=true, .append_tiles=true, .partial_tiles=true, .fine_append=true};
+        for (int end : {4096,10240,16384,131072,133120}) {
+            const int base=end-2048;
+            std::vector<int64_t> keys(end,1), previous(end+8,1);
+            for (int d=1; d<=64; ++d) {
+                const int raw=end-d, rows=d<=40?40:d<=48?48:d<=56?56:64;
+                const int hit=end-rows;
+                keys[raw]=2;
+                EXPECT_EQ(mg_fine_edit_candidate(base,end,raw,previous,keys),hit);
+                EXPECT_EQ(mg_fine_edit_candidate(base-2048,end,raw,previous,keys),0);
+                EXPECT_EQ(mg_fine_edit_candidate(base+2048,end,raw,previous,keys),0);
+                EXPECT_EQ(mg_fine_edit_candidate(base,end-1,raw,previous,keys),0);
+                EXPECT_EQ(mg_fine_edit_candidate(base,end+1,raw,previous,keys),0);
+                EXPECT_TRUE(mg_fine_edit_resume(base,end,raw,hit,hit,rows,end));
+                EXPECT_TRUE(!mg_fine_edit_resume(base,end,raw,hit,hit+1,rows-1,end));
+                EXPECT_TRUE(!mg_fine_edit_resume(base,end,raw,hit,hit,rows-1,end));
+                EXPECT_TRUE(!mg_fine_edit_resume(base,end,raw,hit-8,hit,rows,end));
+                EXPECT_EQ(mg_tiled_prefill_hit(raw,base,end,end,old),end-128);
+                EXPECT_EQ(mg_fine_append_hit(base,end,end),0);
+                keys[raw]=1;
+            }
+            // An identical repeat is clipped at end-1 by the raw matcher.
+            const int raw=match_inplace_slot_prefix_lcp(previous,keys,8192);
+            EXPECT_EQ(raw,end-1);
+            EXPECT_EQ(mg_fine_edit_candidate(base,end,raw,previous,keys),0);
+            previous.resize(end-1);
+            keys[end-23]=2;
+            EXPECT_EQ(mg_fine_edit_candidate(base,end,end-23,previous,keys),0);
+            EXPECT_EQ(mg_fine_edit_hit(base,end,end-65,end),0);
+            EXPECT_EQ(mg_fine_edit_hit(base,end,end,end),0);
+            EXPECT_EQ(mg_fine_edit_hit(base,end-1,end-23,end),0);
+            EXPECT_EQ(mg_fine_edit_hit(base,end+1,end-23,end),0);
+        }
+        for (int end : {INT32_MIN,-1,0,2048,4095,4097,INT32_MAX}) {
+            EXPECT_EQ(mg_fine_edit_hit(2048,end,4095,end),0);
+            EXPECT_TRUE(!mg_fine_edit_resume(INT32_MIN,end,INT32_MAX,1,1,0,end));
+        }
+        EXPECT_EQ(mg_fine_edit_hit(0,1991,1991,2048),0);
+        EXPECT_EQ(mg_fine_edit_hit(2048,4080,4080,4137),0);
+    });
+
     run_test("muse_glimmer_tiled_prefill_reuse", []() {
         using namespace ink;
         MuseGlimmerConfig cfg;
