@@ -43,6 +43,7 @@ class Transport:
     def launch(self, args, cfg):
         self.cfg, self.history, self.live = cfg, [], False
         self.ids, self.end, self.high, self.errors = (), 0, 0, 0
+        self.skipped = 0
         self.totals = dict.fromkeys(h.srv.SPEC, 0)
         self.probe = args.probe
         mode = cfg["mode"]
@@ -59,6 +60,8 @@ class Transport:
         self.logs.append("[mg-startup] inplace_reuse=exact+tiled requested=exact+tiled")
         if args.probe:
             self.logs.append("[mg-startup] w8_route=off draft_k=7 int4_three_row=off quant_format=int4")
+        if cfg["env"].get(h.PROMPT_ONLY) == "1":
+            self.logs.append("[mg-tree-prompt-only] requested=1 eligible=1")
         yield Mock(poll=lambda: None), 0, self.logs
 
     def reject(self, port, timeout, body):
@@ -76,6 +79,7 @@ class Transport:
     def shutdown(self, _):
         self.live = False
         self.ids, self.end, self.high = (), 0, 0
+        self.skipped = 0
 
     def post(self, port, timeout, body):
         ids = encode(body)
@@ -99,7 +103,8 @@ class Transport:
             src = "tree_"+mode if tree else "sampled" if sample else "chained"
             reason = "off" if mode == "off" else "sampling" if sample else "ok" if tree else "tail"
             self.logs.append(f"[mg-cache] req={req} slot=0 committed={self.end} hwm={self.high} hit={hit} "
-                             f"lcp={h.cache.common(ids, self.ids)} ds_start={0 if self.end else -1} ds_end={self.end} "
+                             f"lcp={h.cache.common(ids, self.ids)} ds_start={0 if self.end else -1} "
+                             f"ds_end={self.end-self.skipped} "
                              + ("source=inplace reason=ok" if hit else "source=none reason=cold"))
             for pos in range(hit, n, 2048) if hit < n else [n]:
                 size = min(n-pos, 2048)
@@ -114,6 +119,11 @@ class Transport:
             deferred = int(walked and cancel)
             if walked:
                 self.logs.append(f"[mg-tree-walk-round] seq={2*req} pos={n} gpu=1 deferred={int(cancel)} count={g-1}")
+            terminal = walked and not cancel and self.cfg["env"].get(h.PROMPT_ONLY) == "1"
+            self.skipped = g-1 if terminal else 0
+            if terminal:
+                self.logs.append(f"[mg-prompt-terminal] req={req} prompt={n} start=0 end={n} count={g-1} stop=1")
+            decode = (2 if tree and not cancel else 3) - deferred - int(terminal)
             digest = h.srv.digest(ids)
             self.logs += [f"[mg-logits] req={req} count=256 sha256={digest} finite=1 argmax=42",
                           f"[mg-ids] req={req} prompt_count={n} prompt_sha256={h.cache.Turn(body, ids).digest} "
@@ -121,7 +131,7 @@ class Transport:
                           f"[mg-dispatch] req={req} light_df2_chained_calls={int(src == 'chained' and not schema)*(1+cancel)} "
                           "light_int4_three_row_down_calls=0 light_int4_three_row_o_calls=0 "
                           f"tree_cpu_calls={int(src=='tree_cpu')} tree_gpu_calls={int(src=='tree_gpu')} tree_split_calls=0 "
-                          f"wait_count={4-deferred} prefill_wait_count=1 decode_wait_count={3-deferred} "
+                          f"wait_count={decode+1} prefill_wait_count=1 decode_wait_count={decode} "
                           f"tree_device_walks={int(walked)} "
                           f"tree_deferred_commits={deferred} tree_scalar_merges=0"]
             if not schema:
@@ -147,14 +157,14 @@ def layout(args):
 
 class TestHttp(unittest.TestCase):
     def exercise(self, root, probe=True, transport=None, append_only=False, warmup=0, variants=h.DEFAULT_MODES,
-                 edits_only=False, timing_binary=None):
+                 edits_only=False, timing_binary=None, prompt_only=False):
         out = root/("audit" if probe else "timed")
         transport = transport or Transport()
         # Synthetic binary and source identities. Allow explicit drift after probing.
         sha = h.srv.sha
         args = SimpleNamespace(probe=probe, reference=root/"audit", edits_only=edits_only,
                                binary=root/("tools/mg_server_probe" if probe else "warpgrid"), timing_binary=timing_binary,
-                               append_only=append_only, warmup_pairs=warmup,
+                               append_only=append_only, warmup_pairs=warmup, prompt_only=prompt_only,
                                model=root, assistant=root, variants=variants, fine=("off", "on"), revision="mock",
                                tokens=128, steps=2, lines=192, seed=1760, pairs=1 if probe else 2, out=out,
                                source_root=root, context=32768, max_seq_len=32768, timeout=1)
@@ -286,6 +296,150 @@ class TestHttp(unittest.TestCase):
             timed, _ = self.exercise(root, probe=False, variants=modes)
             for key in ("vs_gpu", "warm_vs_gpu"):
                 self.assertEqual(timed["variants"][name][key]["visible_ms_speed"]["pairs"], 2)
+
+    def test_prompt_only_probe_and_timing(self):
+        modes = ("chain7", "tree7-gpu", "tree7-single")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "prompt_only_requires"):
+                self.exercise(root, prompt_only=True)
+            probe, runs = self.exercise(root, variants=modes, prompt_only=True)
+            self.assertTrue(probe["prompt_only"] and probe["recovery"])
+            with self.assertRaisesRegex(ValueError, "unverified_configuration"):
+                self.exercise(root, probe=False, variants=modes)
+            timed, samples = self.exercise(root, probe=False, variants=modes, prompt_only=True)
+            self.assertTrue(timed["passed"] and timed["prompt_only"])
+            for path in ("audit", "timed"):
+                cfg = json.loads((root/path/"manifest.json").read_text())["variants"]
+                for name, variant in cfg.items():
+                    self.assertEqual(variant["env"].get(h.PROMPT_ONLY), "1" if "single" in name else None)
+            self.assertFalse(any("terminal" in r for t in samples for r in t["rows"]))
+        runs = {r["variant"]: [r] for r in runs}
+        name = "tree7-single-on"
+        rows = runs[name][0]["rows"]
+        self.assertEqual(["terminal" in r for r in rows], [True]*5+[False, True])
+        self.assertTrue(all("terminal" not in r for r in runs[name][0]["fallback"].values()))
+        self.assertEqual(rows[1]["cache"]["ds_end"], rows[0]["terminal"]["end"])
+        self.assertEqual(rows[-1]["cached"], 0)
+        with patch.dict(rows[0]["counters"], decode_wait_count=2):
+            self.assertIn([name, "edit01", "saved_gpu_waits"], h.probe_report(runs, 5, True, True)["issues"])
+        with patch.dict(rows[-2]["cache"], hwm=9999):
+            self.assertIn([name, "cancel", "terminal_cache"], h.probe_report(runs, 5, True, True)["issues"])
+        for r in rows[:5]:
+            r.pop("terminal")
+        with self.assertRaisesRegex(ValueError, "no_prompt_terminal"):
+            h.probe_report(runs, 5, True, True)  # resume alone cannot certify a timed workload
+
+    def test_both_binaries_require_prompt_setting(self):
+        marker = "[mg-tree-prompt-only] requested=1 eligible=1"
+        for probe in (True, False):
+            cfg = h.configuration("probe" if probe else "timed", "tree7-single", False, probe, prompt_only=True)
+            with Transport().launch(SimpleNamespace(probe=probe), cfg) as (_, _, lines):
+                h.evidence(lines, cfg, probe, 0)
+                for replacement in ([], [marker]*2, [marker[:-1]+"0"], [marker+" eligible=1"]):
+                    bad = [s for s in lines if s != marker]+replacement
+                    with self.subTest(probe=probe, bad=replacement), self.assertRaisesRegex(ValueError, "prompt_startup"):
+                        h.evidence(bad, cfg, probe, 0)
+                with self.assertRaisesRegex(ValueError, "unexpected_prompt_startup"):
+                    h.evidence(lines, dict(cfg, env={}), probe, 0)
+
+    def test_old_ordinary_binary_ignores_prompt_setting(self):
+        class Old(Transport):
+            @contextmanager
+            def launch(self, args, cfg):
+                env = cfg["env"].copy()
+                env.pop(h.PROMPT_ONLY, None)
+                with super().launch(args, dict(cfg, env=env)) as outcome:
+                    yield outcome
+
+        modes = ("tree7-single", "tree7-gpu", "chain7")
+        with TemporaryDirectory() as tmp:
+            self.exercise(Path(tmp), variants=modes, prompt_only=True)
+            with self.assertRaisesRegex(ValueError, "missing_prompt_startup"):
+                self.exercise(Path(tmp), probe=False, variants=modes, prompt_only=True, transport=Old())
+
+    def test_bad_terminal_evidence(self):
+        class Fault(Transport):
+            def post(self, *args):
+                result = super().post(*args)
+                if h.PROMPT_ONLY in self.cfg["env"]:
+                    self.logs[:] = [s.replace(before, after) if s.startswith(tag) else s for s in self.logs]
+                return result
+        terminal = "[mg-prompt-terminal] req=1"
+        for tag, before, after in (
+                (terminal, "req=1", "req=2"), (terminal, "prompt=3089", "prompt=3088"),
+                (terminal, "start=0", "start=1"), (terminal, "end=3089", "end=3090"),
+                (terminal, "count=3", "count=4"), (terminal, "stop=1", "stop=0"),
+                (terminal, terminal, "[missing]"), (terminal, "stop=1", "stop=1 stop=1"),
+                ("[mg-cache] req=2", "ds_end=3089", "ds_end=3092"),
+                ("[mg-cache] req=2", "hwm=3092", "hwm=3089"),
+                ("[mg-dispatch] req=1", "decode_wait_count=1", "decode_wait_count=2")):
+            with self.subTest(before=before), TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                self.exercise(Path(tmp), variants=("tree7-single", "tree7-gpu", "chain7"),
+                              prompt_only=True, transport=Fault())
+
+    def test_prompt_marker_scope_and_order(self):
+        cfg = h.configuration("probe", "tree7-single", False, True, prompt_only=True)
+        fake = Transport()
+        with fake.launch(SimpleNamespace(probe=True), cfg):
+            fake.post(0, 1, dict(messages=[dict(content="example")], max_tokens=128, temperature=0))
+            lines = list(fake.logs)
+        marker = next(line for line in lines if line.startswith("[mg-prompt-terminal]"))
+        i = lines.index(marker)
+        h.evidence(lines, cfg, True, 1)
+        for at in (0, i-1, i, len(lines)-1):
+            mixed = lines[:i]+lines[i+1:]
+            mixed.insert(at, marker)
+            if at == i:
+                mixed.insert(i, marker)
+            with self.subTest(at=at), self.assertRaises(ValueError):
+                h.evidence(mixed, cfg, True, 1)
+        with self.assertRaisesRegex(ValueError, "unexpected_prompt_terminal"):
+            no_setting = [s for s in lines if not s.startswith("[mg-tree-prompt-only]")]
+            h.evidence(no_setting, h.configuration("probe", "tree7-single", False, True), True, 1)
+        cfg = h.configuration("timed", "tree7-single", False, False, prompt_only=True)
+        with fake.launch(SimpleNamespace(probe=False), cfg), self.assertRaisesRegex(
+                ValueError, "unexpected_prompt_terminal"):
+            h.evidence(fake.logs+[marker], cfg, False, 1)
+
+    def test_terminal_old_interval_or_new_window(self):
+        geo = layout(SimpleNamespace(fine_append=True))[1]
+        for hit, lo, hi, prompt, expected in (
+            (3072, 0, 3100, 6144, 0),       # retained even with a long suffix
+            (3072, 1025, 3100, 6144, 3072), # missing one old row, rebuild at hit
+            (3072, 1025, 3100, 5119, None), # one short of a new window
+            (3072, 1025, 3100, 16384, 6147),
+            (0, -1, 0, 16384, 6147),
+        ):
+            event = dict(req=2, prompt=prompt, start=0, end=prompt, count=3, stop=1)
+            row = dict(req=2, cached=hit, cache=dict(ds_start=lo, ds_end=hi), spec_steps=1, generated=4,
+                       prompt_count=prompt, finish="stop", counters=dict(tree_deferred_commits=0, tree_scalar_merges=0),
+                       walk_evidence=[dict(deferred=0, pos=prompt, count=3)])
+            log = dict(terminal=[event], round=[dict(source="tree_gpu", end="eos")])
+            for start in (0, 1, 1025, 3071, 3072, 6146, 6147):
+                with self.subTest(hit=hit, lo=lo, prompt=prompt, start=start), patch.dict(event, start=start):
+                    if start == expected:
+                        h.audit_terminal(row, log, geo)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "wrong_terminal_retention"):
+                            h.audit_terminal(row, log, geo)
+
+    def test_terminal_length_retention_and_fallback(self):
+        geo = layout(SimpleNamespace(fine_append=True))[1]
+        event = dict(req=2, prompt=12285, start=2056, end=12288, count=8, stop=0)
+        row = dict(req=2, cached=12200, cache=dict(ds_start=2048, ds_end=12200), spec_steps=2, generated=12,
+                   prompt_count=12285, finish="length", counters=dict(tree_deferred_commits=1, tree_scalar_merges=0),
+                   walk_evidence=[dict(deferred=1), dict(deferred=0, pos=12288, count=8)])
+        log = dict(terminal=[event], round=[dict(source="tree_gpu", end=end) for end in ("none", "length")])
+        h.audit_terminal(row, log, geo)
+        for start in (2055, 10241):
+            with patch.dict(event, start=start), self.assertRaisesRegex(ValueError, "wrong_terminal_retention"):
+                h.audit_terminal(row, log, geo)
+        for source, end in (("tree_gpu", "none"), ("chained", "length"), ("cancel", "none")):
+            with patch.dict(log["round"][-1], source=source, end=end):
+                with self.assertRaisesRegex(ValueError, "unexpected_prompt_terminal"):
+                    h.audit_terminal(row, log, geo)
+                h.audit_terminal(row, dict(log, terminal=[]), geo)
 
     def test_probe_pins_normal_build_and_evidence(self):
         with TemporaryDirectory() as tmp:
