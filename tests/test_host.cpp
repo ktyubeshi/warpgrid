@@ -17195,6 +17195,174 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(replay.matches(slot, r.cache_keys));
     });
 
+    run_test("muse_glimmer_snapshot_call_identity", []() {
+        using namespace ink;
+        EXPECT_TRUE(mg_snapshot_reuse_supported(1, 16, 2048, 2048, false, false, false, false));
+        EXPECT_TRUE(!mg_snapshot_reuse_supported(2, 16, 2048, 2048, false, false, false, false));
+        EXPECT_TRUE(!mg_snapshot_reuse_supported(1, 0, 2048, 2048, false, false, false, false));
+        EXPECT_TRUE(!mg_snapshot_reuse_supported(1, 16, 65, 65, false, false, false, false));
+        EXPECT_TRUE(!mg_snapshot_reuse_supported(1, 16, 2048, 4096, false, false, false, false));
+        for (int i = 0; i < 4; ++i)
+            EXPECT_TRUE(!mg_snapshot_reuse_supported(1, 16, 64, 64, i == 0, i == 1, i == 2, i == 3));
+
+        std::vector<int32_t> ids(257, 4);
+        ids[1] = -3;
+        const std::vector<int64_t> raw(ids.begin(), ids.end());
+        auto a = raw, b = raw;
+        // Same tokens, same last two calls and same endpoint. The first
+        // block belongs to a different projection and must not deduplicate.
+        EXPECT_TRUE(mg_mark_snapshot_calls(a, ids, {128, 192, 256}, 2048, 2048));
+        EXPECT_TRUE(mg_mark_snapshot_calls(b, ids, {64, 128, 192, 256}, 2048, 2048));
+        EXPECT_TRUE(a != b && std::equal(a.begin() + 128, a.end(), b.begin() + 128));
+        for (size_t i = 0; i < ids.size(); ++i) EXPECT_EQ(uint32_t(a[i]), uint32_t(ids[i]));
+        EXPECT_TRUE(mg_snapshot_call_matches(a, 0, 128, 128));
+        EXPECT_TRUE(!mg_snapshot_call_matches(a, 0, 64, 64));
+        EXPECT_TRUE(!mg_snapshot_call_matches(a, 256, 1, 1));
+        auto malformed = raw;
+        malformed[127] |= int64_t(1) << 39;
+        EXPECT_TRUE(!mg_mark_snapshot_calls(malformed, ids, {128}, 2048, 0));
+        EXPECT_TRUE(!mg_mark_snapshot_calls(a, ids, {128}, 2048, 0));
+        for (auto cuts : std::vector<std::vector<int>>{{0}, {129}, {192, 128}, {64, 64}, {320}}) {
+            auto copy = raw;
+            EXPECT_TRUE(!mg_mark_snapshot_calls(copy, ids, cuts, 2048, 0));
+            EXPECT_EQ(copy, raw);
+        }
+
+        RadixPrefixCache cache;
+        cache.init(16, 3);
+        auto publish = [&](const std::vector<int64_t>& keys) {
+            std::vector<int32_t> blocks;
+            for (int i = 0; i < 4; ++i) blocks.push_back(cache.alloc_block());
+            int sid = cache.publish_prefix(keys, 4, blocks, cache.alloc_snapshot());
+            cache.release_slot_blocks(blocks);
+            return sid;
+        };
+        int sa = publish(a);
+        EXPECT_TRUE(sa >= 0);
+        EXPECT_EQ(cache.peek_prefix_hit(b), 0);
+        EXPECT_EQ(cache.acquire_prefix(b).hit_tokens, 0);
+        EXPECT_EQ(cache.peek_prefix_hit(raw), 0);
+        EXPECT_EQ(cache.probe_text_prefix(ids).hit_tokens, 256);
+        int sb = publish(b);
+        EXPECT_TRUE(sb >= 0 && sb != sa);
+        auto ma = cache.acquire_prefix(a), mb = cache.acquire_prefix(b);
+        EXPECT_EQ(ma.snap_id, sa);
+        EXPECT_EQ(mb.snap_id, sb);
+        EXPECT_EQ(ma.phys_blocks.size(), (size_t)4);
+        EXPECT_EQ(mb.phys_blocks.size(), (size_t)4);
+        for (int i = 0; i < 4; ++i) EXPECT_TRUE(ma.phys_blocks[i] != mb.phys_blocks[i]);
+        EXPECT_EQ(publish(b), sb); // duplicate save preserves the older valid owner
+        cache.invalidate_snapshot(sb);
+        EXPECT_EQ(cache.peek_prefix_hit(b), 0);
+        EXPECT_EQ(cache.peek_prefix_hit(a), 256);
+        EXPECT_EQ(cache.alloc_snapshot(), 2);
+        EXPECT_EQ(cache.alloc_snapshot(), -1); // A and the invalidated B remain pinned
+        cache.release_snapshot_pin(sb);
+        EXPECT_EQ(cache.alloc_snapshot(), sb);
+        cache.release_snapshot_pin(sa);
+        cache.release_slot_blocks(ma.phys_blocks);
+        cache.release_slot_blocks(mb.phys_blocks);
+
+        // An extra checkpoint on the same target grid is harmless only
+        // when it also preserves the committed assistant projection.
+        auto c = raw, d = raw;
+        EXPECT_TRUE(mg_mark_snapshot_calls(c, ids, {128, 256}, 64, 2048));
+        EXPECT_TRUE(mg_mark_snapshot_calls(d, ids, {64, 128, 256}, 64, 2048));
+        EXPECT_EQ(c, d);
+        c = d = raw;
+        EXPECT_TRUE(mg_mark_snapshot_calls(c, ids, {128, 256}, 64, 96));
+        EXPECT_TRUE(mg_mark_snapshot_calls(d, ids, {64, 128, 256}, 64, 96));
+        EXPECT_TRUE(c != d);
+        EXPECT_TRUE(mg_snapshot_call_matches(c, 0, 64, 32));
+        EXPECT_TRUE(mg_snapshot_call_matches(d, 0, 64, 64));
+    });
+
+    run_test("muse_glimmer_snapshot_checked_publication", []() {
+        using namespace ink;
+        struct Model {
+            bool target = false, assistant = false;
+            bool save_boundary_snapshot(int, int32_t, bool df2) { return target && (!df2 || assistant); }
+        } model;
+        RadixPrefixCache cache;
+        cache.init(4, 1);
+        std::vector<int32_t> ids(129, 7), blocks{cache.alloc_block(), cache.alloc_block()};
+        std::vector<int64_t> keys(ids.begin(), ids.end());
+        EXPECT_TRUE(mg_mark_snapshot_calls(keys, ids, {64, 128}, 2048, 2048));
+        auto save = [&](int count) {
+            const int sid = cache.alloc_snapshot();
+            return save_prefix_snapshot(model, cache, 0, sid, true)
+                ? cache.publish_prefix(keys, count, blocks, sid) : -1;
+        };
+        EXPECT_EQ(save(1), -1);
+        model.target = true;
+        EXPECT_EQ(save(1), -1);
+        EXPECT_EQ(cache.cached_block_count(), 0);
+        model.assistant = true;
+        EXPECT_EQ(save(2), 0);
+        cache.release_slot_blocks(blocks);
+        auto hit = cache.acquire_prefix(keys);
+        EXPECT_EQ(hit.hit_tokens, 128);
+        cache.release_snapshot_pin(hit.snap_id);
+        cache.invalidate_snapshot(hit.snap_id); // failed restore
+        cache.release_slot_blocks(hit.phys_blocks);
+        EXPECT_EQ(cache.peek_prefix_hit(keys), 0);
+        EXPECT_EQ(cache.probe_text_prefix(ids).hit_tokens, 0);
+        EXPECT_EQ(cache.alloc_snapshot(), 0);
+        EXPECT_EQ(cache.alloc_snapshot(), -1);
+    });
+
+    run_test("muse_glimmer_snapshot_cold_partition", []() {
+        using namespace ink;
+        struct Pair { int old, now, lcp, raw, stock, extra; };
+        const Pair pairs[] = {
+            {679, 679, 679, 640, 640, 640}, {199, 161, 158, 128, 0, 0},
+            {615, 679, 612, 576, 0, 0}, {679, 615, 612, 576, 0, 0},
+            {1223, 891, 888, 704, 128, 128}, {11367, 11303, 11300, 11264, 128, 8320},
+            {11367, 11367, 8982, 128, 128, 8320}, {65, 65, 65, 64, 64, 64},
+            {1, 1, 1, 0, 0, 0}
+        };
+        for (const auto& pair : pairs) for (int window : {0, 2048}) for (bool extra : {false, true}) {
+            auto plan = [&](int n) {
+                auto cuts = plan_prefill_checkpoints(n, n, 0, 0, false, 16, 128);
+                if (extra) mg_add_snapshot_boundaries(cuts, 2048, 16, window);
+                return cuts;
+            };
+            auto old_cuts = plan(pair.old), cuts = plan(pair.now);
+            std::vector<int32_t> seed(pair.old, 77), ids(pair.now, 77);
+            if (pair.lcp < pair.now) ids[pair.lcp] = 88;
+            std::vector<int64_t> a(seed.begin(), seed.end()), b(ids.begin(), ids.end());
+            EXPECT_TRUE(mg_mark_snapshot_calls(a, seed, old_cuts, 2048, window));
+            EXPECT_TRUE(mg_mark_snapshot_calls(b, ids, cuts, 2048, window));
+            RadixPrefixCache cache;
+            cache.init(256, 16);
+            std::vector<int32_t> blocks;
+            for (int pos = 0; pos < pair.old; pos += 64) blocks.push_back(cache.alloc_block());
+            for (int cp : old_cuts)
+                EXPECT_TRUE(cache.publish_prefix(a, cp / 64, blocks, cache.alloc_snapshot()) >= 0);
+            cache.release_slot_blocks(blocks);
+            if (!extra) EXPECT_EQ(cache.probe_text_prefix(ids).hit_tokens, pair.raw);
+            const int expected = extra ? pair.extra : pair.stock;
+            EXPECT_EQ(cache.peek_prefix_hit(b), expected);
+            auto hit = cache.acquire_prefix(b);
+            EXPECT_EQ(hit.hit_tokens, expected);
+            cache.release_snapshot_pin(hit.snap_id);
+            cache.release_slot_blocks(hit.phys_blocks);
+        }
+
+        // Scarce pools must not replan after a restore. At one slot the
+        // stock system cut wins. Replanning would introduce a second cut.
+        auto one = plan_prefill_checkpoints(679, 679, 0, 0, false, 1, 128);
+        EXPECT_EQ(one, std::vector<int>{128});
+        EXPECT_TRUE(std::upper_bound(one.begin(), one.end(), 128) == one.end());
+        EXPECT_TRUE(!plan_prefill_checkpoints(679, 679, 128, 0, false, 1, 128).empty());
+
+        std::vector<int> large{128, 2147483584};
+        mg_add_snapshot_boundaries(large, 64, 16, 2048);
+        EXPECT_EQ(large.size(), (size_t)8);
+        EXPECT_TRUE(std::is_sorted(large.begin(), large.end()));
+        EXPECT_TRUE(large.back() - large[6] >= 2048);
+    });
+
     run_test("muse_glimmer_tiled_prefill_reuse", []() {
         using namespace ink;
         MuseGlimmerConfig cfg;

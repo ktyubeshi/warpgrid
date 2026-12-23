@@ -8,6 +8,7 @@
 #include "models/muse_glimmer/config.hpp"
 #include "models/muse_glimmer/tiled_reuse.hpp"
 #include "models/muse_glimmer/greedy_replay.hpp"
+#include "models/muse_glimmer/snapshot_reuse.hpp"
 #include "models/muse_glimmer/w8_route.hpp"
 #ifdef WARPGRID_MG_SERVER_PARITY
 #include "models/muse_glimmer/cache_probe.hpp"
@@ -197,6 +198,12 @@ class OpenAIServer : public HttpServerBase {
         int matched_prefix = 0;
         int shared_checkpoint_pos = 0;
         int system_checkpoint_pos = 0;
+#if defined(WARPGRID_METAL)
+        bool snapshot_plan_ready = false;
+#endif
+#ifdef WARPGRID_MG_SERVER_PARITY
+        bool snapshot_partition_miss = false;
+#endif
         bool prefill_initialized = false;
         bool prefill_done = false;
         bool can_commit_ds = false;
@@ -282,6 +289,23 @@ class OpenAIServer : public HttpServerBase {
                 inplace_df2 = std::min(df2_cap, model_.inplace_dflash2_retention());
         }
         const int prefill_df2_rows = std::max(df2_swa, inplace_df2);
+#if defined(WARPGRID_METAL)
+        const char* snapshot_env = tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer
+            ? std::getenv("WARPGRID_MG_SNAPSHOT_REUSE") : nullptr;
+        const bool request_aligned_snapshots = snapshot_env && std::strcmp(snapshot_env, "aligned") == 0;
+        const bool aligned_snapshots = [&] {
+            if constexpr (requires(const ModelT& m) { m.supports_aligned_snapshots(); })
+                return request_aligned_snapshots && model_.supports_aligned_snapshots();
+            return false;
+        }();
+        if (request_aligned_snapshots)
+            fprintf(stderr, "[mg-startup] snapshot_reuse=%s requested=aligned\n",
+                    aligned_snapshots ? "aligned" : "stock");
+#else
+        constexpr bool aligned_snapshots = false;
+#endif
+        const int snapshot_df2_rows = aligned_snapshots && !model_.dflash2_dir.empty() && model_.draft_k > 0
+            ? prefill_df2_rows : 0;
         auto note_dspark = [&](int sid, int begin, int end) {
             record_dspark_commit(slot_dspark_start[sid], slot_dspark_written[sid], begin, end, df2_cap);
             slot_dspark_valid[sid] = df2_swa <= 0 || slot_dspark_start[sid] <= std::max(0, end - df2_swa);
@@ -317,6 +341,10 @@ class OpenAIServer : public HttpServerBase {
             }
             const bool df2_ok = includes_df2 && !model_.dflash2_dir.empty() && r->can_commit_ds &&
                                 slot_dspark_valid[r->slot_id] && slot_dspark_written[r->slot_id] == pos;
+            if (aligned_snapshots && (r->cache_keys.empty() || (snapshot_df2_rows && !df2_ok))) {
+                prefix_cache.recycle_unused_snapshot(sid);
+                return false;
+            }
             if (!save_prefix_snapshot(model_, prefix_cache, r->slot_id, sid, df2_ok)) return false;
             if (sid >= 0) {
                 snap_dspark_valid[sid] = df2_ok;
@@ -531,6 +559,22 @@ class OpenAIServer : public HttpServerBase {
                                        (chunk_env && std::strcmp(chunk_env, "adaptive") == 0);
         const bool mg_chunk_snapshots = mg_chunk_eligible &&
                                         (mg_edit_snapshots || (chunk_env && std::strcmp(chunk_env, "1") == 0));
+        auto plan_snapshot_request = [&](RequestState& r) {
+            if (!aligned_snapshots || r.snapshot_plan_ready) return;
+            r.snapshot_plan_ready = true;
+            const int plen = (int)r.prompt_ids.size();
+            r.cp_positions = plan_prefill_checkpoints(plen, plen, 0, r.shared_checkpoint_pos, false,
+                                                       model_.num_snapshots, r.system_checkpoint_pos);
+            if (mg_chunk_snapshots)
+                mg_add_snapshot_boundaries(r.cp_positions, model_.max_batch_tokens,
+                                           model_.num_snapshots, snapshot_df2_rows);
+            // This worker has no in-place, image, SSD or ragged path. Its
+            // cache_keys copy is used solely for private radix operations.
+            // A malformed key vector can neither acquire nor publish a hit.
+            if (!r.images.empty() || !mg_mark_snapshot_calls(r.cache_keys, r.prompt_ids, r.cp_positions,
+                                                             model_.max_batch_tokens, snapshot_df2_rows))
+                r.cache_keys.clear();
+        };
         const char* mg_spec_env = getenv("WARPGRID_MG_SPEC_POLICY");
         const auto mg_spec_parsed = muse_glimmer_parse_spec_policy_env(mg_spec_env);
         if (!mg_spec_parsed.valid && is_mg) {
@@ -622,6 +666,9 @@ class OpenAIServer : public HttpServerBase {
                     int best_peek_hit = 0;
                     int best_slot = first_free;
                     for (size_t i = 0; i < pending_.size(); ++i) {
+#if defined(WARPGRID_METAL)
+                        plan_snapshot_request(*pending_[i]);
+#endif
                         const auto& cview = pending_[i]->cache_keys;
                         int hit = 0;
                         int chosen_slot = first_free;
@@ -655,7 +702,8 @@ class OpenAIServer : public HttpServerBase {
                     const auto& req_cview = req->cache_keys;
                     int peek_hit = best_peek_hit;
                     int shared_lcp = 0;
-                    if (!use_inplace_cache) {
+                    // Queued requests must not change an isolated prefill partition.
+                    if (!use_inplace_cache && !aligned_snapshots) {
                         for (size_t j = 0; j < pending_.size(); ++j) {
                             if (j == best_idx) continue;
                             const auto& other_cview = pending_[j]->cache_keys;
@@ -732,6 +780,13 @@ class OpenAIServer : public HttpServerBase {
                         req->slot_id = first_free;
                         req->cached_tokens = match.hit_tokens;
                         req->matched_prefix = match.matched_tokens;
+#ifdef WARPGRID_MG_SERVER_PARITY
+                        if (aligned_snapshots) {
+                            const auto raw = prefix_cache.probe_text_prefix(req->prompt_ids);
+                            req->matched_prefix = raw.matched_tokens;
+                            req->snapshot_partition_miss = raw.hit_tokens && !match.hit_tokens;
+                        }
+#endif
                         req->hit_snap_id = match.snap_id;
                         req->in_place_hit = false;
                         if (shared_lcp > req->shared_checkpoint_pos) {
@@ -805,7 +860,8 @@ class OpenAIServer : public HttpServerBase {
                         { model_.restore_boundary_snapshot(r->slot_id, hsid, r->cached_tokens, false) } -> std::same_as<bool>;
                     }) {
                         const bool require_df2 = !model_.dflash2_dir.empty() && model_.draft_k > 0 &&
-                            r->slot_id < model_.max_dspark_slots() && plen - r->cached_tokens < df2_swa;
+                            r->slot_id < model_.max_dspark_slots() &&
+                            (aligned_snapshots || plen - r->cached_tokens < df2_swa);
                         restore_ok = (!require_df2 || can_resume_dflash2_from_snapshot(
                             true, r->slot_id, model_.max_dspark_slots(), model_.draft_k, hsid,
                             r->cached_tokens, snap_dspark_valid, snap_dspark_pos)) &&
@@ -873,7 +929,8 @@ class OpenAIServer : public HttpServerBase {
                             "ds_start=%d ds_end=%d source=%s reason=%s\n",
                             (unsigned long long)r->req_id, r->slot_id, r->matched_prefix, r->cached_tokens,
                             slot_dspark_start[r->slot_id], slot_dspark_written[r->slot_id],
-                            r->cached_tokens ? "snapshot" : "none", r->cached_tokens ? "ok" : "cold");
+                            r->cached_tokens ? "snapshot" : "none",
+                            r->cached_tokens ? "ok" : r->snapshot_partition_miss ? "partition" : "cold");
                 }
 #endif
                 if constexpr (requires { model_.spec_seed_history(r->slot_id, r->prompt_ids.data(), r->cached_tokens); }) {
@@ -925,15 +982,17 @@ class OpenAIServer : public HttpServerBase {
                 r->cp_shared = (!use_inplace_cache && r->shared_checkpoint_pos > r->pos &&
                                 r->shared_checkpoint_pos <= cache_lim && r->shared_checkpoint_pos < plen)
                     ? r->shared_checkpoint_pos : 0;
-                r->cp_positions = !use_inplace_cache
-                    ? plan_prefill_checkpoints(plen, cache_lim, r->pos, r->cp_shared, unhashed_images,
-                                               model_.num_snapshots, r->system_checkpoint_pos)
-                    : std::vector<int>{};
+                if (!aligned_snapshots) {
+                    r->cp_positions = !use_inplace_cache
+                        ? plan_prefill_checkpoints(plen, cache_lim, r->pos, r->cp_shared, unhashed_images,
+                                                   model_.num_snapshots, r->system_checkpoint_pos)
+                        : std::vector<int>{};
+                }
 #if defined(WARPGRID_METAL)
-                if (mg_observed) {
+                if (!aligned_snapshots && mg_observed) {
                     mg_edit_history.begin_request(r->prompt_ids, r->matched_prefix, !r->images.empty());
                 }
-                if (mg_chunk_snapshots && r->images.empty()) {
+                if (!aligned_snapshots && mg_chunk_snapshots && r->images.empty()) {
                     if (!mg_edit_snapshots ||
                         !plan_edit_checkpoints(r->cp_positions, r->pos, r->matched_prefix,
                                                r->cp_shared, r->system_checkpoint_pos, model_.num_snapshots)) {
@@ -946,7 +1005,11 @@ class OpenAIServer : public HttpServerBase {
                     }
                 }
 #endif
-                r->cp_idx = 0;
+                // Replanning from a hit can move later cuts when slots are scarce.
+                // On a failed restore pos is zero, so all original cuts run again.
+                r->cp_idx = aligned_snapshots
+                    ? std::upper_bound(r->cp_positions.begin(), r->cp_positions.end(), r->pos) - r->cp_positions.begin()
+                    : 0;
                 r->prefill_initialized = true;
                 ++idx;
             }
@@ -1257,6 +1320,7 @@ class OpenAIServer : public HttpServerBase {
                         cvec.begin() + p,
                         cvec.begin() + p + n);
                 }
+                int committed_rows = 0;
                 if (!replay && r->can_commit_ds && !encoder_only) {
                     // Keep the requested DF2 rewind slack for in-place slots. Otherwise
                     // a single attention window suffices at each planned boundary.
@@ -1269,17 +1333,22 @@ class OpenAIServer : public HttpServerBase {
                         // one, even if the target reused only whole chunks.
                         int skip = align_prefill ? 0 : std::max(0, tail_start - p);
                         model_.commit_dspark_context(n - skip, p + skip, r->slot_id, skip);
+                        committed_rows = n - skip;
                         note_dspark(r->slot_id, p + skip, p + n);
                         r->dspark_ready = slot_dspark_valid[r->slot_id];
                     }
                 }
+                if (aligned_snapshots && !last &&
+                    (encoder_only || !mg_snapshot_call_matches(r->cache_keys, p, n, committed_rows)))
+                    r->cache_keys.clear(); // suppress all subsequent publication on a dispatch mismatch
                 p += n;
                 r->pos = p;
                 publish_slot(r);
 
                 if (next_cp > 0 && p == next_cp) {
                     r->cp_idx++;
-                    int32_t sid = prefix_cache.alloc_snapshot(mg_observed && r->images.empty());
+                    int32_t sid = aligned_snapshots && r->cache_keys.empty()
+                        ? -1 : prefix_cache.alloc_snapshot(mg_observed && r->images.empty());
                     const int32_t attached_sid = save_snapshot(r, sid, p)
                         ? prefix_cache.publish_prefix(r->cache_keys, p / kKvBlockSize, slot_blocks[r->slot_id], sid)
                         : -1;

@@ -244,6 +244,36 @@ public:
     int free_block_count() const { return static_cast<int>(free_blocks_.size()); }
     int cached_block_count() const { return static_cast<int>(all_nodes_.size()); }
 
+    // Diagnostic only. Ignore Muse dispatch markers to distinguish a
+    // partition miss from an absent token prefix. Never pin or restore this
+    // result. Several marked branches may contain the same original text.
+    struct TextPrefixProbe {
+        int matched_tokens = 0;
+        int hit_tokens = 0;
+    };
+    TextPrefixProbe probe_text_prefix(const std::vector<int32_t>& ids) const {
+        TextPrefixProbe out;
+        if (!root_ || ids.size() <= kKvBlockSize) return out;
+        const int limit = int((ids.size() - 1) / kKvBlockSize);
+        std::vector<const Node*> pending{root_.get()};
+        while (!pending.empty()) {
+            const Node* node = pending.back();
+            pending.pop_back();
+            for (const auto& child : node->children) {
+                const Node* next = child.second.get();
+                const auto* first = ids.data() + node->depth * kKvBlockSize;
+                if (!std::equal(next->tokens.begin(), next->tokens.end(), first,
+                                [](int64_t key, int32_t id) { return uint32_t(key) == uint32_t(id); }))
+                    continue;
+                const int pos = next->depth * kKvBlockSize;
+                out.matched_tokens = std::max(out.matched_tokens, pos);
+                if (next->snap_id >= 0) out.hit_tokens = std::max(out.hit_tokens, pos);
+                if (next->depth < limit) pending.push_back(next);
+            }
+        }
+        return out;
+    }
+
     int peek_prefix_hit(const std::vector<int64_t>& prompt) const {
         if (prompt.size() <= static_cast<size_t>(kKvBlockSize)) return 0;
         int max_blocks = static_cast<int>((prompt.size() - 1) / kKvBlockSize);

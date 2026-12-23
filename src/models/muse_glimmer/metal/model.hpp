@@ -1,5 +1,6 @@
 #pragma once
 #include "models/muse_glimmer/config.hpp"
+#include "models/muse_glimmer/snapshot_reuse.hpp"
 #include "ngram_drafter.hpp"
 #include "prefix_cache.hpp"
 #include "runtime_profile.hpp"
@@ -188,6 +189,14 @@ public:
     int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
     bool supports_tiled_prefill_reuse() const;
+    bool supports_aligned_snapshots() const {
+        return mg_snapshot_reuse_supported(max_slots, num_snapshots, max_batch_tokens,
+                                           prefill_mega_chunk_size(), has_vision(), ssd_cache_enabled(),
+                                           supports_ragged_prefill(), spec_ngram) &&
+               (draft_k <= 0 || (dflash2_dir.empty() && max_dspark_slots() == 0) ||
+                (!dflash2_dir.empty() && max_dspark_slots() > 0 && snapshots_include_dspark() &&
+                 dspark_swa_window() > 0 && dspark_kv_cap() >= dspark_swa_window()));
+    }
     size_t kv_bytes_allocated() const;
     void fill_runtime_profile(RuntimeProfile& p) const;
     bool prefers_fixed_spec_k() const;
