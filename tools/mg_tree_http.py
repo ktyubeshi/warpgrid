@@ -6,7 +6,8 @@ warpgrid binary (override with --timing-binary) and replays each edit on a
 new server. Each timing pair uses an independent process for every condition.
 Pair tree7-single with tree7-gpu to compare the device walk on identical edits.
 Use --prompt-only in both runs to omit the last assistant projection on
-tree7-single. Only the probe can observe omissions and count waits.
+tree7-single. Add --prefill-merge in both runs to fold assistant writes into
+the next prompt chunk on that route. Only the probe can count actual waits.
 The CLI audit separately checks the number of command buffer waits.
 """
 import argparse
@@ -42,6 +43,7 @@ WIRE = ("request_sha256", "prompt_sha256", "prompt_count", "generated", "finish"
         "content_sha256", "reasoning_content_sha256", "cached", "spec")
 TILES = ("short_tiled_prefill", "append_tiled_prefill", "partial_tiled_prefill")
 PROMPT_ONLY = srv.PREFIX+"TREE_PROMPT_ONLY"
+PREFILL_MERGE = srv.PREFIX+"TREE_PREFILL_MERGE"
 
 
 @dataclass(frozen=True)
@@ -88,7 +90,7 @@ def cases(args, encode):
     return main, extra, fallback
 
 
-def configuration(binary_sha, engine, fine, probe, direct=False, prompt_only=False):
+def configuration(binary_sha, engine, fine, probe, direct=False, prompt_only=False, prefill_merge=False):
     env = dict(PREFIX_SNAPS="off", OPT_PROFILE="m3_ultra", SPEC_POLICY="fixed", W8_ROUTE="off",
                PREPACK="off", INPLACE_REUSE="exact+tiled", TREE_MODE=MODES[engine], TREE_NODES="7")
     env.update({k.upper(): "1" for k in TILES})
@@ -97,6 +99,9 @@ def configuration(binary_sha, engine, fine, probe, direct=False, prompt_only=Fal
     if prompt_only:
         check(engine == "tree7-single", "prompt_only_requires_tree7-single")
         env["TREE_PROMPT_ONLY"] = "1"
+    if prefill_merge:
+        check(engine == "tree7-single", "prefill_merge_requires_tree7-single")
+        env["TREE_PREFILL_MERGE"] = "1"
     if fine:
         env["FINE_APPEND"] = "1"
     if direct:
@@ -252,8 +257,26 @@ def evidence(lines, cfg, probe, size):
     grouped = [defaultdict(list) for _ in range(size)]
     active = sequence = 0
     prompt_only = cfg.get("walk") and cfg["env"].get(PROMPT_ONLY) == "1"
-    seen_prompt = False
+    merge = cfg.get("walk") and cfg["env"].get(PREFILL_MERGE) == "1"
+    seen_prompt = seen_merge = False
     for s in lines:
+        if s.startswith("[mg-tree-prefill-config"):
+            check(merge and not active and not seen_merge
+                  and s.strip() == "[mg-tree-prefill-config] requested=1 enabled=1", "unexpected_merge_startup")
+            seen_merge = True
+            continue
+        if s.startswith("[mg-tree-prefill-merge"):
+            check(probe and seen_merge and active and not grouped[active-1]["dispatch"]
+                  and not grouped[active-1]["walk"] and not grouped[active-1]["logits"], "unbound_merge")
+            data = fields(s)
+            check(s.split()[0] == "[mg-tree-prefill-merge]" and set(data) == {"req", "pos", "rows", "final"}
+                  and all(v.isascii() and v.isdigit() for v in data.values()), "bad_merge")
+            event = {k: int(v) for k, v in data.items()}
+            previous = grouped[active-1]["prefill"]
+            check(previous and event["req"] == active and previous[-1]["rows"] == 2048
+                  and previous[-1]["pos"] + 2048 == event["pos"], "wrong_merge_order")
+            grouped[active-1]["merge"].append(event)
+            continue
         if s.startswith("[mg-tree-prompt-only"):
             check(prompt_only and not active and not seen_prompt
                   and s.strip() == "[mg-tree-prompt-only] requested=1 eligible=1", "unexpected_prompt_startup")
@@ -296,12 +319,13 @@ def evidence(lines, cfg, probe, size):
             check(1 <= i <= size, "orphan_diagnostic")
             if kind == "cache":
                 check(i == active+1, "cache_admission_order")
-                if prompt_only and active:
+                if (prompt_only or merge) and active:
                     check(grouped[active-1]["dispatch"], "overlapping_prompt_requests")
                 active = i
-            if prompt_only and kind == "dispatch":
+            if (prompt_only or merge) and kind == "dispatch":
                 check(i == active, "unbound_prompt_release")
             grouped[i-1][kind].append(item)
+    check(not merge or seen_merge, "missing_merge_startup")
     check(not prompt_only or seen_prompt, "missing_prompt_startup")
     return grouped, int(header["scratch_bytes"])
 
@@ -436,6 +460,22 @@ def previous_writes(row, prior, writes):
           and row["cached"] <= event["prompt"] <= c["ds_end"] < c["committed"], "unsafe_terminal_reuse")
 
 
+def audit_merges(row, log, case, ring):
+    # This runner fixes K7, one prompt-bounded slot and an aligned 2,048-row
+    # partition. A full chunk queues projection only if it intersects the
+    # retained assistant suffix. Its successor can be a short final chunk.
+    expected = []
+    n, p, prev = row["prompt_count"], row["cached"], 0
+    for size in row["prefill_rows"]:
+        if (case.name not in ("schema", "sample") and case.budget >= 9 and prev == 2048
+                and p % 2048 == 0 and p > n-ring):
+            expected.append(dict(req=row["req"], pos=p, rows=size, final=int(p+size == n)))
+        p += size
+        prev = size
+    check(log["merge"] == expected, "wrong_prefill_merges")
+    row["prefill_merges"] = len(expected)
+
+
 def audit_waits(row, log, walk):
     counts = row["counters"]
     waits, walks, deferred, scalar = (counts[k] for k in
@@ -495,6 +535,8 @@ def audit(args, cfg, batch, rows, groups, lines):
         writes = rounds(row, case, log, cfg["mode"], args.context)
         if cfg.get("walk"):
             audit_walk(row, log)
+            if cfg["env"].get(PREFILL_MERGE) == "1":
+                audit_merges(row, log, case, geo.df2_ring)
             if cfg["env"].get(PROMPT_ONLY) == "1":
                 audit_terminal(row, log, geo)
         if cfg["mode"] == "gpu" and "tree7-single" in args.variants:
@@ -593,7 +635,7 @@ def paired(base, subject, seed):
     return out
 
 
-def probe_report(runs, count, recovery=None, prompt_only=False):
+def probe_report(runs, count, recovery=None, prompt_only=False, prefill_merge=False):
     base = runs["chain7-off"][0]
     controls, expected, problems, cancelled = base["rows"], {}, [], {}
     if recovery is None:
@@ -606,6 +648,8 @@ def probe_report(runs, count, recovery=None, prompt_only=False):
               and set(trial["fallback"]) == ({"sample", "schema", "tail"} if recovery else set()),
               "incomplete_probe")
         gpu = runs["tree7-gpu-"+name.rsplit("-", 1)[1]][0] if name.startswith("tree7-single-") else None
+        if gpu and prefill_merge:
+            check(any(r["prefill_merges"] for r in rows[:count]), "no_prefill_merges")
         if gpu and prompt_only:
             check(any("terminal" in r for r in rows[:count]), "no_prompt_terminal")
         for case, row in trial["fallback"].items():
@@ -646,7 +690,8 @@ def probe_report(runs, count, recovery=None, prompt_only=False):
                 checks["same_gpu_wire"] = signature(row) == signature(eager)
                 counts = row["counters"]
                 old = eager["counters"]
-                checks["prefill_waits"] = old["prefill_wait_count"] == counts["prefill_wait_count"]
+                joined = row["prefill_merges"] if prefill_merge else 0
+                checks["prefill_waits"] = old["prefill_wait_count"] - counts["prefill_wait_count"] == joined
                 saved = counts["tree_deferred_commits"] + int(prompt_only and "terminal" in row)
                 checks["saved_gpu_waits"] = old["decode_wait_count"] - counts["decode_wait_count"] == saved
             if row["req"] <= count:
@@ -714,6 +759,8 @@ def schedule(names, args):
 
 
 def run(args):
+    prefill_merge = getattr(args, "prefill_merge", False)
+    check(not prefill_merge or "tree7-single" in args.variants, "prefill_merge_requires_tree7-single")
     prompt_only = getattr(args, "prompt_only", False)
     check(not prompt_only or "tree7-single" in args.variants, "prompt_only_requires_tree7-single")
     check("tree7-single" not in args.variants or "tree7-gpu" in args.variants, "tree7-single_requires_tree7-gpu")
@@ -730,7 +777,8 @@ def run(args):
     with cache.tokenizer(args) as encode:
         main, extra, fallback = cases(args, encode)
     variants = {name+"-"+fine: configuration(binary_sha, name, fine != "off", args.probe, fine == "direct",
-                                             prompt_only and name == "tree7-single")
+                                             prompt_only and name == "tree7-single",
+                                             prefill_merge and name == "tree7-single")
                 for name in args.variants for fine in args.fine}
     files = ("src/main.cpp", "src/server.hpp", "src/models/muse_glimmer/metal/model.mm",
              "src/models/muse_glimmer/metal/kernels.metal", "src/models/muse_glimmer/width_trace.hpp", "Makefile")
@@ -749,6 +797,8 @@ def run(args):
                     model=srv.fingerprint(args.model), assistant=srv.fingerprint(args.assistant),
                     context=args.context, seed=args.seed, runner=srv.sha(Path(__file__)),
                     inputs=[(c.name, srv.digest(c.turn.body), c.turn.digest) for c in main])
+    if prefill_merge:
+        identity["prefill_merge"] = True
     if prompt_only:
         identity["prompt_only"] = True
     manifest = dict(identity=srv.digest(identity), **identity, probe=args.probe, variants=variants,
@@ -758,6 +808,7 @@ def run(args):
         ref = api.load_json((args.reference/"summary.json").read_bytes())
         check(ref["passed"] is True and ref["probe"] is True and ref["identity"] == manifest["identity"]
               and ref.get("prompt_only", False) is prompt_only
+              and ref.get("prefill_merge", False) is prefill_merge
               and ref["revision"] == args.revision and set(variants) <= set(ref["expected"])
               and ref["append_only"] is args.append_only and ref["recovery"] is (not args.append_only)
               and ref["binary_sha256"] != binary_sha and ref["runs_sha256"] == srv.sha(args.reference/"runs.jsonl"),
@@ -781,8 +832,10 @@ def run(args):
             else:
                 runs[name].append(table)
             print(json.dumps(dict(**task, **table), allow_nan=False), file=fp, flush=True)
-    report = (probe_report(runs, len(main), bool(extra), prompt_only) if args.probe
+    report = (probe_report(runs, len(main), bool(extra), prompt_only, prefill_merge) if args.probe
               else timing_report(runs, ref["expected"], args))
+    if prefill_merge:
+        report["prefill_merge"] = True
     if prompt_only:
         report["prompt_only"] = True
     if args.probe:
@@ -810,6 +863,8 @@ def main(argv=None):
                    help="just the growing edit sequence, no resend, revision or recovery tests")
     p.add_argument("--variants", choices=MODES, nargs="+", default=list(DEFAULT_MODES),
                    help="include tree7-gpu when testing tree7-single")
+    p.add_argument("--prefill-merge", action="store_true",
+                   help="join consecutive prompt chunks on tree7-single only, requires probe evidence")
     p.add_argument("--prompt-only", action="store_true",
                    help="skip terminal assistant projection on tree7-single only, requires probe evidence")
     p.add_argument("--fine", choices=("off", "on", "direct"), nargs="+", default=["off", "on"],

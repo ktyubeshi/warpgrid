@@ -60,6 +60,8 @@ class Transport:
         self.logs.append("[mg-startup] inplace_reuse=exact+tiled requested=exact+tiled")
         if args.probe:
             self.logs.append("[mg-startup] w8_route=off draft_k=7 int4_three_row=off quant_format=int4")
+        if cfg["env"].get(h.PREFILL_MERGE) == "1":
+            self.logs.append("[mg-tree-prefill-config] requested=1 enabled=1")
         if cfg["env"].get(h.PROMPT_ONLY) == "1":
             self.logs.append("[mg-tree-prompt-only] requested=1 eligible=1")
         yield Mock(poll=lambda: None), 0, self.logs
@@ -106,8 +108,14 @@ class Transport:
                              f"lcp={h.cache.common(ids, self.ids)} ds_start={0 if self.end else -1} "
                              f"ds_end={self.end-self.skipped} "
                              + ("source=inplace reason=ok" if hit else "source=none reason=cold"))
+            pre = 1
             for pos in range(hit, n, 2048) if hit < n else [n]:
                 size = min(n-pos, 2048)
+                if pos > hit and size:
+                    pre += 2
+                    if tree and self.cfg["env"].get(h.PREFILL_MERGE) == "1":
+                        self.logs.append(f"[mg-tree-prefill-merge] req={req} pos={pos} rows={size} final=1")
+                        pre -= 1
                 if 0 < size < 385 and pos % 2048:
                     if fine:
                         self.logs.append(f"[mg-fine-append] previous={len(self.ids)} pos={pos} rows={size}")
@@ -131,7 +139,7 @@ class Transport:
                           f"[mg-dispatch] req={req} light_df2_chained_calls={int(src == 'chained' and not schema)*(1+cancel)} "
                           "light_int4_three_row_down_calls=0 light_int4_three_row_o_calls=0 "
                           f"tree_cpu_calls={int(src=='tree_cpu')} tree_gpu_calls={int(src=='tree_gpu')} tree_split_calls=0 "
-                          f"wait_count={decode+1} prefill_wait_count=1 decode_wait_count={decode} "
+                          f"wait_count={decode+pre} prefill_wait_count={pre} decode_wait_count={decode} "
                           f"tree_device_walks={int(walked)} "
                           f"tree_deferred_commits={deferred} tree_scalar_merges=0"]
             if not schema:
@@ -157,14 +165,14 @@ def layout(args):
 
 class TestHttp(unittest.TestCase):
     def exercise(self, root, probe=True, transport=None, append_only=False, warmup=0, variants=h.DEFAULT_MODES,
-                 edits_only=False, timing_binary=None, prompt_only=False):
+                 edits_only=False, timing_binary=None, prompt_only=False, prefill_merge=False):
         out = root/("audit" if probe else "timed")
         transport = transport or Transport()
         # Synthetic binary and source identities. Allow explicit drift after probing.
         sha = h.srv.sha
         args = SimpleNamespace(probe=probe, reference=root/"audit", edits_only=edits_only,
                                binary=root/("tools/mg_server_probe" if probe else "warpgrid"), timing_binary=timing_binary,
-                               append_only=append_only, warmup_pairs=warmup, prompt_only=prompt_only,
+                               append_only=append_only, warmup_pairs=warmup, prompt_only=prompt_only, prefill_merge=prefill_merge,
                                model=root, assistant=root, variants=variants, fine=("off", "on"), revision="mock",
                                tokens=128, steps=2, lines=192, seed=1760, pairs=1 if probe else 2, out=out,
                                source_root=root, context=32768, max_seq_len=32768, timeout=1)
@@ -357,6 +365,52 @@ class TestHttp(unittest.TestCase):
             self.exercise(Path(tmp), variants=modes, prompt_only=True)
             with self.assertRaisesRegex(ValueError, "missing_prompt_startup"):
                 self.exercise(Path(tmp), probe=False, variants=modes, prompt_only=True, transport=Old())
+
+    def test_prefill_merges(self):
+        opts = dict(variants=("chain7", "tree7-gpu", "tree7-single"), prefill_merge=True, prompt_only=True)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proof, runs = self.exercise(root, **opts)
+            self.assertTrue(proof["prefill_merge"])
+            t = next(s for s in runs if s["variant"] == "tree7-single-on")
+            self.assertEqual([r["prefill_merges"] for r in t["rows"]], [1, 0, 0, 0, 0, 0, 1])
+            self.assertTrue(all(not f["prefill_merges"] for f in t["fallback"].values()))
+            with self.assertRaisesRegex(h.rel.Failure, "unverified_configuration"):
+                self.exercise(root, probe=False, **dict(opts, prefill_merge=False))
+            self.exercise(root, probe=False, **opts)
+
+    def test_prefill_merge_ring_and_alignment(self):
+        case = SimpleNamespace(name="edit01", budget=64)
+        for n, hit, parts, expected in (
+                (12288, 0, [2048]*6, [4096, 6144, 8192, 10240]),
+                (12289, 0, [2048]*6+[1], [4096, 6144, 8192, 10240, 12288]),
+                (5376, 2048, [2048, 1280], [4096]),
+                (5376, 3072, [1024, 1280], []),
+                (4096, 4096, [], [])):
+            with self.subTest(n=n, hit=hit):
+                row = dict(req=2, prompt_count=n, cached=hit, prefill_rows=parts)
+                merges = [dict(req=2, pos=p, rows=min(2048, n-p), final=int(p+2048 >= n)) for p in expected]
+                h.audit_merges(row, dict(merge=merges), case, 10240)
+                self.assertEqual(row["prefill_merges"], len(expected))
+                with self.assertRaisesRegex(ValueError, "wrong_prefill_merges"):
+                    h.audit_merges(row, dict(merge=merges+[{}]), case, 10240)
+
+    def test_prefill_merge_rejects_unverified_waits(self):
+        class Fault(Transport):
+            def post(self, *args):
+                result = super().post(*args)
+                if h.PREFILL_MERGE in self.cfg["env"]:
+                    self.logs[:] = [s.replace(before, after) if s.startswith(tag) else s for s in self.logs]
+                return result
+        marker = "[mg-tree-prefill-merge] req=1"
+        for tag, before, after in (
+            ("[mg-tree-prefill-config]", "enabled=1", "enabled=0"),
+            (marker, "req=1", "req=2"), (marker, "rows=1041", "rows=1042"),
+            (marker, "pos=2048", "pos=4096"), (marker, "final=1", "final=0"),
+            (marker, "final=1", "final=1 final=1"), (marker, marker, "[absent]")):
+            with self.subTest(after=after), TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                self.exercise(Path(tmp), variants=("chain7", "tree7-gpu", "tree7-single"),
+                              prefill_merge=True, transport=Fault())
 
     def test_bad_terminal_evidence(self):
         class Fault(Transport):

@@ -80,6 +80,41 @@ writes had occurred, so this cannot expose an evicted window. A raw
 prefix hit at 3,186 would need all six rows, which is why that policy
 cannot use this option. No work is moved past the completion notification.
 
+## Moving the assistant projection into the next prompt chunk
+
+When a long request arrives in 2,048-token chunks, a complete chunk
+can leave a projection for the assistant to perform. The HTTP worker
+normally submits and waits for this work before starting the next
+forward pass. To run the queued projection before layer zero of the
+next chunk in the same command buffer, set
+`WARPGRID_MG_TREE_PREFILL_MERGE=1` alongside GPU walk. The option is off
+by default. Remove it and restart to restore separate submissions. It
+works independently of `WARPGRID_MG_TREE_PROMPT_ONLY`.
+
+The worker checks eligibility at startup. Look for
+`[mg-tree-prefill-config] requested=1 enabled=1`. This indicates the
+server can attempt the optimization. Each attempt still requires a
+greedy, text-only, single-slot request, fixed K7 and a contiguous
+pending projection from a complete, aligned chunk of **this** prompt.
+The last chunk may be short. Snapshot reuse, layer-level cancellation
+and in-flight hooks keep separate submissions. The check between
+target chunks stays in place. A failed command invalidates the worker
+and cannot be replayed as an ordinary forward.
+
+The probe logs `[mg-tree-prefill-merge]` after each successful join.
+Add `--prefill-merge` to both runs of the HTTP example below. The
+runner only requests it for `tree7-single`, validates the logged
+positions and sizes against the prompt and the retained assistant
+window, and checks the prefill wait counts against `tree7-gpu`. A
+prompt too short to exercise the option cannot certify timings.
+
+For example, with a 10,240-token assistant ring and a cold prompt of
+12,288 tokens, the first 2,048 tokens fall outside the retained
+window. There is no pending projection to consume at position 2,048.
+The next four boundaries are eligible. The worker still completes
+each target chunk separately and checks the results. Exact replays
+perform no new prompt computation.
+
 ## Reproduce the comparison
 
 Start with a clean shell. Set MODEL and DRAFT to local INT4 snapshots
