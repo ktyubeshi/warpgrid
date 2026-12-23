@@ -87,6 +87,7 @@ class RadixPrefixCache {
     // Pin counts for snapshots acquired by admitted requests awaiting restore_boundary_snapshot
     std::vector<int> snap_pins_;
     std::vector<bool> snap_invalidated_;
+    int32_t preferred_tail_ = -1;
     // Map physical block ID -> owning radix node (nullptr if block is private/uncached)
     std::vector<Node*> block_owner_;
     // Track all allocated radix nodes (excluding root) for fast LRU victim selection
@@ -172,11 +173,18 @@ class RadixPrefixCache {
         //         protecting branching points (children.size() > 1) and high hit_count.
         // Pass 2: fallback to referenced (but unpinned) snapshots only if no unreferenced exist.
         for (int pass = 0; pass < 3 && !victim; ++pass) {
+            Node* deferred = nullptr;
             for (Node* n : all_nodes_) {
                 if (n->snap_id < 0 || snap_pins_[n->snap_id] != 0) continue;
                 if (pass < 2 && n->ref_count != 0) continue;
                 bool is_protected_shared = (!n->children.empty() || n->hit_count > 0);
                 if (pass == 0 && is_protected_shared) continue;
+                // The most recently restored tail goes last among pass 1 candidates.
+                // Still evict it before falling back to referenced snapshots.
+                if (pass == 1 && n->snap_id == preferred_tail_) {
+                    deferred = n;
+                    continue;
+                }
                 uint64_t prio = 0;
                 if (pass == 0) {
                     prio = n->last_touch + static_cast<uint64_t>(n->depth) * 16ULL;
@@ -191,6 +199,7 @@ class RadixPrefixCache {
                     victim = n;
                 }
             }
+            if (!victim) victim = deferred;
         }
         if (!victim) return -1;
         int32_t sid = victim->snap_id;
@@ -205,6 +214,7 @@ public:
         total_blocks_ = total_blocks;
         total_snaps_ = total_snaps;
         clock_ = 0;
+        preferred_tail_ = -1;
         root_ = std::make_unique<Node>();
         free_blocks_.clear();
         for (int i = 0; i < total_blocks_; ++i) free_blocks_.push_back(i);
@@ -291,6 +301,14 @@ public:
         return acquire_prefix(wide);
     }
 
+    // Call only after a successful tail restore, while the acquired snapshot is pinned.
+    void prefer_restored_tail(int32_t snap_id) {
+        if (snap_id >= 0 && snap_id < total_snaps_ && snap_pins_[snap_id] > 0 &&
+            !snap_invalidated_[snap_id]) {
+            preferred_tail_ = snap_id;
+        }
+    }
+
     // Release a snapshot pin obtained via acquire_prefix() once restore_boundary_snapshot() completes.
     void release_snapshot_pin(int32_t snap_id) {
         if (snap_id >= 0 && snap_id < total_snaps_ && snap_pins_[snap_id] > 0) {
@@ -317,14 +335,19 @@ public:
     // Returns -1 if total_snaps_ == 0.
     int32_t alloc_snapshot() {
         if (total_snaps_ <= 0) return -1;
+        int32_t sid;
         if (!free_snaps_.empty()) {
-            int32_t sid = free_snaps_.front();
+            sid = free_snaps_.front();
             free_snaps_.pop_front();
-            snap_invalidated_[sid] = false;
-            return sid;
+        } else {
+            sid = evict_one_snapshot();
         }
-        int32_t sid = evict_one_snapshot();
-        if (sid >= 0) snap_invalidated_[sid] = false;
+        if (sid >= 0) {
+            snap_invalidated_[sid] = false;
+            // Invalidation and KV block eviction can also return IDs to the free list.
+            // Never transfer the preference to a new owner of the same snapshot slot.
+            if (sid == preferred_tail_) preferred_tail_ = -1;
+        }
         return sid;
     }
 

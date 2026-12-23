@@ -2867,6 +2867,85 @@ static void test_radix_prefix_cache_longctx_tail_checkpoints() {
     EXPECT_EQ(ev_cache.peek_prefix_hit(active_hot), 155 * 64);
 }
 
+static void test_radix_retain_restored_tail() {
+    ink::RadixPrefixCache cache;
+    const std::vector<int32_t> a(65, 1), b(65, 2), c(65, 3);
+    auto publish = [&](const auto& prompt) {
+        std::vector<int32_t> blocks{cache.alloc_block()};
+        int32_t sid = cache.publish_prefix(prompt, 1, blocks, cache.alloc_snapshot());
+        cache.release_slot_blocks(blocks);
+        return sid;
+    };
+    auto restore = [&](const auto& prompt, bool prefer) {
+        auto hit = cache.acquire_prefix(prompt);
+        if (prefer) cache.prefer_restored_tail(hit.snap_id);
+        cache.release_snapshot_pin(hit.snap_id);
+        cache.release_slot_blocks(hit.phys_blocks);
+        return hit.snap_id;
+    };
+
+    // A is older than B with the same hit count. Only an explicit preference
+    // while pinned changes the victim. A later tail restore replaces it.
+    for (bool prefer_a : {false, true}) {
+        for (bool prefer_b : {false, true}) {
+            cache.init(3, 2);
+            int32_t sa = publish(a), sb = publish(b);
+            EXPECT_EQ(restore(a, prefer_a), sa);
+            EXPECT_EQ(restore(b, prefer_b), sb);
+            cache.prefer_restored_tail(sa);  // Already released, must have no effect.
+            EXPECT_EQ(cache.alloc_snapshot(), prefer_a && !prefer_b ? sb : sa);
+        }
+    }
+
+    // Invalidation of a borrowed snapshot must keep it unavailable until the
+    // final release. Neither recycling path should pass A's preference on to C.
+    for (bool invalidate : {false, true}) {
+        cache.init(invalidate ? 3 : 2, 2);
+        int32_t sa = publish(a), sb = publish(b);
+        EXPECT_EQ(restore(a, true), sa);
+        if (invalidate) {
+            auto first = cache.acquire_prefix(a);
+            auto second = cache.acquire_prefix(a);
+            auto other = cache.acquire_prefix(b);
+            cache.invalidate_snapshot(sa);
+            cache.release_snapshot_pin(first.snap_id);
+            cache.prefer_restored_tail(second.snap_id);
+            EXPECT_EQ(cache.alloc_snapshot(), -1);
+            cache.release_snapshot_pin(second.snap_id);
+            cache.release_snapshot_pin(other.snap_id);
+            cache.release_slot_blocks(first.phys_blocks);
+            cache.release_slot_blocks(second.phys_blocks);
+            cache.release_slot_blocks(other.phys_blocks);
+        } else {
+            EXPECT_EQ(restore(b, false), sb);  // A is now the oldest KV leaf.
+        }
+        EXPECT_EQ(publish(c), sa);
+        EXPECT_EQ(cache.peek_prefix_hit(a), 0);
+        EXPECT_EQ(restore(c, false), sa);
+        EXPECT_EQ(restore(b, false), sb);
+        EXPECT_EQ(cache.alloc_snapshot(), sa);
+    }
+
+    // Unreferenced A remains evictable before a referenced but unpinned B.
+    cache.init(2, 2);
+    int32_t sa = publish(a);
+    publish(b);
+    restore(a, true);
+    auto other = cache.acquire_prefix(b);
+    cache.release_snapshot_pin(other.snap_id);
+    EXPECT_EQ(cache.alloc_snapshot(), sa);
+    cache.release_slot_blocks(other.phys_blocks);
+
+    cache.init(1, 1);
+    sa = publish(a);
+    auto only = cache.acquire_prefix(a);
+    cache.prefer_restored_tail(only.snap_id);
+    EXPECT_EQ(cache.alloc_snapshot(), -1);
+    cache.release_snapshot_pin(only.snap_id);
+    EXPECT_EQ(cache.alloc_snapshot(), sa);
+    cache.release_slot_blocks(only.phys_blocks);
+}
+
 static void test_prefill_edit_checkpoints() {
     ink::RadixPrefixCache cache;
     cache.init(64, 16);
@@ -16998,6 +17077,7 @@ int main(int argc, char** argv) {
     run_test("test_bf16x_encode_decode_bit_exact", test_bf16x_encode_decode_bit_exact);
     run_test("test_chat_template_kwargs_reasoning_effort", test_chat_template_kwargs_reasoning_effort);
     run_test("test_radix_prefix_cache_longctx_tail_checkpoints", test_radix_prefix_cache_longctx_tail_checkpoints);
+    run_test("test_radix_retain_restored_tail", test_radix_retain_restored_tail);
     run_test("test_prefill_edit_checkpoints", test_prefill_edit_checkpoints);
     run_test("test_prefill_revision_checkpoint", test_prefill_revision_checkpoint);
     run_test("test_prefill_chunk_checkpoints", test_prefill_chunk_checkpoints);

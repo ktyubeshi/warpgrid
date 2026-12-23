@@ -34,6 +34,15 @@ class TestMixedEdits(unittest.TestCase):
         for _, target, edit, prompt in revisions(390, 3):
             self.assertEqual(prompt, source_at(390, target, edit))
 
+    def test_retry_after_return(self):
+        for cumulative in (False, True):
+            plan = list(revisions(250, 2, cumulative, retry_first=True))
+            self.assertEqual(len(plan), 12)
+            self.assertEqual(plan[-4][0], "return")
+            for retry, original in zip(plan[-3:], plan[2:5]):
+                self.assertEqual(retry[0], "retry_" + original[0])
+                self.assertEqual(retry[1:], original[1:])
+
     def test_reference_and_stale_cache(self):
         row = dict(case="early_2", target=58, edit=2, tokens=4782, cached=832, generated=45,
                    stop="stop", prompt_sha="test", output_sha=digest("988"))

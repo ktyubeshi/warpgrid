@@ -340,7 +340,8 @@ class OpenAIServer : public HttpServerBase {
 #if defined(WARPGRID_METAL)
         const bool is_mg = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer);
         const char* chunk_env = std::getenv("WARPGRID_MG_PREFIX_CHUNKS");
-        const bool mg_revision_snapshot = chunk_env && std::strcmp(chunk_env, "rolling") == 0;
+        const bool mg_retain_tail = chunk_env && std::strcmp(chunk_env, "retain") == 0;
+        const bool mg_revision_snapshot = mg_retain_tail || (chunk_env && std::strcmp(chunk_env, "rolling") == 0);
         const bool mg_edit_snapshots = mg_revision_snapshot ||
                                        (chunk_env && std::strcmp(chunk_env, "adaptive") == 0);
         const bool mg_chunk_snapshots = is_mg && max_slots == 1 && !use_inplace_cache &&
@@ -591,6 +592,12 @@ class OpenAIServer : public HttpServerBase {
                     } else {
                         model_.restore_boundary_snapshot(r->slot_id, hsid);
                     }
+#if defined(WARPGRID_METAL)
+                    if (restore_ok && mg_chunk_snapshots && mg_retain_tail && r->images.empty() &&
+                        r->cached_tokens == compute_prefill_checkpoint_end(plen, plen, 0, false)) {
+                        prefix_cache.prefer_restored_tail(hsid);
+                    }
+#endif
                     prefix_cache.release_snapshot_pin(hsid);
                     r->hit_snap_id = -1;
                     if (!restore_ok) {

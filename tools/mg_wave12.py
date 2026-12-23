@@ -19,20 +19,27 @@ def cases(lines, rounds):
     yield "return", *original[1:]
 
 
-def revisions(lines, rounds, cumulative=False):
+def revisions(lines, rounds, cumulative=False, retry_first=False):
+    first = []
     edits = {}
     for name, target, edit in cases(lines, rounds):
         if not cumulative or name == "return":
             edits.clear()
         if edit:
             edits[target] = edit
-        yield name, target, edit, source_revision(lines, target, edits)
+        request = name, target, edit, source_revision(lines, target, edits)
+        if retry_first and edit == 1:
+            first.append(("retry_" + name, *request[1:]))
+        yield request
+    yield from first
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cumulative", action="store_true",
                         help="carry all previous edits into each request until returning to the original")
+    parser.add_argument("--retry-first", action="store_true",
+                        help="revisit the first three revisions after restoring the original")
     parser.add_argument("--port", type=int, default=18761)
     parser.add_argument("--lines", type=int, default=390)
     parser.add_argument("--rounds", type=int, default=3)
@@ -42,10 +49,10 @@ def main():
     if args.lines < 10 or args.rounds < 1:
         parser.error("need at least 10 lines and one round")
     ref = [json.loads(s) for s in args.reference.read_text().splitlines()] if args.reference else None
-    if ref is not None and len(ref) != args.rounds * 3 + 3:
+    if ref is not None and len(ref) != args.rounds * 3 + 3 + 3 * args.retry_first:
         raise ValueError("incomplete reference")
     with args.out.open("x") as log:
-        plan = revisions(args.lines, args.rounds, args.cumulative)
+        plan = revisions(args.lines, args.rounds, args.cumulative, args.retry_first)
         for i, (name, target, edit, prompt) in enumerate(plan):
             row = dict(case=name, target=target, edit=edit,
                        **stream(args.port, prompt))
