@@ -28474,6 +28474,60 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_parse_gpu_df2_verify_env("bogus").valid);
     });
 
+    run_test("muse_glimmer_mlp_panels", []() {
+        using namespace ink;
+        using Mode = MgMlpPanels;
+        using Op = MgMlpPanelOp;
+        for (auto s : {(const char*)nullptr, "", "0", "off"}) {
+            auto p = parse_mg_mlp_panels(s);
+            EXPECT_TRUE(p.valid && p.mode == int(Mode::Off));
+        }
+        for (auto s : {"1", "on", "NARROW", "joined ", "all", "128x32", " auto"}) {
+            auto p = parse_mg_mlp_panels(s);
+            EXPECT_TRUE(!p.valid && p.mode == int(Mode::Off));
+        }
+        MuseGlimmerConfig cfg;
+        constexpr auto ultra = MgOptProfile::M3Ultra;
+        EXPECT_TRUE(mg_mlp_panels_supported(cfg, ultra, true, true, 1));
+        EXPECT_TRUE(!mg_mlp_panels_supported(cfg, ultra, false, true, 1));
+        EXPECT_TRUE(!mg_mlp_panels_supported(cfg, ultra, true, false, 1));
+        EXPECT_TRUE(!mg_mlp_panels_supported(cfg, ultra, true, true, 2));
+        for (auto p : {MgOptProfile::Legacy, MgOptProfile::M3UltraFast, MgOptProfile::Auto})
+            EXPECT_TRUE(!mg_mlp_panels_supported(cfg, p, true, true, 1));
+        for (auto field : {&MuseGlimmerConfig::num_hidden_layers, &MuseGlimmerConfig::hidden_size,
+                           &MuseGlimmerConfig::intermediate_size}) {
+            auto wrong = cfg;
+            --(wrong.*field);
+            EXPECT_TRUE(!mg_mlp_panels_supported(wrong, ultra, true, true, 1));
+        }
+        for (auto mode : {Mode::Off, Mode::Auto, Mode::Joined, Mode::Narrow}) {
+            auto parsed = parse_mg_mlp_panels(mg_mlp_panels_name(mode));
+            EXPECT_TRUE(parsed.valid && parsed.mode == int(mode));
+            for (auto op : {Op::Gate, Op::Up, Op::Down}) {
+                const uint32_t n = op == Op::Down ? 6656 : 19968;
+                const uint32_t k = op == Op::Down ? 19968 : 6656;
+                for (uint32_t m = 0; m <= 2049; ++m) {
+                    const bool joined = (mode == Mode::Auto || mode == Mode::Joined) &&
+                                        ((m >= 449 && m <= 511) || (m >= 577 && m <= 639));
+                    const bool narrow = (mode == Mode::Auto || mode == Mode::Narrow) &&
+                                        (m == 512 || m == 768 || m == 1024);
+                    const auto g = mg_mlp_panel_grid(mode, op, true, m, n, k);
+                    EXPECT_TRUE((g.x != 0) == (joined || narrow) && g.joined == joined);
+                    if (g.x) {
+                        const bool small = narrow || op == Op::Down;
+                        EXPECT_TRUE(g.x * (small ? 32u : 64u) == n);
+                        EXPECT_TRUE(g.y == (m + 127) / 128 && g.threads == (small ? 128u : 256u));
+                    }
+                    EXPECT_TRUE(!mg_mlp_panel_grid(mode, op, false, m, n, k).x);
+                    EXPECT_TRUE(!mg_mlp_panel_grid(mode, op, true, m, n-1, k).x);
+                    EXPECT_TRUE(!mg_mlp_panel_grid(mode, op, true, m, n, k+1).x);
+                    EXPECT_TRUE(!mg_mlp_panel_grid(mode, op, true, m, k, n).x);
+                }
+                EXPECT_TRUE(!mg_mlp_panel_grid(mode, op, true, UINT32_MAX, n, k).x);
+            }
+        }
+    });
+
     run_test("muse_glimmer_wave24_three_row_heads", []() {
         using namespace ink;
         for (auto s : {(const char*)nullptr, "", "off", "0"}) {

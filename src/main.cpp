@@ -3188,6 +3188,7 @@ int main(int argc, char** argv) {
                    << ",\"sg8_verify\":\"" << wg_json_escape(sd.sg8_verify) << "\""
                    << ",\"gate_up_sg8\":\"" << wg_json_escape(sd.gate_up_sg8) << "\""
                    << ",\"w10_tile\":\"" << sd.w10_tile << "\""
+                   << ",\"mlp_panels\":\"" << sd.mlp_panels << "\""
                    << ",\"w9_prefill\":\"" << (sd.w9_direct ? "direct" : sd.w9_sg4 ? "sg4" : sd.w9_flat ? "flat" : "off") << "\""
                    << ",\"prefill_gemm\":\"" << wg_json_escape(sd.prefill_gemm) << "\""
                    << ",\"prefix_snaps\":\"" << wg_json_escape(sd.prefix_snaps) << "\""
@@ -3317,6 +3318,10 @@ int main(int argc, char** argv) {
                    << ",\"light_df2_chained_calls\":" << d.light_df2_chained_calls
                    << ",\"w9_flat_calls\":" << d.w9_flat_calls
                    << ",\"w10_calls\":" << d.w10_calls
+                   << ",\"mlp_panel_gate_calls\":" << d.mlp_panel_gate_calls
+                   << ",\"mlp_panel_up_calls\":" << d.mlp_panel_up_calls
+                   << ",\"mlp_panel_down_calls\":" << d.mlp_panel_down_calls
+                   << ",\"mlp_panel_joined_calls\":" << d.mlp_panel_joined_calls
                    << ",\"w9_sg4_calls\":" << d.w9_sg4_calls
                    << ",\"w9_direct_calls\":" << d.w9_direct_calls
                    << ",\"light_target_verify_calls\":" << d.light_target_verify_calls

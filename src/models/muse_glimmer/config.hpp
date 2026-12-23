@@ -1572,6 +1572,57 @@ inline MgEnvParseResult parse_mg_opt_profile_env(const char* ev) {
     return r;
 }
 
+// Optional M3 Ultra target-MLP grids. Keep the normal adaptive BF16 path
+// for every shape and width outside the paired short-prefill measurements.
+enum class MgMlpPanels : uint8_t { Off, Narrow, Joined, Auto };
+enum class MgMlpPanelOp : uint8_t { Gate, Up, Down };
+
+inline MgEnvParseResult parse_mg_mlp_panels(const char* raw) {
+    if (!raw || !*raw || !std::strcmp(raw, "off") || !std::strcmp(raw, "0"))
+        return {int(MgMlpPanels::Off), true};
+    if (!std::strcmp(raw, "narrow")) return {int(MgMlpPanels::Narrow), true};
+    if (!std::strcmp(raw, "joined")) return {int(MgMlpPanels::Joined), true};
+    if (!std::strcmp(raw, "auto")) return {int(MgMlpPanels::Auto), true};
+    return {int(MgMlpPanels::Off), false};
+}
+
+inline const char* mg_mlp_panels_name(MgMlpPanels mode) {
+    switch (mode) {
+        case MgMlpPanels::Narrow: return "narrow";
+        case MgMlpPanels::Joined: return "joined";
+        case MgMlpPanels::Auto: return "auto";
+        default: return "off";
+    }
+}
+
+inline bool mg_mlp_panels_supported(const MuseGlimmerConfig& cfg, MgOptProfile profile,
+                                    bool m3_ultra, bool metal4, int slots) {
+    return profile == MgOptProfile::M3Ultra && m3_ultra && metal4 && slots == 1 &&
+           cfg.num_hidden_layers == 52 && cfg.hidden_size == 6656 && cfg.intermediate_size == 19968;
+}
+
+struct MgMlpPanelGrid {
+    uint32_t x = 0, y = 0, threads = 0;
+    bool joined = false;
+};
+
+inline MgMlpPanelGrid mg_mlp_panel_grid(MgMlpPanels mode, MgMlpPanelOp op, bool int4,
+                                        uint32_t m, uint32_t n, uint32_t k) {
+    if (mode == MgMlpPanels::Off || !int4) return {};
+    const bool down = op == MgMlpPanelOp::Down;
+    if (!down && op != MgMlpPanelOp::Gate && op != MgMlpPanelOp::Up) return {};
+    if (down ? (n != 6656 || k != 19968) : (n != 19968 || k != 6656)) return {};
+    // At 65..127 rows the stock remainder already uses a 128-row tile.
+    // A single launch lets the last partial row tile share the full grid.
+    const bool joined = (mode == MgMlpPanels::Joined || mode == MgMlpPanels::Auto) &&
+                        m / 128 >= 3 && m / 128 <= 4 && m % 128 > 64;
+    const bool narrow = (mode == MgMlpPanels::Narrow || mode == MgMlpPanels::Auto) &&
+                        m >= 512 && m <= 1024 && m % 256 == 0;
+    if (!joined && !narrow) return {};
+    const bool use32 = narrow || down;
+    return {n / (use32 ? 32u : 64u), (m + 127u) / 128u, use32 ? 128u : 256u, joined};
+}
+
 // Independent of WARPGRID_MG_INT4_THREE_ROW, which still controls O and down.
 enum MgThreeRowHead { kMgThreeQkvg = 1, kMgThreeLm = 2 };
 

@@ -4999,6 +4999,27 @@ kernel void mg_bf16_gemm_swiglu_epilogue_mpp32x64_sg4(
     mg_impl_bf16_swiglu_epilogue_mpp<32, 4>(x, w_up, gate, y, p, tgid);
 }
 
+kernel void mg_bf16_gemm_mpp128x32_sg4(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant MgBf16GemmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    mg_impl_bf16_gemm_mpp<128, 4, 32>(x, w, y, p, tgid);
+}
+
+kernel void mg_bf16_gemm_swiglu_epilogue_mpp128x32_sg4(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const bfloat* gate [[buffer(2)]],
+    device bfloat* y [[buffer(3)]],
+    constant MgBf16GemmParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]])
+{
+    mg_impl_bf16_swiglu_epilogue_mpp<128, 4, 32>(x, w, gate, y, p, tgid);
+}
+
 kernel void mg_nvfp4_qkvg_mpp32(
     device const bfloat* x        [[buffer(0)]],
     device const uchar* wq_fp4    [[buffer(1)]],

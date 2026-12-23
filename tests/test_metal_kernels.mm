@@ -19370,6 +19370,7 @@ int main(int argc, char** argv) {
                 });
 
             EnvGuard heads("WARPGRID_MG_INT4_THREE_ROW_HEADS", "both");
+            EnvGuard panels("WARPGRID_MG_MLP_PANELS", "auto");
             EnvGuard eg_res("WARPGRID_MG_RESIDENT_BF16", "ffn");
             ink::MuseGlimmerModel m;
             m.enable_prefix_snapshots = false;
@@ -19493,9 +19494,80 @@ int main(int argc, char** argv) {
             m.forward_verify_greedy(prompt.data(), 3, 0, check, 0);
             const auto rejected = m.startup_diagnostics();
             EXPECT_TRUE(rejected.int4_three_row_heads == "off");
+            EXPECT_TRUE(rejected.mlp_panels == "off");
+            EXPECT_TRUE(!rejected.mlp_panel_gate_calls && !rejected.mlp_panel_up_calls &&
+                        !rejected.mlp_panel_down_calls && !rejected.mlp_panel_joined_calls);
             EXPECT_TRUE(!rejected.light_int4_three_row_qkvg_calls && !rejected.light_int4_three_row_lm_calls);
         });
 #ifdef WARPGRID_METAL_PRECOMPILED
+#if WARPGRID_TEST_EXPECT_METAL4
+        run_test("muse_glimmer_metal_mlp_panels", []() {
+            using Op = ink::MgMlpPanelOp;
+            struct Params { uint32_t M, N, K, offset; };
+            auto g64 = g_ctx.pso("mg_bf16_gemm_mpp128x64_sg8");
+            auto g32 = g_ctx.pso("mg_bf16_gemm_mpp128x32_sg4");
+            auto u64 = g_ctx.pso("mg_bf16_gemm_swiglu_epilogue_mpp128x64_sg8");
+            auto u32 = g_ctx.pso("mg_bf16_gemm_swiglu_epilogue_mpp128x32_sg4");
+            EXPECT_TRUE(g64 && g32 && u64 && u32);
+            // Keep production K lengths and a small set of output channels.
+            // Test the new PSOs and the joined last tile against the stock
+            // two-dispatch schedule, including both boundaries of each bin.
+            constexpr uint32_t N = 128, guard = 256;
+            uint32_t seed = 0x38be412u;
+            auto data = [&](size_t size) {
+                auto b = g_ctx.buf(size*2);
+                auto* a = static_cast<uint16_t*>(b.contents);
+                for (size_t i = 0; i < size; ++i) {
+                    seed = seed*1664525u + 1013904223u;
+                    a[i] = f32_to_bf16((int(seed >> 16u)-32768) * 0x1p-18f);
+                }
+                return b;
+            };
+            for (Op op : {Op::Gate, Op::Up, Op::Down}) @autoreleasepool {
+                const bool up = op == Op::Up;
+                const uint32_t K = op == Op::Down ? 19968u : 6656u;
+                const uint32_t target_n = op == Op::Down ? 6656u : 19968u;
+                auto w = data(N*K);
+                auto x = data(1024u*K);
+                auto gate = data(1024u*N);
+                for (uint32_t M : {449u, 464u, 511u, 512u, 577u, 610u, 639u, 768u, 1024u}) @autoreleasepool {
+                    auto grid = ink::mg_mlp_panel_grid(ink::MgMlpPanels::Auto, op, true, M, target_n, K);
+                    EXPECT_TRUE(grid.x && grid.y);
+                    const size_t bytes = 2ull * M * N;
+                    auto ref = g_ctx.buf(bytes+2*guard), got = g_ctx.buf(bytes+2*guard);
+                    for (auto b : {ref, got}) std::memset(b.contents, 0xff, b.length);
+                    auto cb = [g_ctx.q commandBuffer];
+                    auto enc = [cb computeCommandEncoder];
+                    auto launch = [&](id<MTLBuffer> dst, uint32_t start, uint32_t gy, uint32_t threads) {
+                        const bool small = threads == 128;
+                        Params p{M, N, K, start};
+                        [enc setComputePipelineState:(up ? (small ? u32 : u64) : (small ? g32 : g64))];
+                        [enc setBuffer:x offset:0 atIndex:0];
+                        [enc setBuffer:w offset:0 atIndex:1];
+                        if (up) [enc setBuffer:gate offset:0 atIndex:2];
+                        [enc setBuffer:dst offset:guard atIndex:(up ? 3 : 2)];
+                        [enc setBytes:&p length:sizeof(p) atIndex:(up ? 4 : 3)];
+                        [enc dispatchThreadgroups:MTLSizeMake(N/(small ? 32u : 64u), gy, 1)
+                            threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+                    };
+                    launch(ref, 0, M/128u, 256);
+                    if (M%128u) launch(ref, M-M%128u, 1, 256);
+                    launch(got, 0, grid.y, grid.threads);
+                    [enc endEncoding];
+                    EXPECT_TRUE(g_ctx.run_cb(cb));
+                    for (auto b : {ref, got}) {
+                        auto* mem = static_cast<const uint8_t*>(b.contents);
+                        for (size_t i = 0; i < guard; ++i)
+                            EXPECT_TRUE(mem[i] == 0xff && mem[guard+bytes+i] == 0xff);
+                        auto* y = reinterpret_cast<const uint16_t*>(mem+guard);
+                        for (size_t i = 0; i < M*N; ++i)
+                            EXPECT_TRUE(std::isfinite(bf16_to_f32(y[i])));
+                    }
+                    EXPECT_TRUE(std::memcmp(ref.contents, got.contents, bytes+2*guard) == 0);
+                }
+            }
+        });
+#endif
         run_test("muse_glimmer_metal_wave24_three_row_heads", []() {
             struct Qkvg { uint32_t M, K, nq, nk, nv, ng; float gq, gk, gv, gg; };
             struct Lm { uint32_t M, V, K; float gs, mult, cap; };

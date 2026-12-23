@@ -797,6 +797,10 @@ struct MuseGlimmerModel::Impl {
     uint64_t w9_flat_calls = 0;
     std::string w10_tile = "off";
     uint64_t w10_calls = 0;
+    MgMlpPanels mlp_panels = MgMlpPanels::Off;
+    id<MTLComputePipelineState> panel_gemm = nil, panel_up = nil;
+    uint64_t mlp_panel_gate_calls = 0, mlp_panel_up_calls = 0;
+    uint64_t mlp_panel_down_calls = 0, mlp_panel_joined_calls = 0;
     id<MTLComputePipelineState> w10_gemm = nil;
     id<MTLComputePipelineState> w10_up = nil;
     bool w9_sg4 = false;
@@ -1115,6 +1119,8 @@ struct MuseGlimmerModel::Impl {
         light_target_verify_calls = 0;
         w9_direct_calls = 0;
         w10_calls = 0;
+        mlp_panel_gate_calls = mlp_panel_up_calls = 0;
+        mlp_panel_down_calls = mlp_panel_joined_calls = 0;
         w9_sg4_calls = 0;
         w9_flat_calls = 0;
         light_qkvg_fused_reduce_calls = 0;
@@ -2372,6 +2378,65 @@ struct MuseGlimmerModel::Impl {
         return p_qk_gqa != nil && p_attn_gqa_devq64 != nil;
     }
 
+    void configure_mlp_panels(const MuseGlimmerConfig& cfg, int slots) {
+        const auto parsed = parse_mg_mlp_panels(std::getenv("WARPGRID_MG_MLP_PANELS"));
+        if (!parsed.valid) {
+            fprintf(stderr, "[warpgrid] Invalid WARPGRID_MG_MLP_PANELS, using off\n");
+            return;
+        }
+        const auto requested = MgMlpPanels(parsed.mode);
+        if (requested == MgMlpPanels::Off) return;
+        const auto eligible = [](const MetalLayerWeights& layer) {
+            const auto packed = [](const MetalNvfp4Weight& w, uint32_t n, uint32_t k) {
+                return w.is_int4 && w.N == n && w.K == k && w.fp4 && w.sc &&
+                       w.fp4.length >= size_t(n) * k / 2 && w.sc.length >= size_t(n) * k / 64;
+            };
+            return packed(layer.mlp_gate_proj, 19968, 6656) && packed(layer.mlp_up_proj, 19968, 6656) &&
+                   packed(layer.mlp_down_proj, 6656, 19968);
+        };
+        if (mg_mlp_panels_supported(cfg, opt_profile_effective, mg_is_m3_ultra_gpu_name(gpu_name.c_str()),
+                                    metal4_lib, slots) &&
+            prefill_gemm_mode != 0 && prepack_eff == MgPrepackMode::Off && !resident_bf16_active &&
+            !w9_direct && !w9_sg4 && !w9_flat && w10_tile == "off" && has_e5_bf16_swiglu_ep(true) &&
+            layers.size() == 52 && std::all_of(layers.begin(), layers.end(), eligible)) {
+            auto load = [&](const char* name) -> id<MTLComputePipelineState> {
+                auto p = make_pso_optional(name);
+                if (!p || p.threadExecutionWidth != 32 || p.maxTotalThreadsPerThreadgroup < 128) return nil;
+                return p;
+            };
+            panel_gemm = load("mg_bf16_gemm_mpp128x32_sg4");
+            panel_up = load("mg_bf16_gemm_swiglu_epilogue_mpp128x32_sg4");
+            if (panel_gemm && panel_up) mlp_panels = requested;
+        }
+        fprintf(stderr, "[warpgrid] MuseGlimmer MLP panels requested=%s effective=%s\n",
+                mg_mlp_panels_name(requested), mg_mlp_panels_name(mlp_panels));
+    }
+
+    bool encode_mlp_panel(id<MTLComputeCommandEncoder> enc, MgMlpPanelOp op, bool int4,
+                          uint32_t m, uint32_t n, uint32_t k, id<MTLBuffer> x,
+                          id<MTLBuffer> w, id<MTLBuffer> y, id<MTLBuffer> gate = nil) {
+        const auto grid = mg_mlp_panel_grid(mlp_panels, op, int4, m, n, k);
+        if (!grid.x) return false;
+        const bool up = op == MgMlpPanelOp::Up;
+        auto pso = grid.threads == 128 ? (up ? panel_up : panel_gemm)
+                                      : (up ? p_bf16_swiglu_ep128_sg8 : p_bf16_gemm128_sg8);
+        if (!pso || (up && !gate)) return false;
+        MgBf16GemmParams gp{m, n, k, 0u};
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:w offset:0 atIndex:1];
+        if (up) [enc setBuffer:gate offset:0 atIndex:2];
+        [enc setBuffer:y offset:0 atIndex:(up ? 3 : 2)];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:(up ? 4 : 3)];
+        [enc dispatchThreadgroups:MTLSizeMake(grid.x, grid.y, 1)
+            threadsPerThreadgroup:MTLSizeMake(grid.threads, 1, 1)];
+        if (op == MgMlpPanelOp::Gate) ++mlp_panel_gate_calls;
+        else if (up) ++mlp_panel_up_calls;
+        else ++mlp_panel_down_calls;
+        if (grid.joined) ++mlp_panel_joined_calls;
+        return true;
+    }
+
     // Keep partial 128-row blocks on the original tail kernels. Grouped
     // grids visit adjacent row tiles sharing a weight tile along grid.x.
     bool w10_grid(uint32_t rows, uint32_t cols, MTLSize& grid, NSUInteger& threads) {
@@ -2813,7 +2878,9 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 if (timer) enc = timer->split(true);
-                encode_bf16_gemm_adaptive(enc, A, d_w_deq, C, M, W.N, W.K);
+                if (caller != LinearCaller::TargetMlpDn || mlp_panels == MgMlpPanels::Off ||
+                    !encode_mlp_panel(enc, MgMlpPanelOp::Down, i4, M, W.N, W.K, A, d_w_deq, C))
+                    encode_bf16_gemm_adaptive(enc, A, d_w_deq, C, M, W.N, W.K);
             }
         } else if (M <= 32u && l_gemm16 != nil) {
             if (W.K >= 16384u && W.N <= 8192u && l_gemm16_splitk != nil && p_splitk4_reduce != nil) {
@@ -3354,7 +3421,9 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 if (timer) enc = timer->split(true);
-                encode_bf16_gemm_adaptive(enc, d_norm, d_w_deq, d_mlp_gate, M, I, D);
+                if (mlp_panels == MgMlpPanels::Off ||
+                    !encode_mlp_panel(enc, MgMlpPanelOp::Gate, i4, M, I, D, d_norm, d_w_deq, d_mlp_gate))
+                    encode_bf16_gemm_adaptive(enc, d_norm, d_w_deq, d_mlp_gate, M, I, D);
 
                 if (timer) enc = timer->split(false); // Gate GEMM precedes Up expansion.
                 MgNvfp4GemvParams gp_u{M, I, D, lw.mlp_up_proj.gscale};
@@ -3366,7 +3435,9 @@ struct MuseGlimmerModel::Impl {
                 [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((nblks + 255ull) / 256ull), 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 if (timer) enc = timer->split(true);
-                encode_bf16_swiglu_ep_adaptive(enc, d_norm, d_w_deq, d_mlp_gate, d_mlp_act, M, I, D);
+                if (mlp_panels == MgMlpPanels::Off ||
+                    !encode_mlp_panel(enc, MgMlpPanelOp::Up, i4, M, I, D, d_norm, d_w_deq, d_mlp_act, d_mlp_gate))
+                    encode_bf16_swiglu_ep_adaptive(enc, d_norm, d_w_deq, d_mlp_gate, d_mlp_act, M, I, D);
             }
         } else if (M <= 32u && l_gate_up16 != nil) {
             record_pso_dispatch(l_gate_up16, LinearCaller::Other);
@@ -3932,6 +4003,8 @@ struct MuseGlimmerModel::Impl {
         p_bf16_gemm128 = nil;
         p_bf16_gemm128_sg8 = nil;
         w10_gemm = w10_up = nil;
+        mlp_panels = MgMlpPanels::Off;
+        panel_gemm = panel_up = nil;
         w10_tile = "off";
         p_bf16_gemm128_sg4 = nil;
         p_bf16_gemm64_sg8 = nil;
@@ -4149,6 +4222,11 @@ struct MuseGlimmerModel::Impl {
         d.w9_flat_calls = w9_flat_calls;
         d.w10_tile = w10_tile;
         d.w10_calls = w10_calls;
+        d.mlp_panels = mg_mlp_panels_name(mlp_panels);
+        d.mlp_panel_gate_calls = mlp_panel_gate_calls;
+        d.mlp_panel_up_calls = mlp_panel_up_calls;
+        d.mlp_panel_down_calls = mlp_panel_down_calls;
+        d.mlp_panel_joined_calls = mlp_panel_joined_calls;
         d.w9_sg4 = w9_sg4;
         d.w9_sg4_calls = w9_sg4_calls;
         d.w9_direct = w9_direct;
@@ -6737,6 +6815,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
     }
 
+    impl_->configure_mlp_panels(cfg, max_slots);
     impl_->wait_count = 0;
     impl_->gpu_cb_ms = 0.0;
     impl_->model_load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -6864,7 +6943,8 @@ bool MuseGlimmerModel::supports_tiled_prefill_reuse() const {
                           p.has_e5_bf16_swiglu_ep(true) && p.p_k_kv_write != nil;
     route.stock_prefill = !profile_stages && !spec_ngram && !p.resident_bf16_active &&
                           p.kv_only_prefill_mode == 3 && p.attn_split_kv_mode == -1 &&
-                          !p.w9_direct && !p.w9_sg4 && !p.w9_flat && p.w10_tile == "off";
+                          !p.w9_direct && !p.w9_sg4 && !p.w9_flat && p.w10_tile == "off" &&
+                          p.mlp_panels == MgMlpPanels::Off;
     const auto adaptive_int4 = [](const MetalNvfp4Weight& w) {
         return w.is_int4 && w.N && w.K && (w.K & 255u) == 0u;
     };
