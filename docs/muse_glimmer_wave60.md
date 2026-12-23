@@ -217,3 +217,26 @@ improvement without unresolved changes in output or state.
 To restore the existing chain, unset `WARPGRID_MG_TREE_MODE`,
 `WARPGRID_MG_TREE_NODES`, `WARPGRID_MG_TREE_TRACE` and `WARPGRID_MG_W14_TREE`,
 then restart with a fresh slot. The prefix-reuse controls are independent.
+
+## Wider tree experiment
+
+For a separate experiment use `WARPGRID_MG_TREE_NODES=15` with the
+CPU or GPU planner. This keeps the seven draft levels and expands
+target verification to 16 physical rows. Split mode requires seven
+nodes. The logical path still fits in eight inputs. Private tree
+scratch on the tested configuration rose from 433,208 to 859,288 bytes.
+These byte counts exclude ordinary model and KV storage.
+
+~~~sh
+python3 -B tools/mg_tree_bench.py --binary ./warpgrid \
+    --model "$MODEL" --assistant "$DRAFT" --suite smoke --tokens 128 \
+    --variants plain chain7 tree15-cpu tree15-gpu --seed 1760 \
+    --pairs 1 --warmup 0 --check-prompts --trace --out "$OUT/wide"
+~~~
+
+**Expected numerical differences on the test machine.** Both planners
+agreed with each other. Copy, edit and JSON matched K7. On the Japanese
+prompt the wider tree first differed from K7 at index 34 and from
+single-row greedy at 43. For the story these indices were 22 and 110.
+The runner returned status 2. Do not count these runs as speed wins.
+Unset `WARPGRID_MG_TREE_NODES` to restore N7, or disable the tree entirely.

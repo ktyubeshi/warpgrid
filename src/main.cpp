@@ -3144,8 +3144,6 @@ int main(int argc, char** argv) {
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
 #if defined(WARPGRID_METAL)
-            if (const char* n = std::getenv("WARPGRID_MG_TREE_NODES"); n && *n && std::string_view(n) != "7")
-                throw std::invalid_argument("The current CLI and HTTP routes require TREE_NODES=7");
             mgmodel.configure_df2_tree(tok.eos_id, tok.eos_alt_id,
                                          bench_mode && !bench_prefill && !bench_jsonl_path.empty());
             const auto& tree_cfg = mgmodel.df2_tree_config();

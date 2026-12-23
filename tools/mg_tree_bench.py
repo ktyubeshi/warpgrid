@@ -39,7 +39,8 @@ else:
     from mg_wave17_server import check_idle, exclusive, sha, thermal
 
 MODES = {"plain": ("off", 7), "chain7": ("off", 7), "chain7-split": ("split", 7),
-         "tree7-cpu": ("cpu", 7), "tree7-gpu": ("gpu", 7)}
+         "tree7-cpu": ("cpu", 7), "tree7-gpu": ("gpu", 7),
+         "tree15-cpu": ("cpu", 15), "tree15-gpu": ("gpu", 15)}
 SOURCES = {"off": "df2_chained", "split": "df2_split", "cpu": "tree_cpu", "gpu": "tree_gpu"}
 SMOKE = ("copy", "edit", "json", "ja", "story")
 HOLDOUT = {

@@ -242,6 +242,8 @@ class TreeBench(unittest.TestCase):
     def test_live_wide_and_split_stop(self):
         s = self.run_mock(["--trace", "--variants", *bench.MODES, "--max-seq-len", "12"])
         self.assertTrue(s["candidate_consistent"])
+        self.assertEqual(s["cases"]["copy"]["tree15-gpu"]["noncontiguous"], 1)
+        self.assertIsNone(s["aggregate"]["tree15-gpu"]["speed_vs_chain7"])
         self.assertEqual(s["cases"]["copy"]["chain7-split"]["branched"], 0)
         self.assertEqual(s["cases"]["copy"]["tree7-gpu"]["diagnostic_stage_ms"]["verify"]["median"], .8)
 
