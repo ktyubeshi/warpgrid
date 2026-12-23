@@ -3025,6 +3025,94 @@ static void test_prefill_revision_checkpoint() {
     EXPECT_TRUE(plan == original);
 }
 
+static void test_observed_edit_history() {
+    ink::ObservedEditHistory history;
+    std::vector<int32_t> prompt(4737, 12);
+    history.begin_request(prompt, 768, false);
+    EXPECT_EQ(history.observe(2624, 3), 0);
+    EXPECT_EQ(history.observe(768, 3), 0);  // First visit, even with a known later edit.
+    EXPECT_EQ(history.observe(1088, 3), 0);
+    EXPECT_EQ(history.observe(768, 3), 2624);  // 1088 is too close.
+    EXPECT_EQ(history.observe(1856, 3), 0);
+    EXPECT_EQ(history.observe(768, 3), 1856);
+    EXPECT_EQ(history.observe(2624, 3), 0);  // Oldest position expired.
+    EXPECT_EQ(history.observe(768, 3), 0);   // Its next position was also evicted.
+    EXPECT_EQ(history.observe(768, 3), 1856);
+    prompt[512]++;
+    history.begin_request(prompt, 768, false);
+    EXPECT_EQ(history.observe(768, 3), 1856);
+    for (int reset = 0; reset < 3; ++reset) {
+        if (reset == 0) prompt[511]++;
+        history.begin_request(prompt, reset == 1 ? 448 : 768, reset == 2);
+        history.begin_request(prompt, 768, false);
+        EXPECT_EQ(history.observe(768, 3), 0);
+        EXPECT_EQ(history.observe(1856, 3), 0);
+        EXPECT_EQ(history.observe(768, 3), 1856);
+    }
+
+    // The observed split may cross a chunk, but cannot cross an explicit
+    // checkpoint, break block alignment or exceed the rolling save budget.
+    std::vector<int> plan{768, 4736};
+    ink::add_revision_checkpoint(plan, 768, 1024, 8, 2624);
+    EXPECT_TRUE(plan == std::vector<int>({768, 2624, 4736}));
+    for (int hint : {1088, 1857, 2560, 2624, 3904}) {
+        plan = {768, 2624, 4736};
+        ink::add_revision_checkpoint(plan, 768, 1024, 8, hint);
+        EXPECT_TRUE(plan == std::vector<int>({768, 1664, 2624, 4736}));
+    }
+    plan = {128, 512, 768, 4736};
+    ink::add_revision_checkpoint(plan, 768, 1024, 8, 2624);
+    EXPECT_EQ(plan.size(), 4u);
+}
+
+static void test_radix_observed_eviction() {
+    // The old standalone snapshot normally loses to a newer chain. Observed
+    // can reclaim the chain's first snapshot only before a fork and while idle.
+    for (bool observed : {false, true}) {
+        for (int variant = 0; variant < 4; ++variant) {
+            ink::RadixPrefixCache cache;
+            cache.init(12, 3);
+            std::vector<int32_t> single(65, 1), chain(193, 2);
+            auto touch = [&](const auto& prompt) {
+                auto hit = cache.acquire_prefix(prompt);
+                cache.release_snapshot_pin(hit.snap_id);
+                cache.release_slot_blocks(hit.phys_blocks);
+            };
+            std::vector<int32_t> blocks{cache.alloc_block()};
+            int old = cache.publish_prefix(single, 1, blocks, cache.alloc_snapshot());
+            cache.release_slot_blocks(blocks);
+            touch(single);
+            for (int i = 0; i < 3; ++i) blocks.push_back(cache.alloc_block());
+            int first = cache.publish_prefix(chain, 1, blocks, cache.alloc_snapshot());
+            cache.publish_prefix(chain, 3, blocks, cache.alloc_snapshot());
+            cache.release_slot_blocks(blocks);
+            touch(chain);
+            if (variant == 1) {
+                chain[128]++;
+                for (int i = 0; i < 3; ++i) blocks.push_back(cache.alloc_block());
+                cache.publish_prefix(chain, 3, blocks, -1);
+                cache.release_slot_blocks(blocks);
+            }
+            ink::PrefixMatch held;
+            if (variant >= 2) {
+                chain.resize(65);
+                held = cache.acquire_prefix(chain);
+                EXPECT_EQ(held.snap_id, first);
+                if (variant == 3) {
+                    cache.prefer_restored_tail(first);
+                    cache.release_snapshot_pin(first);
+                    cache.release_slot_blocks(held.phys_blocks);
+                }
+            }
+            EXPECT_EQ(cache.alloc_snapshot(observed), observed && variant == 0 ? first : old);
+            if (variant == 2) {
+                cache.release_snapshot_pin(first);
+                cache.release_slot_blocks(held.phys_blocks);
+            }
+        }
+    }
+}
+
 static void test_prefill_chunk_checkpoints() {
     std::vector<int> cps{128, 6848, 7296, 7360};
     ink::add_prefill_chunk_checkpoints(cps, 0, 2048, 16);
@@ -17082,6 +17170,8 @@ int main(int argc, char** argv) {
     run_test("test_radix_retain_restored_tail", test_radix_retain_restored_tail);
     run_test("test_prefill_edit_checkpoints", test_prefill_edit_checkpoints);
     run_test("test_prefill_revision_checkpoint", test_prefill_revision_checkpoint);
+    run_test("test_observed_edit_history", test_observed_edit_history);
+    run_test("test_radix_observed_eviction", test_radix_observed_eviction);
     run_test("test_prefill_chunk_checkpoints", test_prefill_chunk_checkpoints);
     run_test("test_prefill_checkpoints_capped_by_num_snapshots", test_prefill_checkpoints_capped_by_num_snapshots);
     run_test("test_snapshot_storage_plan_and_split_ptr", test_snapshot_storage_plan_and_split_ptr);

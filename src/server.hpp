@@ -370,11 +370,14 @@ class OpenAIServer : public HttpServerBase {
 #if defined(WARPGRID_METAL)
         const bool is_mg = (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer);
         const char* chunk_env = std::getenv("WARPGRID_MG_PREFIX_CHUNKS");
-        const bool mg_retain_tail = chunk_env && std::strcmp(chunk_env, "retain") == 0;
+        const bool mg_chunk_eligible = is_mg && max_slots == 1 && !use_inplace_cache;
+        const bool mg_observed = mg_chunk_eligible && chunk_env && std::strcmp(chunk_env, "observed") == 0;
+        ObservedEditHistory mg_edit_history;
+        const bool mg_retain_tail = mg_observed || (chunk_env && std::strcmp(chunk_env, "retain") == 0);
         const bool mg_revision_snapshot = mg_retain_tail || (chunk_env && std::strcmp(chunk_env, "rolling") == 0);
         const bool mg_edit_snapshots = mg_revision_snapshot ||
                                        (chunk_env && std::strcmp(chunk_env, "adaptive") == 0);
-        const bool mg_chunk_snapshots = is_mg && max_slots == 1 && !use_inplace_cache &&
+        const bool mg_chunk_snapshots = mg_chunk_eligible &&
                                         (mg_edit_snapshots || (chunk_env && std::strcmp(chunk_env, "1") == 0));
         const char* mg_spec_env = getenv("WARPGRID_MG_SPEC_POLICY");
         const auto mg_spec_parsed = muse_glimmer_parse_spec_policy_env(mg_spec_env);
@@ -426,6 +429,7 @@ class OpenAIServer : public HttpServerBase {
         }
         (void)eff_mg_spec_policy;
 #else
+        constexpr bool mg_observed = false;
         const bool env_vcap_enabled = !vcap_explicit_off;
 #endif
 
@@ -748,13 +752,19 @@ class OpenAIServer : public HttpServerBase {
                                                model_.num_snapshots, r->system_checkpoint_pos)
                     : std::vector<int>{};
 #if defined(WARPGRID_METAL)
+                if (mg_observed) {
+                    mg_edit_history.begin_request(r->prompt_ids, r->matched_prefix, !r->images.empty());
+                }
                 if (mg_chunk_snapshots && r->images.empty()) {
                     if (!mg_edit_snapshots ||
                         !plan_edit_checkpoints(r->cp_positions, r->pos, r->matched_prefix,
                                                r->cp_shared, r->system_checkpoint_pos, model_.num_snapshots)) {
                         add_prefill_chunk_checkpoints(r->cp_positions, r->pos, chunk, model_.num_snapshots);
                     } else if (mg_revision_snapshot) {
-                        add_revision_checkpoint(r->cp_positions, r->matched_prefix, chunk, model_.num_snapshots);
+                        const int observed = mg_observed
+                            ? mg_edit_history.observe(r->matched_prefix, model_.num_snapshots) : 0;
+                        add_revision_checkpoint(r->cp_positions, r->matched_prefix, chunk, model_.num_snapshots,
+                                                observed);
                     }
                 }
 #endif
@@ -874,7 +884,7 @@ class OpenAIServer : public HttpServerBase {
                         int next_cp = (r->cp_idx < r->cp_positions.size()) ? r->cp_positions[r->cp_idx] : 0;
                         if (next_cp > 0 && p == next_cp) {
                             r->cp_idx++;
-                            int32_t sid = prefix_cache.alloc_snapshot();
+                            int32_t sid = prefix_cache.alloc_snapshot(mg_observed && r->images.empty());
                             if (sid >= 0) {
                                 model_.save_boundary_snapshot(r->slot_id, sid);
                                 bool model_snaps_dspark = true;
@@ -1035,7 +1045,7 @@ class OpenAIServer : public HttpServerBase {
 
                 if (next_cp > 0 && p == next_cp) {
                     r->cp_idx++;
-                    int32_t sid = prefix_cache.alloc_snapshot();
+                    int32_t sid = prefix_cache.alloc_snapshot(mg_observed && r->images.empty());
                     if (sid >= 0) {
                         model_.save_boundary_snapshot(r->slot_id, sid);
                         bool model_snaps_dspark = true;

@@ -164,7 +164,17 @@ class RadixPrefixCache {
         return true;
     }
 
-    int32_t evict_one_snapshot() {
+    // A deeper snapshot covers the same known continuations only up to
+    // the first fork. An edit inside the chain may still need the earlier one.
+    static bool has_snapshot_before_fork(const Node* n) {
+        while (n->children.size() == 1) {
+            n = n->children.begin()->second.get();
+            if (n->snap_id >= 0) return true;
+        }
+        return false;
+    }
+
+    int32_t evict_one_snapshot(bool evict_covered_first) {
         Node* victim = nullptr;
         uint64_t best_prio = std::numeric_limits<uint64_t>::max();
         // Pass 0: evict unreferenced, unshared, never-hit leaf snapshots first (preserving longer
@@ -174,6 +184,7 @@ class RadixPrefixCache {
         // Pass 2: fallback to referenced (but unpinned) snapshots only if no unreferenced exist.
         for (int pass = 0; pass < 3 && !victim; ++pass) {
             Node* deferred = nullptr;
+            bool best_covered = false;
             for (Node* n : all_nodes_) {
                 if (n->snap_id < 0 || snap_pins_[n->snap_id] != 0) continue;
                 if (pass < 2 && n->ref_count != 0) continue;
@@ -194,7 +205,9 @@ class RadixPrefixCache {
                     uint64_t hit_bonus = std::min<uint64_t>(n->hit_count, 64ULL) * 32ULL;
                     prio = n->last_touch + shared_bonus + hit_bonus;
                 }
-                if (prio < best_prio) {
+                const bool covered = evict_covered_first && pass == 1 && has_snapshot_before_fork(n);
+                if ((covered && !best_covered) || (covered == best_covered && prio < best_prio)) {
+                    best_covered = covered;
                     best_prio = prio;
                     victim = n;
                 }
@@ -333,14 +346,14 @@ public:
 
     // Allocate a boundary snapshot slot (evicting an LRU cached snapshot if needed).
     // Returns -1 if total_snaps_ == 0.
-    int32_t alloc_snapshot() {
+    int32_t alloc_snapshot(bool evict_covered_first = false) {
         if (total_snaps_ <= 0) return -1;
         int32_t sid;
         if (!free_snaps_.empty()) {
             sid = free_snaps_.front();
             free_snaps_.pop_front();
         } else {
-            sid = evict_one_snapshot();
+            sid = evict_one_snapshot(evict_covered_first);
         }
         if (sid >= 0) {
             snap_invalidated_[sid] = false;
@@ -1011,15 +1024,59 @@ inline bool plan_edit_checkpoints(std::vector<int>& cps, int start, int matched,
     return true;
 }
 
+// Keep a bounded FIFO of distinct edit positions in this text context. The
+// context hash only scopes planning hints. Cache hits still require exact IDs.
+class ObservedEditHistory {
+    std::vector<int> positions_;
+    uint64_t context_ = 0;
+public:
+    void begin_request(const std::vector<int32_t>& prompt, int matched, bool has_images) {
+        constexpr int span = 8 * kKvBlockSize;
+        if (has_images || matched < span || prompt.size() < span) {
+            positions_.clear();
+            return;
+        }
+        uint64_t context = 0;
+        for (int i = 0; i < span; i += kKvBlockSize)
+            context = hash_kv_block(context, prompt.data() + i);
+        if (context != context_) positions_.clear();
+        context_ = context;
+    }
+
+    // Only predict after observing the same edit boundary at least twice.
+    // Record eligible positions even when there's no room for an extra save.
+    int observe(int matched, int slots) {
+        if (slots <= 0 || matched < 512 || matched % kKvBlockSize) return 0;
+        if (std::find(positions_.begin(), positions_.end(), matched) == positions_.end()) {
+            if (static_cast<int>(positions_.size()) >= slots) positions_.erase(positions_.begin());
+            positions_.push_back(matched);
+            return 0;
+        }
+        int next = 0;
+        for (int p : positions_) {
+            if (p - matched >= 512 && (!next || p < next)) next = p;
+        }
+        return next;
+    }
+};
+
 // A later edit can reuse the new revision only up to a snapshot that
 // includes the current change. Split the first long gap after that change
 // once, leaving at least 512 tokens on each side. Keep half the pool free
 // of this request's planned saves, including explicit turn boundaries.
-inline void add_revision_checkpoint(std::vector<int>& cps, int matched, int chunk, int slots) {
+inline void add_revision_checkpoint(std::vector<int>& cps, int matched, int chunk, int slots,
+                                    int observed = 0) {
     if (matched < 0 || matched % kKvBlockSize || chunk < 512 || chunk % kKvBlockSize ||
         static_cast<int>(cps.size()) >= slots / 2) return;
     const auto next = std::upper_bound(cps.begin(), cps.end(), matched);
     if (next == cps.end() || *next - matched < 1024) return;
+    // An observed boundary can span multiple prefill chunks. Keep the
+    // rolling planner's single extra save and both 512-token margins.
+    if (observed > matched && observed % kKvBlockSize == 0 &&
+        observed - matched >= 512 && *next - observed >= 512) {
+        cps.insert(next, observed);
+        return;
+    }
     const int step = std::min({chunk, 1024, (*next - matched) / 2});
     cps.insert(next, matched + (step / kKvBlockSize) * kKvBlockSize);
 }
