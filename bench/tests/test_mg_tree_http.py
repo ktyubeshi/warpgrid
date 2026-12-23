@@ -141,16 +141,21 @@ def layout(args):
 
 
 class TestHttp(unittest.TestCase):
-    def exercise(self, root, probe=True, transport=None, append_only=False, warmup=0, variants=h.DEFAULT_MODES):
+    def exercise(self, root, probe=True, transport=None, append_only=False, warmup=0, variants=h.DEFAULT_MODES,
+                 edits_only=False, timing_binary=None):
         out = root/("audit" if probe else "timed")
         transport = transport or Transport()
-        args = SimpleNamespace(probe=probe, reference=root/"audit", edits_only=False, binary=root/"warpgrid",
+        # Synthetic binary and source identities. Allow explicit drift after probing.
+        sha = h.srv.sha
+        args = SimpleNamespace(probe=probe, reference=root/"audit", edits_only=edits_only,
+                               binary=root/("tools/mg_server_probe" if probe else "warpgrid"), timing_binary=timing_binary,
                                append_only=append_only, warmup_pairs=warmup,
                                model=root, assistant=root, variants=variants, fine=("off", "on"), revision="mock",
                                tokens=128, steps=2, lines=192, seed=1760, pairs=1 if probe else 2, out=out,
                                source_root=root, context=32768, max_seq_len=32768, timeout=1)
         with (patch.dict(h.os.environ, {}, clear=True), patch.object(h.cache, "tokenizer", return_value=nullcontext(encode)),
-              patch.object(h.srv, "fingerprint", return_value="stub"), patch.object(h.srv, "sha", return_value="same"),
+              patch.object(h.srv, "fingerprint", return_value="stub"),
+              patch.object(h.srv, "sha", side_effect=lambda f: sha(f) if f.is_file() else f.name),
               patch.object(h.long, "layout", side_effect=layout), patch.object(h.bench, "state", return_value={}),
               patch.object(h.rel, "launch", transport.launch), patch.object(h.rel, "post", transport.post),
               patch.object(h.api, "request", transport.reject), patch.object(h.srv, "status", transport.status),
@@ -277,14 +282,71 @@ class TestHttp(unittest.TestCase):
             for key in ("vs_gpu", "warm_vs_gpu"):
                 self.assertEqual(timed["variants"][name][key]["visible_ms_speed"]["pairs"], 2)
 
-    def test_single_rejects_cancelled_slot_reuse(self):
+    def test_probe_pins_normal_build_and_evidence(self):
+        with TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(h.rel.Failure, "identical_probe_and_timing_binary"):
+                self.exercise(Path(tmp), timing_binary=Path(tmp)/"tools/mg_server_probe")
+        for leaf in ("warpgrid", "src/models/muse_glimmer/metal/tree_walk.metal",
+                     "src/models/qwen4/metal/kernels.metal", "audit/runs.jsonl"):
+            with self.subTest(leaf=leaf), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.exercise(root)
+                changed = root/leaf
+                changed.parent.mkdir(parents=True, exist_ok=True)
+                changed.write_text("different")
+                with self.assertRaisesRegex(h.rel.Failure, "unverified_configuration"):
+                    self.exercise(root, probe=False)
+
+    def test_reduced_probe_is_not_recovery(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result, _ = self.exercise(root, edits_only=True)
+            self.assertFalse(result["recovery"])
+            with self.assertRaisesRegex(h.rel.Failure, "unverified_configuration"):
+                self.exercise(root, probe=False)
+
+    def test_recovery_and_unsupported_parity(self):
+        with TemporaryDirectory() as tmp:
+            _, rows = self.exercise(Path(tmp), variants=("chain7", "tree7-gpu", "tree7-single"))
+        runs = {r["variant"]: [r] for r in rows}
+        single = runs["tree7-single-off"][0]
+        def report():
+            return h.probe_report(runs, 5, True)
+        cancel, resume = single["rows"][-2:]
+        cancel["ids_sha256"] = "f"*64
+        self.assertFalse(report()["passed"])
+        cancel["generated"] += 1  # the peer disconnected at another boundary
+        self.assertTrue(report()["passed"])
+        for field in ("sha256", "argmax"):
+            with patch.dict(cancel["logits"], {field: "a"*64}):
+                self.assertFalse(report()["passed"])
+        with patch.dict(resume, cached=1):
+            self.assertFalse(report()["passed"])
+        for fallback in single["fallback"].values():
+            with patch.dict(fallback, ids_sha256="f"*64):
+                self.assertFalse(report()["passed"])
+        single["fallback"].pop("tail")
+        with self.assertRaisesRegex(h.rel.Failure, "incomplete_probe"):
+            report()
+
+    def test_fallback_needs_verifier_evidence(self):
+        row = dict(prompt_count=10, generated=4, finish="stop",
+                   spec={key: 0 for key in h.srv.SPEC})
+        for name, budget in (("sample", 128), ("tail", 8)):
+            case = SimpleNamespace(name=name, budget=budget)
+            with self.subTest(case=name), self.assertRaisesRegex(h.rel.Failure, "missing_fallback_round"):
+                h.rounds(row, case, {"round": []}, "gpu", 16384)
+
+    def test_all_routes_reject_cancelled_slot_reuse(self):
         class Stale(Transport):
             def shutdown(self, status):
                 super().shutdown(status)
-                if self.cfg["walk"]:
+                if self.cfg["walk"] == walk:
                     self.high = 1
-        with TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "retained_cancelled_slot"):
-            self.exercise(Path(tmp), variants=("chain7", "tree7-gpu", "tree7-single"), transport=Stale())
+        for walk in (False, True):
+            with self.subTest(walk=walk), TemporaryDirectory() as tmp, self.assertRaisesRegex(
+                    ValueError, "retained_cancelled_slot"):
+                self.exercise(Path(tmp), variants=("chain7", "tree7-gpu", "tree7-single"), transport=Stale())
 
     def test_walk_cancel_after_success(self):
         tree = dict(source="tree_gpu", pos=100, committed=4, end="none")
@@ -376,6 +438,8 @@ class TestHttp(unittest.TestCase):
         result = h.paired([pair]*10, [pair]*10, 1)
         self.assertEqual(result["http_ms_speed"]["ci95"], [1., 1.])
         self.assertEqual(result["visible_ms_speed"]["pairs"], 10)
+        self.assertIsNone(result["within_p95_limit"])
+        self.assertTrue(h.paired([pair]*30, [pair]*30, 1)["within_p95_limit"])
         self.assertEqual(h.quantiles(range(1, 21)), {"n": 20, "p50": 10.5, "p95": 19})
 
 

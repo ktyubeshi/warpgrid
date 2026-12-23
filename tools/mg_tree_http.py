@@ -1,7 +1,8 @@
 """Verify one-slot INT4 tree editing sessions, then time identical local SSE requests.
 
 First use --probe with tools/mg_server_probe. Then use --reference <probe output>
-with the ordinary server. The probe evaluates every successful edit again on a
+with the ordinary server. Build both before probing. The probe pins the sibling
+warpgrid binary (override with --timing-binary) and replays each edit on a
 new server. Each timing pair uses an independent process for every condition.
 Pair tree7-single with tree7-gpu to compare the device walk on identical edits.
 The CLI audit separately checks the number of command buffer waits.
@@ -312,11 +313,13 @@ def rounds(row, case, log, mode, context):
               and r["accepted"] == r["committed"] == 0 and r["end"] == "none", "bad_discard")
     if cancelled:
         check(items and g <= consumed+1 < budget, "cancel_after_terminal")
-    elif not special:
+    elif case.name != "schema":
+        if case.name in ("sample", "tail"):
+            check(items, "missing_fallback_round")
         check(consumed == g-1 or consumed == g-2 == budget-2, "missing_verification")
         check(g == 1 or (items and (items[-1]["end"] != "none") == (consumed == g-1)), "missing_finish")
     else:
-        check(case.name != "schema" or not items, "constrained_verification")
+        check(not items, "constrained_verification")
     check({k: target[k] for k in srv.SPEC} == row["spec"], "counter_mismatch")
     counts = Counter(r["source"] for r in items)
     dispatch = only(log["dispatch"])
@@ -372,12 +375,8 @@ def audit(args, cfg, batch, rows, groups, lines):
         row.update(ids_sha256=ids["sha256"], logits=dict(logits, argmax=srv.digest(logits["argmax"])), cache=c)
         cache.verify_prefill(row, log["prefill"], 2048, 0, tiled=True, exact=True)
         if prev and prev[1]["finish"] == "cancelled":
-            check(not cfg.get("walk") or not (c["committed"] or c["hwm"]), "retained_cancelled_slot")
-            # A cancellation may have committed more rows than HTTP consumed.
-            if not c["committed"]:
-                prev = None
-            else:
-                prev = prev[0], dict(prev[1], generated=prev[1]["committed"]+1)
+            check(not (c["committed"] or c["hwm"]), "retained_cancelled_slot")
+            prev = None
         if not prev:
             check(not hit and c["reason"] == "cold" and (c["ds_start"], c["ds_end"]) == (-1, 0),
                   "contaminated_slot")
@@ -484,22 +483,49 @@ def paired(base, subject, seed):
         out[k+"_speed"] = bench.speed([ratios], seed)
     p95 = lambda runs: quantiles(t["http_ms"] for group in runs for t in group)["p95"]
     out["http_p95_ratio"] = p95(subject)/p95(base)
-    out["within_p95_limit"] = out["http_p95_ratio"] <= 1.05
+    # A pooled percentile is descriptive. Repeated turns share one process.
+    out["within_p95_limit"] = out["http_p95_ratio"] <= 1.05 if len(base) >= 30 else None
     return out
 
 
-def probe_report(runs, count):
-    controls, expected, problems = runs["chain7-off"][0]["rows"], {}, []
+def probe_report(runs, count, recovery=None):
+    base = runs["chain7-off"][0]
+    controls, expected, problems, cancelled = base["rows"], {}, [], {}
+    if recovery is None:
+        recovery = len(controls) > count
     for name, batch in runs.items():
         trial, = batch
-        expected[name] = [signature(row) for row in trial["rows"][:count]]
-        for row, control in zip(trial["rows"], controls):
+        rows = trial["rows"]
+        check(len(rows) == count + 2*recovery
+              and [r["case"] for r in rows[count:]] == (["cancel", "resume"] if recovery else [])
+              and set(trial["fallback"]) == ({"sample", "schema", "tail"} if recovery else set()),
+              "incomplete_probe")
+        gpu = runs["tree7-gpu-"+name.rsplit("-", 1)[1]][0] if name.startswith("tree7-single-") else None
+        for case, row in trial["fallback"].items():
+            control = base["fallback"][case]
+            if (row["tree_rounds"] or signature(row) != signature(control)
+                    or not all(cache.compare_outputs(row, control).values())):
+                problems.append([name, case, "fallback_mismatch"])
+            if gpu and row["round_sha256"] != gpu["fallback"][case]["round_sha256"]:
+                problems.append([name, case, "fallback_rounds"])
+        expected[name] = [signature(row) for row in rows[:count]]
+        for row, control in zip(rows, controls):
             if row["case"] == "cancel":
+                # Disconnects can land at different boundaries. Compare IDs only
+                # within the same consumed length, never discarded or unseen rounds.
+                if (row["finish"] != "cancelled" or row["request_sha256"] != control["request_sha256"]
+                        or any(row["logits"][k] != control["logits"][k] for k in ("sha256", "argmax"))
+                        or cancelled.setdefault(row["generated"], row["ids_sha256"]) != row["ids_sha256"]):
+                    problems.append([name, "cancel", "cancel_mismatch"])
                 continue
             checks = dict(**row["cold"])
             checks.update({"control_"+k: v for k, v in cache.compare_outputs(row, control).items()})
-            if name.startswith("tree7-single-"):
-                eager = runs["tree7-gpu-"+name.rsplit("-", 1)[1]][0]["rows"][row["req"]-1]
+            if row["case"] == "resume":
+                before = rows[count-1]
+                checks["clean_resume"] = (not row["cached"] and row["request_sha256"] == before["request_sha256"]
+                                          and all(cache.compare_outputs(row, before).values()))
+            if gpu:
+                eager = gpu["rows"][row["req"]-1]
                 checks["same_gpu_rounds"] = row["round_sha256"] == eager["round_sha256"]
                 checks["same_gpu_wire"] = signature(row) == signature(eager)
             if row["req"] <= count:
@@ -570,6 +596,14 @@ def run(args):
     check("tree7-single" not in args.variants or "tree7-gpu" in args.variants, "tree7-single_requires_tree7-gpu")
     check(not any(k.startswith(("MTL_", "METAL_")) for k in os.environ), "inherited_metal_settings")
     binary_sha = srv.sha(args.binary)
+    # A revision label alone cannot bind the second executable. Pin it before
+    # probing. This checks file identity, not that the build used these sources.
+    ordinary = None if args.edits_only else binary_sha
+    if args.probe and not args.edits_only:
+        folder = args.binary.parent
+        default = (folder.parent if folder.name == "tools" else folder)/"warpgrid"
+        ordinary = srv.sha(getattr(args, "timing_binary", None) or default)
+        check(ordinary != binary_sha, "identical_probe_and_timing_binary")
     with cache.tokenizer(args) as encode:
         main, extra, fallback = cases(args, encode)
     variants = {name+"-"+fine: configuration(binary_sha, name, fine != "off", args.probe, fine == "direct")
@@ -581,18 +615,25 @@ def run(args):
     files += ("src/tokenizer.hpp", "src/models/muse_glimmer/metal/model.hpp",
               "tools/mg_wave17_edits.py", "tools/mg_wave17_cache.py", "tools/mg_wave17_long.py")
     # The benchmark helper checks device selection and supplies paired statistics.
-    files += ("tools/mg_tree_bench.py",)
+    files += ("tools/mg_tree_bench.py", "tools/mg_wave17_reliability.py", "tools/mg_wave17_server.py",
+              "tools/mg_wave17_api.py", "src/models/inkling/metal/kernels.metal",
+              "src/models/qwen4/metal/kernels.metal")
+    files += tuple("src/models/muse_glimmer/metal/"+f for f in
+                   ("tree_ops.metal", "tree_plan.metal", "tree_walk.metal", "int4_m3n2x8.metal", "int4_heads.h"))
     source = srv.digest({f: srv.sha(args.source_root/f) for f in files})
-    identity = dict(source=source, model=srv.fingerprint(args.model), assistant=srv.fingerprint(args.assistant),
+    identity = dict(source=source, timing_binary_sha256=ordinary, append_only=args.append_only,
+                    model=srv.fingerprint(args.model), assistant=srv.fingerprint(args.assistant),
                     context=args.context, seed=args.seed, runner=srv.sha(Path(__file__)),
                     inputs=[(c.name, srv.digest(c.turn.body), c.turn.digest) for c in main])
     manifest = dict(identity=srv.digest(identity), **identity, probe=args.probe, variants=variants,
-                    recovery=bool(extra), append_only=args.append_only,
+                    recovery=bool(extra),
                     warmup_pairs=args.warmup_pairs, pairs=args.pairs, revision=args.revision)
     if not args.probe:
         ref = api.load_json((args.reference/"summary.json").read_bytes())
         check(ref["passed"] is True and ref["probe"] is True and ref["identity"] == manifest["identity"]
-              and ref["revision"] == args.revision and set(variants) <= set(ref["expected"]),
+              and ref["revision"] == args.revision and set(variants) <= set(ref["expected"])
+              and ref["append_only"] is args.append_only and ref["recovery"] is (not args.append_only)
+              and ref["binary_sha256"] != binary_sha and ref["runs_sha256"] == srv.sha(args.reference/"runs.jsonl"),
               "unverified_configuration")
         manifest["probe_sha256"] = srv.sha(args.reference/"summary.json")
     args.out.mkdir(mode=0o700, parents=True)
@@ -613,7 +654,11 @@ def run(args):
             else:
                 runs[name].append(table)
             print(json.dumps(dict(**task, **table), allow_nan=False), file=fp, flush=True)
-    report = probe_report(runs, len(main)) if args.probe else timing_report(runs, ref["expected"], args)
+    report = probe_report(runs, len(main), bool(extra)) if args.probe else timing_report(runs, ref["expected"], args)
+    if args.probe:
+        report["runs_sha256"] = srv.sha(args.out/"runs.jsonl")
+    # Recovery in a timing report refers to the matched probe. Only the
+    # manifest records whether this particular run requested cancellation.
     report.update(identity=manifest["identity"], revision=args.revision, probe=args.probe,
                   append_only=args.append_only, pairs=args.pairs, warmup_pairs=args.warmup_pairs,
                   recovery=bool(extra) if args.probe else ref["recovery"], binary_sha256=binary_sha)
@@ -629,7 +674,8 @@ def main(argv=None):
     phase.add_argument("--probe", action="store_true")
     phase.add_argument("--reference", type=Path, help="successful probe output for this build and sequence")
     p.add_argument("--revision", required=True, help="same source/build identifier for probe and ordinary binaries")
-    p.add_argument("--edits-only", action="store_true", help="omit probe-only recovery and unsupported routes")
+    p.add_argument("--timing-binary", type=Path, help="ordinary binary to pin during --probe (default: warpgrid)")
+    p.add_argument("--edits-only", action="store_true", help="reduced probe only, cannot certify timings")
     p.add_argument("--append-only", action="store_true",
                    help="just the growing edit sequence, no resend, revision or recovery tests")
     p.add_argument("--variants", choices=MODES, nargs="+", default=list(DEFAULT_MODES),
@@ -645,6 +691,8 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.pairs is None:
         args.pairs = 1 if args.probe else 10
+    if args.timing_binary and (not args.probe or args.edits_only):
+        p.error("--timing-binary requires a timing-eligible probe")
     if args.warmup_pairs < 0 or (args.probe and args.warmup_pairs):
         p.error("warmup pairs are for ordinary servers only and must be nonnegative")
     if args.append_only and args.edits_only:
