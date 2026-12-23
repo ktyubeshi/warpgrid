@@ -584,6 +584,7 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_attn_t1_gqa16 = nil;
     id<MTLComputePipelineState> p_attn_gqa_sram32 = nil;
     id<MTLComputePipelineState> p_attn_gqa_devq64 = nil;
+    id<MTLComputePipelineState> p_attn_gqa_direct = nil;
     id<MTLComputePipelineState> p_attn_gqa_reduce = nil;
     id<MTLComputePipelineState> p_attn_b = nil;
     id<MTLComputePipelineState> p_attn_p = nil;
@@ -4014,7 +4015,18 @@ struct MuseGlimmerModel::Impl {
             };
             id<MTLBuffer> part_ml_b = (sp > 1u) ? d_attn_part_ml : d_q;
             id<MTLBuffer> part_o_b = (sp > 1u) ? d_attn_part_o : d_q;
-            [enc setComputePipelineState:(use_devq ? p_attn_gqa_devq64 : p_attn_gqa_sram32)];
+            // Keep the cold attention decision. Only substitute the KV
+            // operand layout on unsplit, non-ring full-attention layers.
+            auto attention = use_devq ? p_attn_gqa_devq64 : p_attn_gqa_sram32;
+            if (p_attn_gqa_direct && !lw.is_sliding && !slot_id &&
+                mg_tiled_attention(plan) && plan.fallback_reason == MgAttnFallback::None &&
+                T >= 17u && T <= kMgReuseChunk && start_pos <= lw.kv_cap && T <= lw.kv_cap - start_pos &&
+                Hq == 32 && Hkv == 2 && HD == 128) {
+                attention = p_attn_gqa_direct;
+                if (trace_dispatch)
+                    fprintf(stderr, "[mg-direct-kv] pos=%u rows=%u original=%u\n", start_pos, T, original);
+            }
+            [enc setComputePipelineState:attention];
             [enc setBuffer:(use_devq ? d_q_gqa : d_q) offset:0 atIndex:0];
             [enc setBuffer:d_gate offset:0 atIndex:1];
             [enc setBuffer:lw.k_cache offset:0 atIndex:2];
@@ -4163,6 +4175,7 @@ struct MuseGlimmerModel::Impl {
         p_attn_t1_gqa16 = nil;
         p_attn_gqa_sram32 = nil;
         p_attn_gqa_devq64 = nil;
+        p_attn_gqa_direct = nil;
         p_attn_gqa_reduce = nil;
         p_df2_select_top16 = nil;
         int4_psos = {};
@@ -6462,6 +6475,31 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     if (impl_->gqa_attn_mode != 0 && impl_->metal4_lib && impl_->has_e6_devq_psos()) {
         impl_->d_q_gqa_bytes = (max_T + 128u) * (size_t)Qdim * 2u;
         impl_->d_q_gqa = impl_->alloc_private(impl_->d_q_gqa_bytes);
+    }
+
+    // The direct MPP views require dense, slot-zero [position,2,128]
+    // storage. Check the immutable buffer layout once, after allocation.
+    if (const char* opt = std::getenv("WARPGRID_MG_DIRECT_KV"); opt && !std::strcmp(opt, "1")) {
+        auto& m = *impl_;
+        const size_t q_bytes = max_T * 32u * 128u * 2u;
+        if (detected_is_int4 && m.metal4_lib && m.has_e6_devq_psos() &&
+            m.opt_profile_effective == MgOptProfile::M3Ultra && mg_is_m3_ultra_gpu_name(m.gpu_name.c_str()) &&
+            m.gqa_attn_mode == -1 && m.attn_split_kv_mode == -1 &&
+            max_slots == 1 && max_batch_tokens == kMgReuseChunk && max_seq_len >= kMgReuseChunk &&
+            max_seq_len <= (1 << 20) && cfg.num_hidden_layers == 52 && cfg.num_attention_heads == 32 &&
+            cfg.num_key_value_heads == 2 && cfg.head_dim == 128 && m.full_layer_ids.size() == 13 &&
+            m.d_q_gqa.length >= q_bytes && m.d_gate.length >= q_bytes && m.d_attn_out.length >= q_bytes &&
+            std::all_of(m.full_layer_ids.begin(), m.full_layer_ids.end(), [&](int l) {
+                const auto& w = m.layers[l];
+                return !w.is_sliding && w.kv_cap == uint32_t(max_seq_len) &&
+                       w.slot_stride == uint64_t(max_seq_len) * 256u &&
+                       w.k_cache.length == w.slot_stride * 2 && w.v_cache.length == w.slot_stride * 2;
+            })) {
+            auto ps = m.make_pso_optional("mg_attn_gqa_direct_64x64");
+            if (ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= 256)
+                m.p_attn_gqa_direct = ps;
+        }
+        fprintf(stderr, "[mg-startup] direct_kv=%d requested=1\n", int(m.p_attn_gqa_direct != nil));
     }
 
     impl_->slot_ngram_hist.assign((size_t)max_slots, {});

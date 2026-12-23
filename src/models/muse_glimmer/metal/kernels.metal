@@ -6702,6 +6702,187 @@ kernel void mg_attn_gqa_sram_32x64(
     }
 }
 
+// Single-slot, unsplit full attention. K and V are dense [position,2,128].
+// Cap each view at this query group's causal end to exclude stale cache rows.
+kernel void mg_attn_gqa_direct_64x64(
+    device const bfloat* q_gqa       [[buffer(0)]],
+    device const bfloat* gate        [[buffer(1)]],
+    device const bfloat* k_cache     [[buffer(2)]],
+    device const bfloat* v_cache     [[buffer(3)]],
+    device bfloat* out               [[buffer(4)]],
+    device float2* part_ml           [[buffer(5)]],
+    device float* part_o             [[buffer(6)]],
+    constant MgAttnGqaParams& p      [[buffer(7)]],
+    uint3 tgid                       [[threadgroup_position_in_grid]],
+    uint tid                         [[thread_index_in_threadgroup]])
+{
+    constexpr uint HD = 128u;
+    constexpr uint MT = 64u;
+    constexpr uint BK = 64u;
+    uint kv_head = tgid.x;
+    if (p.num_splits != 1u || p.Hq != 32u || p.Hkv != 2u || p.HD != HD || p.sliding_window ||
+        kv_head >= 2u || tgid.z != 0u || p.slot_id != 0u || p.start_pos > p.kv_cap ||
+        p.T > p.kv_cap - p.start_pos || p.kv_cap > (1u<<20u)) return;
+    constexpr uint G = 16u;
+    constexpr uint B_t = MT / G;
+    uint q_base = tgid.y * B_t;
+    if (q_base >= p.T) return;
+    uint nt = min(B_t, p.T - q_base);
+    uint valid_rows = nt * G;
+
+    uint ke = p.start_pos + q_base + nt;
+    constexpr uint ks = 0;
+    float scale2 = rsqrt(float(HD)) * 1.4426950408889634f;
+
+    threadgroup float sS[BK * MT];
+    threadgroup bfloat sP[MT * BK];
+    threadgroup float sM[MT];
+    threadgroup float sL[MT];
+    threadgroup float sAlpha[MT];
+
+    if (tid < MT) {
+        sM[tid] = -FLT_MAX;
+        sL[tid] = 0.0f;
+        sAlpha[tid] = 1.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device bfloat* q_base_ptr = const_cast<device bfloat*>(q_gqa + ulong(kv_head) * ulong(p.T) * ulong(G) * 128ul);
+    auto tQ_all = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        q_base_ptr, dextents<int32_t, 2>(128, int32_t(p.T * G)));
+    auto mQ = tQ_all.slice(0, int32_t(q_base * G));
+    auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(k_cache), dextents<int32_t, 2>(256, int32_t(ke)));
+    auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 64>, tensor_inline>(sP, extents<int32_t, 64, 64>());
+    auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(
+        const_cast<device bfloat*>(v_cache), dextents<int32_t, 2>(256, int32_t(ke)));
+
+    constexpr auto descQK = matmul2d_descriptor(64, 64, 128, false, true, true);
+    matmul2d<descQK, execution_simdgroups<8>> opQK;
+    constexpr auto descPV = matmul2d_descriptor(64, 128, 64, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descPV, execution_simdgroups<8>> opPV;
+    auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ), decltype(tK), float>();
+    auto cO = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
+    for (uint i = 0u; i < cO.get_capacity(); ++i) {
+        if (cO.is_valid_element(i)) cO[i] = 0.0f;
+    }
+
+    uint q_row = tid >> 2u;
+    uint sub_c = tid & 3u;
+    uint j0 = sub_c * 16u;
+    uint row_dt = q_row / G;
+    uint qp = p.start_pos + q_base + row_dt;
+    constexpr uint q_k_start = 0;
+    for (uint kp0 = ks; kp0 < ke; kp0 += BK) {
+        uint n_kv = min(BK, ke - kp0);
+        auto mK = tK.slice(int32_t(kv_head * 128u), int32_t(kp0));
+        opQK.run(mQ, mK, cS);
+        for (uint i = 0u; i < cS.get_capacity(); ++i) {
+            if (cS.is_valid_element(i)) {
+                auto idx = cS.get_multidimensional_index(i);
+                sS[uint(idx[1]) * BK + uint(idx[0])] = cS[i] * scale2;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (q_row < valid_rows) {
+            float vals[16];
+            float m_loc = -FLT_MAX;
+            bool full_interior = (n_kv == BK) && (kp0 >= q_k_start) && (kp0 + BK - 1u <= qp);
+            if (full_interior) {
+                for (uint jj = 0u; jj < 16u; ++jj) {
+                    float v = sS[q_row * BK + j0 + jj];
+                    vals[jj] = v;
+                    m_loc = max(m_loc, v);
+                }
+            } else {
+                for (uint jj = 0u; jj < 16u; ++jj) {
+                    uint j = j0 + jj;
+                    uint kp = kp0 + j;
+                    if (j < n_kv && kp >= q_k_start && kp <= qp) {
+                        float v = sS[q_row * BK + j];
+                        vals[jj] = v;
+                        m_loc = max(m_loc, v);
+                    } else {
+                        vals[jj] = -FLT_MAX;
+                    }
+                }
+            }
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 1u));
+            m_loc = max(m_loc, simd_shuffle_xor(m_loc, 2u));
+            if (m_loc <= -1e30f) {
+                for (uint jj = 0u; jj < 16u; ++jj) sP[q_row * BK + j0 + jj] = bfloat(0.0bf);
+                if (sub_c == 0u) sAlpha[q_row] = 1.0f;
+            } else {
+                float m_old = sM[q_row];
+                float m_new = max(m_old, m_loc);
+                float al = (m_old > -1e30f) ? exp2(m_old - m_new) : 0.0f;
+                float l_loc = 0.0f;
+                if (full_interior) {
+                    for (uint jj = 0u; jj < 16u; ++jj) {
+                        float pr = exp2(vals[jj] - m_new);
+                        l_loc += pr;
+                        sP[q_row * BK + j0 + jj] = bfloat(pr);
+                    }
+                } else {
+                    for (uint jj = 0u; jj < 16u; ++jj) {
+                        uint j = j0 + jj;
+                        uint kp = kp0 + j;
+                        if (j < n_kv && kp >= q_k_start && kp <= qp) {
+                            float pr = exp2(vals[jj] - m_new);
+                            l_loc += pr;
+                            sP[q_row * BK + j] = bfloat(pr);
+                        } else {
+                            sP[q_row * BK + j] = bfloat(0.0bf);
+                        }
+                    }
+                }
+                l_loc += simd_shuffle_xor(l_loc, 1u);
+                l_loc += simd_shuffle_xor(l_loc, 2u);
+                if (sub_c == 0u) {
+                    sAlpha[q_row] = al;
+                    sM[q_row] = m_new;
+                    sL[q_row] = sL[q_row] * al + l_loc;
+                }
+            }
+        } else {
+            for (uint jj = 0u; jj < 16u; ++jj) sP[q_row * BK + j0 + jj] = bfloat(0.0bf);
+            if (sub_c == 0u) sAlpha[q_row] = 1.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint i = 0u; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                auto idx = cO.get_multidimensional_index(i);
+                cO[i] *= sAlpha[uint(idx[1])];
+            }
+        }
+        auto mV = tV.slice(int32_t(kv_head * 128u), int32_t(kp0));
+        opPV.run(tP, mV, cO);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    {
+        for (uint i = 0u; i < cO.get_capacity(); ++i) {
+            if (cO.is_valid_element(i)) {
+                auto idx = cO.get_multidimensional_index(i);
+                uint d = uint(idx[0]);
+                uint qr = uint(idx[1]);
+                if (qr < valid_rows && d < HD) {
+                    uint dt = qr / G;
+                    uint gh = qr - dt * G;
+                    uint h = kv_head * G + gh;
+                    float inv_l = (sL[qr] > 0.0f) ? (1.0f / sL[qr]) : 0.0f;
+                    ulong off = (ulong(q_base + dt) * ulong(p.Hq) + ulong(h)) * 128ul + ulong(d);
+                    float g = float(gate[off]);
+                    float sig = 1.0f / (1.0f + exp(-g));
+                    out[off] = bfloat((cO[i] * inv_l) * sig);
+                }
+            }
+        }
+    }
+}
+
 kernel void mg_attn_gqa_devq_64x64(
     device const bfloat* q_gqa       [[buffer(0)]],
     device const bfloat* gate        [[buffer(1)]],

@@ -16016,6 +16016,104 @@ int main(int argc, char** argv) {
             }
             fs::remove_all(base, ec);
         });
+
+        run_test("muse_glimmer_metal_gqa_direct_kv", []() {
+#ifdef WARPGRID_TEST_EXPECT_METAL4
+            const bool metal4 = WARPGRID_TEST_EXPECT_METAL4 != 0;
+#else
+            const bool metal4 = [g_ctx.lib newFunctionWithName:@"mg_bf16_gemm_mpp128x64"] != nil;
+#endif
+            if (!metal4 || !ink::mg_is_m3_ultra_gpu_name(g_ctx.dev.name.UTF8String)) {
+                printf("  SKIP muse_glimmer_metal_gqa_direct_kv (requires Metal 4 on M3 Ultra)\n");
+                return;
+            }
+            auto stock = g_ctx.pso("mg_attn_gqa_devq_64x64");
+            auto direct = g_ctx.pso("mg_attn_gqa_direct_64x64");
+            EXPECT_TRUE(stock != direct);
+            for (auto ps : {stock, direct}) {
+                EXPECT_TRUE(ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= 256);
+            }
+
+            struct Params {
+                uint64_t slot_stride;
+                uint32_t T, start_pos, Hq, Hkv, HD, kv_cap, sliding_window, slot_id;
+                uint32_t num_splits, t_padded, balanced_split, pad0;
+            };
+            static_assert(sizeof(Params) == 56);
+            constexpr size_t qdim = 32 * 128, kvdim = 2 * 128, guard = 4 * qdim;
+            constexpr uint16_t poison = 0x7fc1;  // BF16 NaN
+            uint32_t seed = 0x52cafeu;
+            auto input = [&](size_t count, size_t spare, float scale) {
+                auto b = g_ctx.buf((count + spare) * sizeof(uint16_t));
+                auto* data = static_cast<uint16_t*>(b.contents);
+                for (size_t j = 0; j < count; ++j) {
+                    seed = seed * 1664525u + 1013904223u;
+                    data[j] = f32_to_bf16((int(seed >> 16) - 32768) * (scale / 32768.0f));
+                }
+                std::fill_n(data + count, spare, poison);
+                return b;
+            };
+
+            // A resumed suffix can inherit an unsplit plan from a wider cold call.
+            // Exercise all four query-group tails, a nonaligned start, and the
+            // first chunk where even the earliest 64-key tile needs masking.
+            struct Case { uint32_t T, start, spare; };
+            const Case cases[] = {
+                {17, 2688, 67}, {40, 4056, 0}, {59, 3144, 67}, {62, 4093, 0}, {65, 2049, 67},
+                {128, 8064, 0}, {385, 2048, 0}, {512, 2048, 67}, {2048, 0, 0},
+            };
+            size_t compared = 0;
+            for (auto [T, start, spare] : cases) @autoreleasepool {
+                const uint32_t end = start + T, cap = end + spare;
+                const Params p{cap * kvdim, T, start, 32, 2, 128, cap, 0, 0, 1, T, 0, 0};
+                // Q is [2,T,16,128] with padding after both groups. K/V are
+                // [cap,2,128]. Even zero attention weights cannot mask a NaN V.
+                const size_t n = T * qdim, offset = start ? guard : 0;
+                auto q = input(n, 128 * qdim, 4.0f);
+                auto gate = input(n, 0, 3.5f);
+                auto k = input(end * kvdim, spare * kvdim, 1.75f);
+                auto v = input(end * kvdim, spare * kvdim, 1.5f);
+                auto scratch = g_ctx.buf(256);
+                const size_t words = offset + n + guard;
+                auto ref = g_ctx.buf(words * 2);
+                auto got = g_ctx.buf(words * 2);
+                auto cb = [g_ctx.q commandBuffer];
+                auto enc = [cb computeCommandEncoder];
+                EXPECT_TRUE(cb && enc);
+                auto dispatch = [&](id<MTLComputePipelineState> ps, id<MTLBuffer> out) {
+                    std::fill_n(static_cast<uint16_t*>(out.contents), words, poison);
+                    [enc setComputePipelineState:ps];
+                    [enc setBuffer:q offset:0 atIndex:0];
+                    [enc setBuffer:gate offset:0 atIndex:1];
+                    [enc setBuffer:k offset:0 atIndex:2];
+                    [enc setBuffer:v offset:0 atIndex:3];
+                    [enc setBuffer:out offset:offset * 2 atIndex:4];
+                    [enc setBuffer:scratch offset:0 atIndex:5];
+                    [enc setBuffer:scratch offset:0 atIndex:6];
+                    [enc setBytes:&p length:sizeof(p) atIndex:7];
+                    [enc dispatchThreadgroups:MTLSizeMake(2, (T + 3) / 4, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                };
+                dispatch(stock, ref);
+                dispatch(direct, got);
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                auto* a = static_cast<const uint16_t*>(ref.contents);
+                auto* b = static_cast<const uint16_t*>(got.contents);
+                for (size_t i = 0; i < words; ++i) {
+                    const bool payload = i >= offset && i < offset + n;
+                    const bool valid = payload ? std::isfinite(bf16_to_f32(a[i])) : a[i] == poison;
+                    if (!valid || a[i] != b[i]) {
+                        fprintf(stderr, "Direct KV T=%u start=%u cap=%u word=%zu stock=%04x direct=%04x\n",
+                                T, start, cap, i, a[i], b[i]);
+                    }
+                    EXPECT_TRUE(valid && a[i] == b[i]);
+                }
+                compared += n;
+            }
+            printf("  Direct KV matched all %zu finite BF16 values from DevQ64 exactly\n", compared);
+        });
+
         run_test("muse_glimmer_metal_gqa_attn_e6", []() {
             struct MgQkRopeParams {
                 uint32_t T;
