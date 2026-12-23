@@ -174,22 +174,23 @@ class Commands:
 
 class ShortTiles:
     """Require independent target and deferred assistant evidence for each short replay."""
-    def __init__(self, enabled, draft, partial=False, fine=False, direct32=False, direct64=False, first=0, edit=False):
+    def __init__(self, enabled, draft, partial=False, fine=False, direct32=False, direct64=False,
+                 first=0, edit=False, branch=False):
         self.enabled, self.draft = enabled, draft
         self.partial = partial
         self.fine = fine
         self.direct32, self.direct64 = direct32, direct64
-        self.first, self.edit = first, edit
+        self.first, self.edit, self.branch = first, edit, branch
         self.startup, self.events = [], []
 
     def observe(self, line):
         if line.startswith((b"[mg-startup] short_tiled_prefill=", b"[mg-startup] partial_tiled_prefill=",
                             b"[mg-startup] fine_append=", b"[mg-startup] direct32_append=",
                             b"[mg-startup] direct64_append=", b"[mg-startup] first_append=",
-                            b"[mg-startup] fine_edit=")):
+                            b"[mg-startup] fine_edit=", b"[mg-startup] branch_tiles=")):
             self.startup.append(line.strip())
         if line.startswith((b"[mg-short-tile", b"[mg-short-final", b"[mg-fine-append",
-                            b"[mg-direct-append", b"[mg-first-append", b"[mg-fine-edit")):
+                            b"[mg-direct-append", b"[mg-first-append", b"[mg-fine-edit", b"[mg-branch-tile")):
             self.events.append(line.strip())
 
     def check(self, row):
@@ -206,6 +207,8 @@ class ShortTiles:
             startup.append(f"[mg-startup] first_append={self.first} requested={self.first}".encode())
         if self.edit:
             startup.append(b"[mg-startup] fine_edit=1 requested=1")
+        if self.branch:
+            startup.append(b"[mg-startup] branch_tiles=1 requested=1")
         if self.startup != startup:
             raise ValueError("unexpected short tile startup or fallback")
         pos = row["cached"]
@@ -213,6 +216,18 @@ class ShortTiles:
         expected = []
         panel = 0
         alignment = 0
+        if self.branch:
+            n = row["prompt_count"]
+            previous = n - row["prompt_length_delta"]
+            matched = min(row["lcp"], n-1)
+            hit = cache.branch_tile_hit(previous, n, matched)
+            row["branch_tile_rows"] = 0
+            if hit is not None and pos == hit:
+                if not (self.enabled and self.partial and self.draft and row["prefill_rows"] == [n-hit]):
+                    raise ValueError("invalid branch tile dispatch")
+                expected.append(f"[mg-branch-tile] base={hit//2048*2048} previous={previous} "
+                                f"matched={matched} pos={pos} rows={rows}".encode())
+                row["branch_tile_rows"] = rows
         edit_rows = 0
         if self.edit:
             n = row["prompt_count"]
@@ -305,7 +320,8 @@ class Progress:
         self.tiles = ShortTiles(getattr(args, "short_tiles", False), bool(args.dflash2),
                                 getattr(args, "partial_tiles", False), getattr(args, "fine_append", False),
                                 getattr(args, "direct32_append", False), getattr(args, "direct64_append", False),
-                                getattr(args, "first_append", 0), getattr(args, "fine_edit", False))
+                                getattr(args, "first_append", 0), getattr(args, "fine_edit", False),
+                                getattr(args, "branch_tiles", False))
         self.append_tiles = getattr(args, "append_tiles", False)
         self.append_startup = []
         self.nvfp4_tiles = getattr(args, "nvfp4_tiles", False)
@@ -333,6 +349,8 @@ class Progress:
             env["WARPGRID_MG_FIRST_APPEND"] = str(self.tiles.first)
         if self.tiles.edit:
             env["WARPGRID_MG_FINE_EDIT"] = "1"
+        if self.tiles.branch:
+            env["WARPGRID_MG_BRANCH_TILES"] = "1"
         if self.tiles.partial:
             env["WARPGRID_MG_PARTIAL_TILED_PREFILL"] = "1"
         if self.tiles.enabled:
@@ -454,7 +472,8 @@ def layout(args):
                                  direct32_append=getattr(args, "direct32_append", False),
                                  direct64_append=getattr(args, "direct64_append", False),
                                  first_append=getattr(args, "first_append", 0),
-                                 fine_edit=getattr(args, "fine_edit", False))
+                                 fine_edit=getattr(args, "fine_edit", False),
+                                 branch_tiles=getattr(args, "branch_tiles", False))
 
 
 def options(argv=None, *, session=False, edits=False):

@@ -403,6 +403,14 @@ def direct_append_plan(previous, current, allow32, allow64):
     return None
 
 
+def branch_tile_hit(previous, current, matched):
+    """Enumerate retained complete panels in two shorter-than-chunk final calls."""
+    base = (previous-1) // 2048 * 2048
+    if not (base >= 2048 and base+513 <= current < previous < base+2048 and base < matched < current):
+        return None
+    return max((pos for pos in range(base+128, matched+1, 128) if 17 <= current-pos <= 384), default=None)
+
+
 def fine_edit_hit(previous, current, lcp):
     """Select one SG8 64-row panel on an actual late same-length change."""
     changed = current - lcp
@@ -439,6 +447,7 @@ class Geometry:
     direct64_append: bool = False
     first_append: int = 0
     fine_edit: bool = False
+    branch_tiles: bool = False
 
     def tile_floor(self, rows):
         if self.nvfp4_tiles:
@@ -447,6 +456,15 @@ class Geometry:
         if self.short_tiles and self.partial_tiles and 513 <= rows < 2048:
             return 17  # Smaller M can enter a verification-specific projection.
         return 128 if self.short_tiles and rows == 2048 else 385
+
+    def branch_hit(self, previous, current, matched):
+        if (not (self.branch_tiles and self.exact and self.tiled and self.short_tiles and
+                 self.partial_tiles and self.append_tiles) or self.nvfp4_tiles or self.fine_edit or
+                self.fine_append or self.first_append or self.direct32_append or self.direct64_append or
+                (self.aligned_chunk, self.window, self.df2_window, self.ring, self.df2_ring)
+                != (2048, 2048, 2048, 10240, 10240)):
+            return None
+        return branch_tile_hit(previous, current, matched)
 
     def edit_hit(self, previous, current, lcp):
         if (not (self.fine_edit and self.exact and self.tiled and self.short_tiles and
@@ -490,6 +508,8 @@ def verify_tile(geo, slots, previous, current, candidate, hit):
     if (not geo.tiled or slots != 1 or geo.aligned_chunk != 2048 or geo.window != 2048 or
             geo.df2_window not in (0, 2048)):
         raise ValueError("reuse includes an incomplete prefill chunk")
+    if hit and hit == geo.branch_hit(previous, current, candidate):
+        return
     start = min(previous - 1, candidate) // 2048 * 2048
     stop = min(current, start + 2048)
     old_stop = min(previous, start + 2048)
@@ -536,6 +556,10 @@ def verify(row, turn, previous, geo, *, allow_reply_prefix=False):
             raise ValueError("reuse includes an incomplete or generated prefill chunk")
         if hit % geo.aligned_chunk:
             verify_tile(geo, row.get("slots", 1), plen, n, candidate, hit)
+            if hit == geo.branch_hit(plen, n, candidate):
+                if (row["slot"] != 0 or row.get("prefill_rows") != [n-hit] or row.get("prefill_cut") != 0 or
+                        row.get("cache", {}).get("ds_end", -1) < plen):
+                    raise ValueError("incompatible branch or missing prior DF2 prompt")
     if geo.tiled:
         row["tile_rows_reused"] = 0 if replay else hit % geo.aligned_chunk
     if "cache" not in row:
@@ -875,6 +899,8 @@ def main(argv=None):
         del flags["first_append"]
     if not geo.fine_edit:
         del flags["fine_edit"]
+    if not geo.branch_tiles:
+        del flags["branch_tiles"]
     if not geo.partial_tiles:
         del flags["partial_tiles"]
     if args.split_cold or args.numeric_logits:

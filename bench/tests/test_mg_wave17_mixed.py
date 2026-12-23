@@ -1,5 +1,6 @@
 """CPU-only tests. No tokenizer, server or model is started."""
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from hashlib import sha256
 import io
 import json
@@ -72,14 +73,16 @@ class Mixed(unittest.TestCase):
         self.assertTrue(score["code_correct"])
         self.assertFalse(score["lines_correct"])
 
-    def trace(self, path, *, bad_reply=False, drift=False, plan=False, flags=(), offset=0):
+    def trace(self, path, *, bad_reply=False, drift=False, plan=False, flags=(), offset=0,
+              branch=False, fallback=False, branch_drift=False, full=False):
         sizes = [n+offset for n in SIZES]
 
         @contextmanager
         def measured(args, emit, vocab, geo, *, label="server", growing=False):
             self.assertFalse(plan)
             emit(phase=label, configured_k=7, binary_sha256="c"*64, kv_mib=1006)
-            index = iter(range(12) if growing else [11])
+            branch_ref = label == "branch_server"
+            index = iter(range(12) if growing else [8 if branch_ref else 11])
 
             def send(turn, expected):
                 self.assertIsNone(expected)
@@ -92,9 +95,11 @@ class Mixed(unittest.TestCase):
                     early = [1888, 1984] if geo.first_append == 32 else [1792, 1920]
                     hits = [0, *early, 0, 2120, 2048, 2208, 2048, 2048, 2176, 2048, 2304]
                 hit = hits[i] if growing else 0
+                if branch and i == 8 and growing and not fallback:
+                    hit = 3072
                 n = sizes[i]
                 lcp = (3132+offset if i == 8 else sizes[i-1]) if growing and i else 0
-                value = 2.0 if not growing and drift else 1.0
+                value = 2.0 if (not growing and drift) or (branch_ref and branch_drift) else 1.0
                 parts = [2048, n-2048] if not hit and n > 2048 else [] if hit == n else [n-hit]
                 short = parts[0] if parts and hit % 2048 and parts[0] < 385 else 0
                 row = dict(req=i+1 if growing else 1, prompt_count=n, prompt_sha256=turn.digest,
@@ -108,11 +113,23 @@ class Mixed(unittest.TestCase):
                     row["direct_append_panel"] = panel if offset and growing else 0
                 if geo.first_append:
                     row["first_append_alignment"] = geo.first_append if offset and i in (1, 2) else 0
+                if geo.fine_edit:
+                    row["fine_edit_rows"] = 0
+                if geo.branch_tiles:
+                    row["branch_tile_rows"] = n-hit if growing and i == 8 and not fallback else 0
+                    row["cache"] = dict(committed=0, hwm=0, ds_start=-1, ds_end=0)
+                    if growing and i:
+                        end = sizes[i-1]+7
+                        row["cache"] = dict(committed=end, hwm=max(sizes[:i])+14, ds_start=0, ds_end=end)
                 return row, [value, 0.5], text
             yield send
 
         # Exercise the actual CLI and layout propagation, with no external configuration files.
-        config = dict(max_position_embeddings=8192, sliding_window=2048, vocab_size=200000)
+        if branch or full:
+            flags = [*flags, "--max-seq-len", "16384", "--resident-control"]
+        if branch:
+            flags.append("--branch-tiles")
+        config = dict(max_position_embeddings=16384, sliding_window=2048, vocab_size=200000)
         with patch.object(m.long, "measured", measured), patch.object(Path, "read_text", return_value=json.dumps(config)), \
              patch.object(m.server, "exclusive", nullcontext), patch.object(m.server, "check_idle"), \
              patch.object(m.server, "sha", return_value="e"*64), \
@@ -216,6 +233,115 @@ class Mixed(unittest.TestCase):
             left.write_text("\n".join(map(json.dumps, data)))
             with self.assertRaisesRegex(ValueError, "wrong fixture"):
                 m.read(left)
+
+    def test_branch_probe_and_cold(self):
+        with TemporaryDirectory() as folder:
+            a, b, bad = (Path(folder)/k for k in "abc")
+            self.assertEqual(self.trace(a, full=True), 0)
+            self.assertEqual(self.trace(b, branch=True), 0)
+            self.assertEqual(m.compare([a,b], lambda **_:None), 0)
+            original = b.read_text()
+            self.assertNotIn('"argmax"', original)
+            rows = list(map(json.loads, original.splitlines()))
+            self.assertEqual(rows[10]["cached"], 3072)
+            self.assertEqual(rows[10]["prefill_rows"], [116])
+            self.assertEqual(rows[11]["cached"], 3072)
+            self.assertEqual(rows[-4]["prefill_rows"], [2048,1140])
+            for index,field,value in ((0,"branch_tiles",False), (0,"fine_append",True), (0,"resident_tiles",True),
+                                     (0,"k",3), (0,"context",8192), (10,"branch_tile_rows",0), (3,"branch_tile_rows",1),
+                                     (10,"prefill_rows",[58,58]), (10,"short_tile_rows",115), (-4,"ids_sha256","1"*64),
+                                     (-4,"logits_sha256","1"*64), (-5,"binary_sha256","1"*64),
+                                     (-4,"prefill_rows",[3188]), (-1,"branch_fresh",dict(max_abs=1))):
+                data = list(map(json.loads, original.splitlines()))
+                data[index][field] = value
+                bad.write_text("\n".join(map(json.dumps, data)))
+                with self.subTest(field=field), self.assertRaises((ValueError, KeyError)):
+                    m.read(bad)
+            for field,value in (("committed",3376), ("hwm",11265), ("ds_start",1025), ("ds_end",3369)):
+                rows = list(map(json.loads, original.splitlines()))
+                rows[10]["branch_cache"][field] = value
+                bad.write_text("\n".join(map(json.dumps, rows)))
+                with self.assertRaises(ValueError):
+                    m.read(bad)
+            rows = list(map(json.loads, original.splitlines()))
+            rows[11]["branch_cache"]["hwm"] = rows[11]["branch_cache"]["committed"]
+            bad.write_text("\n".join(map(json.dumps, rows)))
+            with self.assertRaises(ValueError):
+                m.read(bad)
+            for kwargs in (dict(fallback=True),dict(branch_drift=True)):
+                bad.unlink()
+                self.assertEqual(self.trace(bad, branch=True, **kwargs), 2)
+                with self.assertRaises((ValueError, KeyError)):
+                    m.read(bad)
+
+    def test_branch_controls_and_dispatch(self):
+        args = BASE + TILED + ["--max-seq-len", "16384", "--resident-control", "--branch-tiles", "--out", "o"]
+        for extra in (["--draft-k","3"], ["--max-seq-len","10240"], ["--first-append","32"], ["--fine-edit"],
+                      ["--direct32-append"], ["--direct64-append"], ["--fine-append"], ["--layers-per-command","4"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                m.options(args + extra)
+        for key in (*TILED, "--resident-control"):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                m.options([x for x in args if x!=key])
+        self.assertFalse(m.options(BASE + TILED + ["--out", "o", "--fine-edit"]).branch_tiles)
+        startup = [b"[mg-startup] short_tiled_prefill=1 requested=1",
+                   b"[mg-startup] partial_tiled_prefill=1 requested=1",
+                   b"[mg-startup] branch_tiles=1 requested=1"]
+        trace = [b"[mg-branch-tile] base=2048 previous=3370 matched=3132 pos=3072 rows=116",
+                 b"[mg-short-final] pos=3072 rows=116 cold=1140 need=last_greedy",
+                 b"[mg-short-final-df2] pos=3072 rows=116 cold=1140"]
+        def dispatch(markers, hit=3072):
+            observer = m.long.Progress(m.options(args))
+            env = {}
+            observer.configure(env)
+            self.assertEqual(env["WARPGRID_MG_BRANCH_TILES"],"1")
+            row = dict(prompt_count=3188, prompt_length_delta=-182, lcp=3132, cached=hit, prefill_rows=[3188-hit])
+            for line in markers:
+                observer.tiles.observe(line)
+            observer.tiles.check(row)
+            return row["branch_tile_rows"]
+        self.assertEqual(dispatch(startup+trace),116)
+        self.assertEqual(dispatch(startup,2048),0)
+        for bad in (startup[:-1]+trace, startup+trace[1:], startup+trace[:-1], startup+trace[::-1],
+                    startup+trace+[trace[-1]], startup+[trace[0].replace(b"3132",b"3131")]+trace[1:]):
+            with self.assertRaises(ValueError):
+                dispatch(bad)
+
+    def test_branch_geometry_and_retention(self):
+        geo=m.cache.Geometry(2048,10240,2048,10240,2048,True,True,True,True,True,branch_tiles=True)
+        for base in (2048,10240,131072):
+            for left in range(17,386):
+                n=base+1024+left
+                self.assertEqual(geo.branch_hit(n+1,n,base+1024),base+1024 if left<=384 else None)
+        for prev,n,lcp,hit in ((3370,3188,3187,3072),(3370,3088,3072,2944),(2562,2561,2560,2432),
+                               (3370,2560,2559,None),(4096,3188,3132,None),(3370,3370,3132,None),
+                               (3188,3370,3132,None),(1322,1140,1084,None),(5400,3188,3132,None)):
+            self.assertEqual(geo.branch_hit(prev,n,lcp),hit)
+        prior = m.cache.Turn({}, (1,)*3370), dict(cached=0, generated=137, spec_steps=18)
+        turn = m.cache.Turn({}, (1,)*3132+(2,)*56)
+        cache = dict(slot=0, source="inplace", reason="ok", hit=3072, lcp=3132,
+                     committed=3506, hwm=3511, ds_start=0, ds_end=3506)
+        row = dict(slot=0, cached=3072, cache=cache, prefill_rows=[116], prefill_cut=0)
+        m.cache.verify(row, turn, prior, geo)
+        for change in (dict(ds_start=1025),dict(ds_end=3369),dict(hwm=11265)):
+            with self.assertRaises(ValueError):
+                m.cache.verify(dict(row,cache=cache|change),turn,prior,geo)
+        for key in ("branch_tiles","exact","partial_tiles","append_tiles","tiled","short_tiles","df2_window"):
+            with self.assertRaises(ValueError):
+                m.cache.verify(row,turn,prior,replace(geo,**{key:False}))
+
+    def test_fine_edit_negative_control(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder)/"f"
+            self.assertEqual(self.trace(path, flags=("--fine-edit",)), 0)
+            plan, rows, _ = m.read(path)
+            self.assertTrue(plan["fine_edit"])
+            self.assertTrue(all(row["fine_edit_rows"] == 0 for row in rows))
+            data = list(map(json.loads, path.read_text().splitlines()))
+            data[3]["fine_edit_rows"] = 40
+            path.write_text("\n".join(map(json.dumps, data)))
+            with self.assertRaisesRegex(ValueError, "append dispatch"):
+                m.read(path)
 
     def test_probe_and_hash_only_comparison(self):
         with TemporaryDirectory() as d:

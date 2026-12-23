@@ -264,6 +264,18 @@ inline bool mg_short_final_resume(int base, int hit, int pos, int rows, int prom
            prompt - base >= kMgReuseMinRows + kMgReuseTile && prompt - base < kMgReuseChunk;
 }
 
+// Only shorten a published partial final call at the same positive base.
+// The capped key match cannot enter generated tokens because end < previous.
+// Preserve whole adaptive panels and enough rows for the short-final scope.
+inline constexpr int mg_branch_tile_hit(int base, int previous, int end, int matched, int capacity) {
+    if (base < kMgReuseChunk || base % kMgReuseChunk || end <= base || end >= previous ||
+        previous > capacity || previous - base >= kMgReuseChunk ||
+        end - base < kMgReuseMinRows + kMgReuseTile || matched <= base || matched >= end)
+        return 0;
+    const int hit = std::min(matched, end - kMgReuseMinPartialRows) / kMgReuseTile * kMgReuseTile;
+    return hit > base && end - hit < kMgReuseMinRows ? hit : 0;
+}
+
 inline bool mg_tiled_complete_step(int base, int hit, int pos, int rows, int prompt,
                                    MgTiledOptions options = {}) {
     if (base < 0 || base % kMgReuseChunk || pos < base || pos >= prompt ||

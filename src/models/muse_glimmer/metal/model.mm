@@ -7316,6 +7316,31 @@ MuseGlimmerModel::fine_tiled_append_scope(int base, int previous, int pos, int r
     return ShortTiledPrefillScope(this);
 }
 
+bool MuseGlimmerModel::supports_branch_tiles() const {
+    // Use the same dynamic INT4, fixed geometry and chained K7 checks without
+    // enabling fine edits. Both physical rings must have their full slack.
+    const auto& p = *impl_;
+    return supports_fine_tiled_edit() && p.resident_bf16_effective == MgResidentBf16Mode::Off &&
+           !p.resident_bf16_active && !p.resident_bf16_bytes && !p.load_dequant_calls &&
+           inplace_prefix_max_truncate() == MuseGlimmerConfig::kDefaultSwaSlack &&
+           cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens) == p.df2_kv_cap;
+}
+
+int MuseGlimmerModel::branch_tile_hit(int base, int previous, int end, int matched) const {
+    const int hit = mg_branch_tile_hit(base, previous, end, matched, max_seq_len);
+    if (!hit) return 0;
+    // Check both original cold plans before accepting any truncation.
+    const auto& p = *impl_;
+    for (const auto& l : p.layers) {
+        for (int count : {previous - base, end - base}) {
+            const auto plan = p.make_attn_plan(l, cfg, count, base, cfg.num_attention_heads,
+                                               cfg.num_key_value_heads, cfg.head_dim, p.gqa_attn_mode);
+            if (!mg_tiled_attention(plan)) return 0;
+        }
+    }
+    return hit;
+}
+
 bool MuseGlimmerModel::supports_fine_tiled_edit() const {
     const auto& p = *impl_;
     return max_seq_len >= 2 * kMgReuseChunk && draft_k == 7 && df2.loaded && p.df2_loaded &&

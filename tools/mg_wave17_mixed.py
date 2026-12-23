@@ -11,7 +11,8 @@ The append experiments accept --direct32-append, --direct64-append and
 --first-append {128,32}. A requested mode can have zero eligible calls.
 Use --fixture-size 48 --plan to preview shorter inputs with the same edit tickets.
 --plan uses canonical replies and only the tokenizer. Measurements carry actual visible
-answers and check the final request again on an empty server. Answers are never run.
+answers and check the final request again on an empty server. --branch-tiles also
+checks the shortened request on its own empty server. Answers are never run.
 Token-sequence, formatting and stop checks are distinct from reuse and digest parity.
 Exit 1 indicates answer failures. Exit 2 indicates invalid evidence or a mismatch.
 """
@@ -284,6 +285,9 @@ def expected(kind, old, n, lcp, geo):
         check(0 < old == lcp < n, "append_shape")
         return geo.append_hit(old, n)
     check(kind == "branch" and 0 < lcp < n < old, "rewind_shape")
+    shortened = geo.branch_hit(old, n, lcp)
+    if shortened is not None:
+        return shortened
     base = lcp // geo.aligned_chunk * geo.aligned_chunk
     # The diverging chunk must have the same end and last/nonfinal role in both calls.
     if n <= base + geo.aligned_chunk:
@@ -335,8 +339,12 @@ def record(row):
     keys = ("req", "prompt_count", "prompt_sha256", "lcp", "cached", "recomputed", "prefill_rows",
             "short_tile_rows", "id_range_valid", "ids_sha256", "verification", "visible_ms",
             "elapsed_ms", "ttft_ms", "total_ms", *OUTPUT, *SCORES)
-    keys += tuple(k for k in ("direct_append_panel", "first_append_alignment") if k in row)
-    return dict(logits_sha256=row["logits"]["sha256"], **{k: row[k] for k in keys})
+    keys += tuple(k for k in ("direct_append_panel", "first_append_alignment", "fine_edit_rows") if k in row)
+    result = dict(logits_sha256=row["logits"]["sha256"], **{k: row[k] for k in keys})
+    if "branch_tile_rows" in row:
+        result["branch_tile_rows"] = row["branch_tile_rows"]
+        result["branch_cache"] = {k: row["cache"][k] for k in ("committed", "hwm", "ds_start", "ds_end")}
+    return result
 
 
 def probe(args, encode, emit, vocab, geo):
@@ -352,13 +360,16 @@ def probe(args, encode, emit, vocab, geo):
         return 0
 
     rows, values, repeat = [], None, None
+    branch, extra = None, {}
 
     def visit(turn, ticket, meta):
-        nonlocal values, repeat
+        nonlocal values, repeat, branch
         row, current, text = send(turn, None)
         score(row, ticket, text)
         if meta["kind"] == "repeat":
             repeat = cache.compare_outputs(rows[-1], row, values, current)
+        if geo.branch_tiles and meta["kind"] == "branch":
+            branch = turn, ticket, row, current
         row.update(meta)
         rows.append(row)
         values = current
@@ -369,16 +380,24 @@ def probe(args, encode, emit, vocab, geo):
         server.check_idle()
         with long.measured(args, emit, vocab, geo, growing=True) as send:
             final = walk(args, encode, visit, geo)
+        if geo.branch_tiles:
+            turn, ticket, warm, previous = branch
+            with long.measured(args, emit, vocab, geo, label="branch_server") as replay:
+                ref, current, text = replay(turn, None)
+                score(ref, ticket, text)
+                emit(phase="branch_reference", request_sha256=digest(turn.body), **record(ref))
+                extra["branch_fresh"] = cache.compare(warm, ref, previous, current)
         with long.measured(args, emit, vocab, geo, label="reference_server") as replay:
             cold, fresh_values, text = replay(final, None)
             score(cold, TICKETS[-1], text)
             emit(phase="reference", request_sha256=digest(final.body), **record(cold))
     fresh = cache.compare(rows[-1], cold, values, fresh_values)
-    reuse = (all(r["cached"] == r["expected_hit"] for r in rows) and
-             all(c[k] is True for c in (repeat, fresh) for k in MATCH))
+    reuse = ((not geo.branch_tiles or any(r["branch_tile_rows"] for r in rows)) and
+             all(r["cached"] == r["expected_hit"] for r in rows) and
+             all(c[k] is True for c in (repeat, fresh, *extra.values()) for k in MATCH))
     answers = all(r["answer_ok"] for r in rows) and cold["answer_ok"]
     emit(phase="summary", counts={k: sum(r[k] for r in rows) for k in SCORES},
-         repeat=repeat, fresh=fresh, answers_ok=answers, reuse_ok=reuse)
+         repeat=repeat, fresh=fresh, answers_ok=answers, reuse_ok=reuse, **extra)
     return int(not answers) if reuse else 2
 
 
@@ -391,6 +410,8 @@ def run(args, emit):
          target_config_sha256=server.sha(args.model / "config.json"),
          tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
          draft_config_sha256=server.sha(args.dflash2 / "config.json") if args.dflash2 else None,
+         **({"branch_tiles": True} if geo.branch_tiles else {}),
+         **({"fine_edit": True} if geo.fine_edit else {}),
          **{k: getattr(args, k) for k in ("inplace_reuse", "layers_per_command", "short_tiles", "append_tiles",
                                         "partial_tiles", "resident_tiles", "resident_bf16", "prepack",
                                         "fine_append", "direct32_append", "direct64_append",
@@ -412,7 +433,7 @@ def geometry(plan):
     tiled = plan["inplace_reuse"] == "exact+tiled"
     direct = ("direct32_append", "direct64_append")
     flags = {k: plan[k] for k in ("short_tiles", "partial_tiles", "append_tiles")}
-    flags.update({k: plan[k] for k in ("fine_append", *direct) if k in plan})
+    flags.update({k: plan[k] for k in ("fine_append", "fine_edit", *direct) if k in plan})
     first = plan.get("first_append", 0)
     check(all(type(v) is bool for v in flags.values()) and
           type(first) is int and first in (0, 32, 128) and
@@ -424,10 +445,21 @@ def geometry(plan):
         check(tiled and plan["partial_tiles"] and plan["append_tiles"] and plan["k"] in (None, 7)
               and plan.get("layers_per_command") == 0 and plan.get("resident_tiles") is False
               and plan.get("resident_bf16") == plan.get("prepack") == "off", "invalid append configuration")
+    if flags.get("fine_edit"):
+        check(tiled and plan["partial_tiles"] and plan["append_tiles"] and plan["k"] == 7 and
+              plan.get("layers_per_command") == 0 and plan.get("resident_tiles") is False and
+              plan.get("resident_bf16") == plan.get("prepack") == "off", "invalid fine edit configuration")
     if "first_append" in plan:
         flags["first_append"] = first
-    return cache.Geometry(2048, 2048+cache.SLACK, aligned_chunk=plan["chunk"], exact=True,
-                          tiled=tiled, **flags)
+    branch = plan.get("branch_tiles", False)
+    check(type(branch) is bool and (not branch or (
+        plan["k"] == 7 and plan["context"] > 10240 and tiled and plan["append_tiles"] and plan["partial_tiles"]
+        and plan["resident_bf16"] == plan["prepack"] == "off" and not plan["layers_per_command"]
+        and not any(plan.get(k) for k in ("resident_tiles", "first_append", "fine_append", "fine_edit",
+                                          "direct32_append", "direct64_append", "nvfp4_tiles")))),
+          "incompatible branch settings")
+    return cache.Geometry(2048, 2048+cache.SLACK, 2048 if plan["k"] else 0, 10240 if plan["k"] else 0,
+                          aligned_chunk=plan["chunk"], exact=True, tiled=tiled, branch_tiles=branch, **flags)
 
 
 def check_dispatch(row, old, append, geo):
@@ -442,13 +474,14 @@ def check_dispatch(row, old, append, geo):
     check(wave.integer(row["short_tile_rows"]) and row["short_tile_rows"] == short, "short dispatch")
 
     wanted = expected_dispatch(old, n, append, geo)
-    for key in ("direct_append_panel", "first_append_alignment"):
+    for key in ("direct_append_panel", "first_append_alignment", "fine_edit_rows"):
         check((key in row) == (key in wanted) and
               (key not in wanted or (wave.integer(row[key]) and row[key] == wanted[key])), "append dispatch")
 
 
 def expected_dispatch(old, n, append, geo):
-    out = {}
+    # The fixture has no same-length edits. This is a negative control.
+    out = {"fine_edit_rows": 0} if geo.fine_edit else {}
     d32, d64 = getattr(geo, "direct32_append", False), getattr(geo, "direct64_append", False)
     if d32 or d64:
         direct = cache.direct_append_plan(old, n, d32, d64) if append else None
@@ -462,10 +495,13 @@ def expected_dispatch(old, n, append, geo):
 
 def read(path):
     data = list(wave.records([path]))
-    phases = ["plan", "server"] + ["edit"]*len(TICKETS) + ["reference_server", "reference", "summary"]
+    phases = ["plan", "server"] + ["edit"]*len(TICKETS)
+    if data and data[0].get("branch_tiles"):
+        phases += ["branch_server", "branch_reference"]
+    phases += ["reference_server", "reference", "summary"]
     check([r["phase"] for r in data] == phases, "incomplete trace")
     plan, summary = data[0], data[-1]
-    rows = data[2:-3] + [data[-2]]
+    rows = data[2:2+len(TICKETS)] + [data[-2]]
 
     def sha(value):
         return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
@@ -486,9 +522,13 @@ def read(path):
     check(sha(data[1]["binary_sha256"]) and data[1]["binary_sha256"] == data[-3]["binary_sha256"] and
           data[1]["configured_k"] == data[-3]["configured_k"] == (plan["k"] or 0), "different replay server")
     geo = geometry(plan)
+    branch = geo.branch_tiles
+    if branch:
+        check(data[-5] == dict(data[1], phase="branch_server"), "different branch server")
+        rows.append(data[-4])
     old = 0
     for i, r in enumerate(rows):
-        cold = i == len(TICKETS)
+        cold = i >= len(TICKETS)
         n, lcp, hit = r["prompt_count"], r["lcp"], r["cached"]
         check(all(wave.integer(r[k]) for k in ("prompt_count", "lcp", "cached", "recomputed", "generated")) and
               0 <= hit <= lcp <= n and isinstance(r["prefill_rows"], list) and
@@ -509,14 +549,42 @@ def read(path):
         else:
             check(lcp == hit == 0, "nonempty fresh reference")
         check_dispatch(r, old, not cold and action(i) == "append", geo)
-        if cold or action(i) == "repeat":
+        if branch:
+            c = r["branch_cache"]
+            is_branch = not cold and action(i) == "branch"
+            check(wave.integer(r["branch_tile_rows"]) and r["branch_tile_rows"] == (n-hit if is_branch else 0),
+                  "missing branch evidence")
+            if not cold and i:
+                minimum = old + rows[i-1]["generated"] - 1
+                prior = rows[i-1]["branch_cache"]
+                check(all(wave.integer(c[k]) for k in ("committed", "hwm", "ds_start", "ds_end")) and
+                      minimum <= c["committed"] <= minimum+1 and c["committed"] <= c["hwm"] <= plan["context"]
+                      and c["hwm"] >= prior["hwm"] and c["hwm"]-hit <= cache.SLACK and
+                      hit <= c["ds_end"] <= c["committed"] and
+                      max(0, prior["ds_start"], c["ds_end"]-geo.df2_ring) <= c["ds_start"] <= max(0,hit-2048),
+                      "invalid branch history")
+            else:
+                check(c == dict(committed=0,hwm=0,ds_start=-1,ds_end=0), "dirty reference")
+            if is_branch:
+                check(hit == geo.branch_hit(old, n, lcp) and c["ds_end"] >= old and
+                      r["prefill_rows"] == [n-hit] and r["short_tile_rows"] == n-hit, "invalid branch evidence")
+        else:
+            check("branch_cache" not in r and "branch_tile_rows" not in r, "unexpected branch evidence")
+        if i > len(TICKETS):
+            warm = next(row for row in rows[:len(TICKETS)] if row["kind"] == "branch")
+            same = summary["branch_fresh"]
+            check(all(same[k] is True for k in MATCH) and all(compare_outputs(warm, r).values()) and
+                  same["max_abs"] == same["relative_l2"] == 0 and
+                  r["prefill_rows"] == [min(2048, n-pos) for pos in range(0, n, 2048)] and
+                  all(warm[k] == r[k] for k in SCORES), "branch cold mismatch")
+        elif cold or action(i) == "repeat":
             same = summary["fresh" if cold else "repeat"]
             check(all(same[k] is True for k in MATCH) and all(compare_outputs(rows[i-1], r).values()),
                   "replay mismatch")
         old = n
     check(summary["reuse_ok"] is True and summary["answers_ok"] is all(r["answer_ok"] for r in rows)
-          and summary["counts"] == {k: sum(r[k] for r in rows[:-1]) for k in SCORES}, "invalid summary")
-    return plan, rows, summary["answers_ok"]
+          and summary["counts"] == {k: sum(r[k] for r in rows[:len(TICKETS)]) for k in SCORES}, "invalid summary")
+    return plan, rows[:len(TICKETS)+1], summary["answers_ok"]
 
 
 def compare(paths, emit):
@@ -542,10 +610,12 @@ def options(argv):
     p.add_argument("--compare", type=Path, nargs=2, metavar=("LEFT", "RIGHT"))
     p.add_argument("--fixture-size", type=int, metavar="N",
                    help="keep the first N historical CSV rows (1..96, default 96)")
+    p.add_argument("--branch-tiles", action="store_true",
+                   help="verify short INT4 branch reuse with K7, full rings and --resident-control")
     p.add_argument("--out", type=Path, required=True)
     args, rest = p.parse_known_args(argv)
     if args.compare:
-        if rest or args.fixture_size is not None:
+        if rest or args.branch_tiles or args.fixture_size is not None:
             p.error("offline comparison accepts only --compare and --out")
         return args
     if any(v.split("=")[0] in ("--steps", "--lines", "--seed", "--grow-to") for v in rest):
@@ -553,9 +623,16 @@ def options(argv):
     size = FIXTURE_SIZE if args.fixture_size is None else args.fixture_size
     if not 1 <= size <= FIXTURE_SIZE:
         p.error("use 1..96 historical rows")
-    opts = long.options(["--tokens", "512", "--max-seq-len", "8192", "--out", str(args.out), *rest], edits=True)
-    opts.fixture_size = size
-    return opts
+    run = long.options(["--tokens", "512", "--max-seq-len", "8192", "--out", str(args.out), *rest], edits=True)
+    run.fixture_size = size
+    run.branch_tiles = args.branch_tiles
+    if run.branch_tiles and (not run.dflash2 or run.draft_k != 7 or run.max_seq_len <= 10240 or
+                             not run.partial_tiles or not run.append_tiles or not run.resident_control or
+                             run.fine_edit or run.fine_append or run.first_append or
+                             run.direct32_append or run.direct64_append):
+        p.error("--branch-tiles needs K7, --max-seq-len >10240, --short-tiles --append-tiles "
+                "--partial-tiles --resident-control and no fine, direct or first modes")
+    return run
 
 
 def main(argv=None):

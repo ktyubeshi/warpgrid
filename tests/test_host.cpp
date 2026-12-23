@@ -17399,6 +17399,43 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(large.back() - large[6] >= 2048);
     });
 
+    run_test("muse_glimmer_branch_tiles", []() {
+        using namespace ink;
+        static_assert(mg_branch_tile_hit(2048,3370,3188,3132,16384) == 3072);
+        static_assert(mg_branch_tile_hit(2048,3370,3188,3187,16384) == 3072); // pure truncation
+        static_assert(mg_branch_tile_hit(2048,3370,3088,3072,16384) == 2944); // skip a 16-row tail
+        static_assert(mg_branch_tile_hit(2048,2562,2561,2560,16384) == 2432);
+        for (int base : {2048,10240,131072}) {
+            for (int tail = 17; tail <= 385; ++tail) {
+                const int pos=base+1024, end=pos+tail;
+                const int hit=mg_branch_tile_hit(base,end+1,end,pos,base+2048);
+                EXPECT_EQ(hit,tail==385 ? 0 : pos);
+                if (hit) EXPECT_TRUE(mg_short_final_resume(base,hit,hit,tail,end));
+            }
+        }
+        for (auto [b,p,n,l] : std::vector<std::array<int,4>>{
+                {0,1322,1140,1084},{2049,3370,3188,3132},{2048,0,3188,3132},
+                {2048,3370,3188,2048},{2048,3370,3188,3188},{2048,4096,3188,3132},
+                {2048,3370,3370,3132},{2048,3188,3370,3132},{2048,4100,3188,3132},
+                {2048,3370,2560,2559},{2048,3500,3457,3072},{4096,5200,3188,3132},
+                {14336,16385,15900,15800},{INT32_MIN,INT32_MAX,0,-1}})
+            EXPECT_EQ(mg_branch_tile_hit(b,p,n,l,16384),0);
+        // Legacy shortened requests still fall back to the original chunk.
+        EXPECT_EQ(mg_tiled_prefill_hit(3132,2048,3370,3188,{true,true,true}),2048);
+        auto fallback = [](int high, int start, int written, int min_swa=0) {
+            return mg_checked_prefill_hit(3072,true,[&](int h) {
+                return can_resume_sliding_kv_in_place(h,high,8192,min_swa,2048) &&
+                       can_resume_dspark_in_place(start,written,h,3188,2048,10240);
+            });
+        };
+        EXPECT_EQ(fallback(11264,0,3506),3072);
+        EXPECT_EQ(fallback(11265,0,3506),0);
+        EXPECT_EQ(fallback(3511,1025,3506),0);
+        EXPECT_EQ(fallback(3511,0,3071),2048);
+        EXPECT_EQ(fallback(3511,-1,3506),0);
+        EXPECT_EQ(fallback(3511,0,3506,1025),0);
+    });
+
     run_test("muse_glimmer_fine_edit", []() {
         using namespace ink;
         const MgTiledOptions old{.short_tiles=true, .append_tiles=true, .partial_tiles=true, .fine_append=true};
@@ -17766,7 +17803,8 @@ int main(int argc, char** argv) {
 #if defined(WARPGRID_METAL) && !defined(_WIN32)
     static const auto check_replay_worker = [](const char* mode, bool tiles,
                                                bool request_short = false, bool short_supported = false,
-                                               bool request_append = false, bool request_partial = false) {
+                                               bool request_append = false, bool request_partial = false,
+                                               bool branch = false) {
         struct ReplayModel : cov::ScriptedModel {
             bool spec_ngram = false;
             bool tile_support = false;
@@ -17775,6 +17813,11 @@ int main(int argc, char** argv) {
             std::atomic<int> entered{0}, projected{0}, committed{0};
             bool supports_short_tiled_prefill_reuse() const { return short_support; }
             bool supports_short_final_tiled_prefill_reuse() const { return short_support; }
+            bool prefers_fixed_spec_k() const { return draft_k == 7; }
+            bool supports_branch_tiles() const { return short_support && draft_k == 7; }
+            int branch_tile_hit(int base, int previous, int end, int match) const {
+                return ink::mg_branch_tile_hit(base,previous,end,match,max_seq_len);
+            }
             struct Guard {
                 ReplayModel* owner = nullptr;
                 ~Guard() { if (owner) owner->in_scope = false; }
@@ -17851,8 +17894,12 @@ int main(int argc, char** argv) {
         m->max_seq_len = 32768;
         m->num_kv_blocks = m->max_seq_len / ink::kKvBlockSize;
         m->max_batch_tokens = 2048;
-        m->draft_k = 4;
+        m->draft_k = branch ? 7 : 4;
         m->dflash2_dir = "scripted";
+        const char* branch_key = "WARPGRID_MG_BRANCH_TILES";
+        const char* old_branch = std::getenv(branch_key);
+        const std::string saved_branch = old_branch ? old_branch : "";
+        ::setenv(branch_key, branch ? "1" : "0", 1);
         const char* key = "WARPGRID_MG_INPLACE_REUSE";
         const char* previous = std::getenv(key);
         const bool had_value = previous != nullptr;
@@ -17882,6 +17929,8 @@ int main(int argc, char** argv) {
         const std::string greedy = R"("max_tokens":1,"temperature":0)";
         // The worker reads the policy once, before processing its first request.
         auto calibrate = request(cov::chat_body("a", greedy));
+        if (old_branch) ::setenv(branch_key, saved_branch.c_str(), 1);
+        else ::unsetenv(branch_key);
         if (had_partial) ::setenv(partial_key, saved_partial.c_str(), 1);
         else ::unsetenv(partial_key);
         if (had_append) ::setenv(append_key, saved_append.c_str(), 1);
@@ -17983,6 +18032,26 @@ int main(int argc, char** argv) {
             run(body, header);
         }
 
+        if (request_partial && short_active) {
+            const std::string old(3370-overhead,'b');
+            std::string next(3188-overhead,'b');
+            next.back()='c';
+            const auto shorter = cov::chat_body(next,greedy);
+            const std::string sample = R"("temperature":0.75,"top_k":1,"max_tokens":1)";
+            run(cov::chat_body(old,greedy),2048);
+            const int before = m->entered;
+            run(shorter,branch ? 3072 : 2048);
+            run(shorter,3188);
+            run(cov::chat_body(old,sample),2048);
+            run(shorter,2048); // a sampled predecessor cannot seed a branch
+            run(cov::chat_body(old,greedy),2048);
+            run(cov::chat_body(next,sample),2048);
+            EXPECT_EQ(m->entered.load(),before + int(branch));
+            EXPECT_EQ(m->committed.load(),m->entered.load());
+            EXPECT_EQ(m->projected.load(),m->entered.load());
+            run(body,2048);
+        }
+
         // A replay has no forward call to drain a deferred assistant write.
         m->fail_flush = true;
         const auto failed = request(body);
@@ -18003,6 +18072,9 @@ int main(int argc, char** argv) {
         check_replay_worker("exact+tiled", true, false, true, true);
         check_replay_worker("exact+tiled", true, true, true, true);
         check_replay_worker("exact+tiled", true, true, false, true);
+    });
+    run_test("muse_glimmer_metal_greedy_replay_worker_branch", []() {
+        check_replay_worker("exact+tiled", true, true, true, true, true, true);
     });
     run_test("muse_glimmer_metal_greedy_replay_worker_partial", []() {
         check_replay_worker("exact+tiled", true, true, true, true, true);

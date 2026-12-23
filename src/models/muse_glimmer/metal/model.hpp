@@ -216,6 +216,8 @@ public:
     bool supports_short_final_tiled_prefill_reuse() const;
     [[nodiscard]] ShortTiledPrefillScope short_final_tiled_prefill_scope(
         int base, int pos, int rows, int slot, int prompt_end);
+    bool supports_branch_tiles() const;
+    int branch_tile_hit(int base, int previous, int end, int matched) const;
     bool supports_fine_tiled_edit() const;
     [[nodiscard]] ShortTiledPrefillScope fine_tiled_edit_scope(
         int base, int previous, int lcp, int pos, int rows, int slot, int prompt_end);

@@ -195,6 +195,7 @@ class OpenAIServer : public HttpServerBase {
         int cached_tokens = 0;
         int append_from = 0;  // Completed prompt at append or edit admission.
         int edit_lcp = 0;     // Proven first mismatch for a checked fine edit only.
+        int branch_lcp = 0;   // Capped match for a shorter final call only.
         int32_t hit_snap_id = -1;
         bool in_place_hit = false;
         int matched_prefix = 0;
@@ -363,6 +364,7 @@ class OpenAIServer : public HttpServerBase {
         constexpr bool direct32_append = false, direct64_append = false, fine_edit = false;
         constexpr int first_append = 0;
 #endif
+        bool branch_tiles = false;  // Resolved with the effective speculation policy below.
         const bool direct_append = direct32_append || direct64_append;
         const MgTiledOptions tile_options{short_tiles, append_tiles, partial_tiles, fine_append,
                                           direct32_append, direct64_append, first_append};
@@ -414,8 +416,10 @@ class OpenAIServer : public HttpServerBase {
             return tiled_prefill && text
                 ? mg_tiled_prefill_hit(raw, aligned, slot_prompt_end[sid], plen, tile_options) : aligned;
         };
-        auto inplace_hit_for = [&](int sid, const RequestState& r, int* edit_lcp = nullptr) {
+        auto inplace_hit_for = [&](int sid, const RequestState& r, int* edit_lcp = nullptr,
+                                   int* branch_lcp = nullptr) {
             if (edit_lcp) *edit_lcp = 0;
+            if (branch_lcp) *branch_lcp = 0;
             const auto& keys = r.cache_keys;
             auto retained = [&](int pos) {
                 return can_resume_sliding_kv_in_place(pos, slot_inplace_hwm[sid], inplace_max_trunc,
@@ -437,6 +441,24 @@ class OpenAIServer : public HttpServerBase {
                 if (edit && retained(edit)) {
                     if (edit_lcp) *edit_lcp = raw;
                     return edit;
+                }
+            }
+            if constexpr (requires { model_.branch_tile_hit(0, 0, 0, 0); }) {
+                if (branch_tiles && sid == 0 && MgGreedyReplay::eligible(r) &&
+                    greedy_replay[sid].prompt_end == slot_prompt_end[sid] &&
+                    inplace_df2 > 0 && sid < model_.max_dspark_slots() && slot_dspark_valid[sid] &&
+                    slot_dspark_written[sid] >= slot_prompt_end[sid] &&
+                    slot_dspark_written[sid] <= (int)slot_inplace_toks[sid].size() &&
+                    (int)slot_inplace_toks[sid].size() <= slot_inplace_hwm[sid] &&
+                    slot_inplace_hwm[sid] <= model_.max_seq_len &&
+                    slot_dspark_start[sid] >= std::max(0, slot_dspark_written[sid] - df2_cap)) {
+                    const int proposed = model_.branch_tile_hit(slot_chunk_end[sid], slot_prompt_end[sid],
+                                                                (int)keys.size(), raw);
+                    if (proposed) {
+                        const int hit = mg_checked_prefill_hit(proposed, true, retained);
+                        if (branch_lcp && hit == proposed) *branch_lcp = raw;
+                        return hit;
+                    }
                 }
             }
             const int hit = partition_hit(sid, raw, (int)keys.size(), r.images.empty());
@@ -732,6 +754,18 @@ class OpenAIServer : public HttpServerBase {
                         w8_route_s.max_w(), model_.draft_k, d.int4_three_row.c_str(), d.quant_format.c_str());
             }
         }
+        const char* branch_mode = is_mg ? std::getenv("WARPGRID_MG_BRANCH_TILES") : nullptr;
+        if (branch_mode && !std::strcmp(branch_mode, "1")) {
+            if constexpr (requires(ModelT& m) { m.supports_branch_tiles(); m.branch_tile_hit(0, 0, 0, 0); })
+                branch_tiles = replay_enabled && partial_tiles && append_tiles && mg_fixed_k &&
+                               w8_route_s.mode() == MgW8RouteMode::Off &&
+                               !fine_append && !direct_append && !first_append && !fine_edit &&
+                               model_.supports_branch_tiles();
+#ifdef WARPGRID_MG_SERVER_PARITY
+            if (cache_probe.cut) branch_tiles = false;
+#endif
+            fprintf(stderr, "[mg-startup] branch_tiles=%d requested=1\n", int(branch_tiles));
+        }
         (void)eff_mg_spec_policy;
 #else
         constexpr bool mg_observed = false;
@@ -825,7 +859,7 @@ class OpenAIServer : public HttpServerBase {
                     pending_.erase(pending_.begin() + (ptrdiff_t)best_idx);
                     if (use_inplace_cache) {
                         int hwm = std::max(slot_inplace_hwm[best_slot], (int)slot_inplace_toks[best_slot].size());
-                        const int inplace_hit = inplace_hit_for(best_slot, *req, &req->edit_lcp);
+                        const int inplace_hit = inplace_hit_for(best_slot, *req, &req->edit_lcp, &req->branch_lcp);
 #ifdef WARPGRID_MG_SERVER_PARITY
                         if (mg_metal) {
                             const auto& old = slot_inplace_toks[best_slot];
@@ -851,8 +885,12 @@ class OpenAIServer : public HttpServerBase {
                         // Replays preserve both original boundaries. An append
                         // can promote only the prefix certified at admission.
                         const bool replay = replay_enabled && inplace_hit && inplace_hit == (int)req_cview.size();
-                        req->append_from = (fine_append || direct_append || first_append || req->edit_lcp) && !replay
+                        req->append_from = (fine_append || direct_append || first_append ||
+                                            req->edit_lcp || req->branch_lcp) && !replay
                             ? slot_prompt_end[best_slot] : 0;
+                        if constexpr (requires { model_.flush_pending_dspark_commit(); }) {
+                            if (req->branch_lcp) model_.flush_pending_dspark_commit();
+                        }
                         if (align_prefill && !replay) {
                             slot_chunk_end[best_slot] = tiled_prefill
                                 ? inplace_hit - inplace_hit % kMgReuseChunk : inplace_hit;
@@ -1318,6 +1356,19 @@ class OpenAIServer : public HttpServerBase {
                 bool encoder_only = splan.encoder_only;
                 bool last = (p + n == plen);
                 const bool replay = replay_enabled && r->in_place_hit && r->cached_tokens == plen;
+                if (r->branch_lcp) {
+                    const int base = slot_chunk_end[r->slot_id];
+                    if (!branch_tiles || !last || replay || encoder_only || !r->in_place_hit ||
+                        !r->can_commit_ds || r->slot_id != 0 || !MgGreedyReplay::eligible(*r) ||
+                        mg_branch_tile_hit(base, r->append_from, plen, r->branch_lcp, model_.max_seq_len) != p ||
+                        !mg_short_final_resume(base, r->cached_tokens, p, n, plen))
+                        throw std::runtime_error("invalid branch tile partition");
+#ifdef WARPGRID_MG_SERVER_PARITY
+                    if (cache_probe.trace)
+                        fprintf(stderr, "[mg-branch-tile] base=%d previous=%d matched=%d pos=%d rows=%d\n",
+                                base, r->append_from, r->branch_lcp, p, n);
+#endif
+                }
                 const bool edit_step = fine_edit && r->edit_lcp && last && !replay && !encoder_only &&
                     r->in_place_hit && r->can_commit_ds && r->slot_id == 0 && MgGreedyReplay::eligible(*r) &&
                     mg_fine_edit_resume(slot_chunk_end[r->slot_id], r->append_from, r->edit_lcp,
@@ -1503,6 +1554,8 @@ class OpenAIServer : public HttpServerBase {
                         r->dspark_ready = slot_dspark_valid[r->slot_id];
                     }
                 }
+                if (r->branch_lcp && (committed_rows != n || !r->dspark_ready))
+                    throw std::runtime_error("incomplete branch DF2 commit");
                 if (aligned_snapshots && !last &&
                     (encoder_only || !mg_snapshot_call_matches(r->cache_keys, p, n, committed_rows)))
                     r->cache_keys.clear(); // suppress all subsequent publication on a dispatch mismatch

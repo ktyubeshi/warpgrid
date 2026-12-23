@@ -459,7 +459,7 @@ void check_short_tiled_prefill() {
         CHECK(p->qkvg_mpp32_calls+p->qkvg_mpp64_calls==52);
         if (rows<=256) CHECK(p->attn_gqa_splitkv_calls==52);
     };
-    for (int rows:{17,32,33,57,64,65,127,128,129,144,152,160,161,192,193,255,256,257,288,289,320,321,383,384}) {
+    for (int rows:{17,32,33,57,64,65,116,127,128,129,144,152,160,161,192,193,255,256,257,288,289,320,321,383,384}) {
         run_final(2048,1024,rows,false,true);
         run_final(2048,1024,rows,true,true);
     }
@@ -474,10 +474,18 @@ void check_short_tiled_prefill() {
         p->p_bf16_gemm128_sg8=p->p_bf16_qkvg128_sg8=p->p_bf16_swiglu_ep128_sg8=s;
         p->p_bf16_gemm64_sg8=p->p_bf16_qkvg64_sg8=p->p_bf16_swiglu_ep64_sg8=watch;
         CHECK(model.supports_fine_tiled_edit());
+        const int saved_trunc=model.inplace_max_trunc_;
+        model.inplace_max_trunc_=8192;
+        CHECK(model.supports_branch_tiles());
+        CHECK(model.branch_tile_hit(2048,3370,3188,3132)==3072);
+        CHECK(model.branch_tile_hit(2048,4096,3188,3132)==0);
+        model.inplace_max_trunc_=8191;
+        CHECK(!model.supports_branch_tiles());
+        model.inplace_max_trunc_=8192;
         auto fail=[&](auto& field,auto bad) {
             auto saved=field;
             field=bad;
-            CHECK(!model.supports_fine_tiled_edit());
+            CHECK(!model.supports_fine_tiled_edit() && !model.supports_branch_tiles());
             reject([&]{ (void)model.fine_tiled_edit_scope(2048,4096,4073,4056,40,0,4096); });
             field=saved;
         };
@@ -539,6 +547,7 @@ void check_short_tiled_prefill() {
         CHECK(failed && !p->short_tile.rows && !p->short_tile.fine_edit && !model.has_pending_dspark_commit());
         set_fault(cmd,Fault::None);
         cmd.watchSingleY=false;
+        model.inplace_max_trunc_=saved_trunc;
         model.df2=old_df2;
         p->df2_kv_cap=cap;
     }
