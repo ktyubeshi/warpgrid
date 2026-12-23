@@ -399,6 +399,8 @@ def audit_trial(cfg, run, args, trial, group, dump, warmup):
         source[route] += 1
         prefix.update(packed(gen[offset:offset+n]))
         offset += n
+    # The serial rounds lie inside decode. Allow for JSON rounding.
+    require(math.fsum(r["wall_ms"] for r in stats) <= decode * 1.00002, "round clocks exceed decode")
     require(not trace_map, "unrequested or orphan tree trace")
     if cfg["draft"]:
         require(offset + scalar == len(gen) and (not scalar or offset == args.tokens-1), "unexplained output")

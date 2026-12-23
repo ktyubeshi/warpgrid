@@ -376,6 +376,7 @@ class TreeBench(unittest.TestCase):
             lambda f,t,d,r,g: r[-1].update(tree_reason="ok"), lambda f,t,d,r,g: r[1].update(source="df2_chained"),
             lambda f,t,d,r,g: r[-1].update(stop_reason="none"), lambda f,t,d,r,g: f.update(int4_three_row="down"),
             lambda f,t,d,r,g: r[1].update(accepted_edges=True), lambda f,t,d,r,g: f.update(draft_k_requested=15),
+            lambda f,t,d,r,g: r[1].update(wall_ms=t["decode_ms"] + 1),
         ]
         for index, edit in enumerate(edits):
             def corrupt(mode, *args):
