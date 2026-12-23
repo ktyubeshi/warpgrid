@@ -1784,6 +1784,12 @@ static void test_clamp_max_tokens() {
 }
 
 static void test_sse_keepalive_and_disconnect() {
+    EXPECT_EQ(ink::mg_initial_keepalive_ms(5000, true, "1"), 250);
+    EXPECT_EQ(ink::mg_initial_keepalive_ms(200, true, "1"), 200);
+    EXPECT_EQ(ink::mg_initial_keepalive_ms(5000, false, "1"), 5000);
+    EXPECT_EQ(ink::mg_initial_keepalive_ms(5000, true, nullptr), 5000);
+    EXPECT_EQ(ink::mg_initial_keepalive_ms(5000, true, "0"), 5000);
+    EXPECT_EQ(ink::mg_initial_keepalive_ms(5000, true, "1x"), 5000);
     std::string_view frame(ink::kSseKeepaliveFrame);
     EXPECT_TRUE(!frame.empty() && frame.front() == ':');
     EXPECT_TRUE(frame.size() >= 2 && frame.substr(frame.size() - 2) == "\n\n");

@@ -40,6 +40,13 @@ template <typename> struct member_fn_owner;
 template <typename C, typename R, typename... A>
 struct member_fn_owner<R (C::*)(A...)> { using type = C; };
 
+// While a streamed Muse prompt is queued or being evaluated, a failed
+// keepalive write lets the worker abandon the next prefill chunk. Never
+// infer a disconnect from a peer that only closed its write side.
+inline int mg_initial_keepalive_ms(int normal, bool stream, const char* opt) {
+    return stream && opt && std::strcmp(opt, "1") == 0 ? std::min(normal, 250) : normal;
+}
+
 inline bool can_resume_dspark_in_place(
     int slot_start, int slot_written, int cached_tokens, int plen, int df2_swa, int df2_cap) {
     if (cached_tokens == 0) return true;
@@ -2690,6 +2697,10 @@ class OpenAIServer : public HttpServerBase {
 
         const int ka_ms = keepalive_interval_ms_.load(std::memory_order_relaxed);
         SseDeltaEmitter sse{fd, served_name_, stream, ka_ms};
+#ifdef WARPGRID_METAL
+        if (tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer)
+            sse.keepalive_interval_ms = mg_initial_keepalive_ms(ka_ms, stream, std::getenv("WARPGRID_MG_PREFILL_KEEPALIVE"));
+#endif
         StopSequenceMatcher stop_matcher(std::move(stop_seqs));
         bool stop_triggered = false;
 
@@ -2797,7 +2808,7 @@ class OpenAIServer : public HttpServerBase {
             bool woke = false;
             {
                 std::unique_lock<std::mutex> lk(st->mu);
-                woke = st->cv.wait_for(lk, std::chrono::milliseconds(ka_ms),
+                woke = st->cv.wait_for(lk, std::chrono::milliseconds(sse.keepalive_interval_ms),
                                        [&]() { return !st->tokens.empty() || st->finished; });
                 if (woke) {
                     if (st->tokens.empty()) break;
@@ -2811,6 +2822,7 @@ class OpenAIServer : public HttpServerBase {
             }
             if (!got_first) {
                 got_first = true;
+                sse.keepalive_interval_ms = ka_ms;
                 ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - st->t_start).count();
             }
             ++completion_tokens;
