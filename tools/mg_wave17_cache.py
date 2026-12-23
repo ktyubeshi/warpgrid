@@ -268,7 +268,7 @@ def server(args, slots):
 
 
 @contextmanager
-def launch(args, slots, fd):
+def launch(args, slots, fd, *, snapshots=None):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
@@ -287,11 +287,14 @@ def launch(args, slots, fd):
         env["WARPGRID_MG_PROBE_PREFILL_CUT"] = str(args.probe_cut)
     if fd is not None:
         env["WARPGRID_MG_PROBE_LOGITS_FD"] = str(fd)
+    if snapshots is not None:
+        snapshots.configure(env)
     proc = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL,
                             pass_fds=() if fd is None else (fd,),
                             stdin=subprocess.DEVNULL, cwd=args.source_root)
     events = queue.Queue()
-    reader = threading.Thread(target=collect, args=(proc.stderr, events), daemon=True)
+    pipe = snapshots.capture(proc.stderr) if snapshots is not None else proc.stderr
+    reader = threading.Thread(target=collect, args=(pipe, events), daemon=True)
     reader.start()
     try:
         until = time.monotonic() + args.timeout
@@ -325,7 +328,7 @@ def launch(args, slots, fd):
         raise RuntimeError(f"abnormal exit ({proc.returncode}) or unused diagnostics")
 
 
-def request(session, args, turn, number, steps):
+def request(session, args, turn, number, steps, *, snapshot_parts=None):
     port, events = session[:2]
     reply = http(port, args.timeout, turn.body)
     diags = diagnostics(events, number, args.smoke)
@@ -363,7 +366,9 @@ def request(session, args, turn, number, steps):
             raise ValueError("nonfinite logits or invalid argmax")
         row.update(cache=cache, logits=logits, ids_sha256=ids["sha256"])
         tiled = getattr(args, "inplace_reuse", "") == "tiled"
-        if exact or tiled or getattr(args, "split_cold", False) or getattr(args, "numeric_logits", False):
+        if snapshot_parts is not None:
+            snapshot_parts.extend(diags["prefill"])
+        elif exact or tiled or getattr(args, "split_cold", False) or getattr(args, "numeric_logits", False):
             verify_prefill(row, diags["prefill"], args.max_chunk, getattr(args, "probe_cut", 0), tiled, exact)
         elif diags["prefill"]:
             raise ValueError("unexpected prefill trace")
@@ -521,7 +526,13 @@ def errors(candidate, reference):
 
 
 def compare(warm, cold, warm_values=None, cold_values=None):
-    if cold["cached"] or any(warm[k] != cold[k] for k in ("prompt_sha256", "prompt_count")):
+    if cold["cached"]:
+        raise ValueError("contaminated or different cold input")
+    return compare_outputs(warm, cold, warm_values, cold_values)
+
+
+def compare_outputs(warm, cold, warm_values=None, cold_values=None):
+    if any(warm[k] != cold[k] for k in ("prompt_sha256", "prompt_count")):
         raise ValueError("contaminated or different cold input")
     same = all(warm[k] == cold[k] for k in ("generated", "finish", "content_sha256", "reasoning_content_sha256"))
     result = dict(response_match=same, ids_match=None, logits_match=None, argmax_match=None)
