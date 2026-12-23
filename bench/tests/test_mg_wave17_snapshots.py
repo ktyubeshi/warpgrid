@@ -131,3 +131,17 @@ class TestSnapshots(unittest.TestCase):
         self.assertEqual(out["candidate_hit"], 704)
         self.assertEqual(out["aligned_stock_hit"], 128)
         self.assertEqual(out["effective_rows"], [128, 192, 448, 64, 59])
+
+    def test_aligned_extra_boundaries_are_natural_only(self):
+        self.args.snapshot_reuse, self.args.chunks = "aligned", "observed"
+        cuts = [128, 2176, 4224, 6272, 8320, 10816, 11264, 11328]
+        seed, parts = result(11367, cuts=cuts)
+        snap.certify(seed, parts, self.args)
+        warm, parts = result(11303, 8320, 2, lcp=11264)
+        snap.certify(warm, parts, self.args, seed, 11300)
+        self.assertEqual(warm["aligned_stock_hit"], 8320)
+        self.assertEqual(warm["candidate_hit"], 11264)
+        self.assertEqual(warm["reuse"], "content")
+        seed, parts = result(11367, cuts=[128, 8960, 10816, 11264, 11328])
+        with self.assertRaisesRegex(snap.Failure, "alignment changed"):
+            snap.certify(seed, parts, self.args)

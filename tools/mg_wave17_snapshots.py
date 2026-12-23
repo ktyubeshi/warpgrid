@@ -286,8 +286,6 @@ def main(argv=None):
     if any(len(set(a)) != len(a) for a in (args.cases, args.layouts)) or any(
             max(CASES[k])+args.tokens > args.max_seq_len for k in args.cases):
         p.error("duplicate case, duplicate layout or insufficient context")
-    if args.snapshot_reuse == "aligned" and args.chunks != "stock":
-        p.error("the aligned guard compares only stock checkpoint schedules")
     for k in ("model", "source_root", "binary", "dflash2"):
         if getattr(args, k):
             setattr(args, k, getattr(args, k).resolve())
