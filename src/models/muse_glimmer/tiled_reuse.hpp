@@ -28,6 +28,20 @@ inline bool mg_tiled_attention(const MgAttnPlan& plan) {
            plan.splits_requested == 1 && !plan.uses_reduce;
 }
 
+// NVFP4 uses only the native adaptive route on complete 128-row tiles.
+// Both calls are full-sized and have the same final or KV-only semantics.
+inline constexpr int kMgNvfp4ReuseMinRows = 4 * kMgReuseTile;
+inline int mg_nvfp4_tiled_hit(int candidate, int aligned, int previous_prompt, int prompt) {
+    if (aligned < 0 || aligned % kMgReuseChunk || candidate <= aligned ||
+        candidate >= previous_prompt || candidate >= prompt) return aligned;
+    const int before = previous_prompt - aligned;
+    const int after = prompt - aligned;
+    if (before < kMgReuseChunk || after < kMgReuseChunk ||
+        (before == kMgReuseChunk) != (after == kMgReuseChunk)) return aligned;
+    const int skip = std::min(candidate - aligned, kMgReuseChunk - kMgNvfp4ReuseMinRows);
+    return aligned + (skip / kMgReuseTile) * kMgReuseTile;
+}
+
 inline bool mg_tiled_reuse_supported(const MuseGlimmerConfig& cfg, const MgTiledReuseRoute& r,
                                       int chunk, int slots, int snapshots) {
     return chunk == kMgReuseChunk && slots == 1 && snapshots == 0 &&

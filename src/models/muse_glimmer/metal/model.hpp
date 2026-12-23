@@ -192,6 +192,7 @@ public:
     const float* last_prefill_logits() const;
     int inplace_prefix_max_truncate() const { return inplace_max_trunc_; }
     int prefill_mega_chunk_size() const { return max_batch_tokens; }
+    bool supports_native_nvfp4_tiled_prefill_reuse() const;
     bool supports_tiled_prefill_reuse() const;
     // The server owns policy. This scope may cover exactly one resumed final
     // or KV-only call and, if present, its pending assistant context commit.

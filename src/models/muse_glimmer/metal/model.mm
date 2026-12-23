@@ -7084,6 +7084,82 @@ void MuseGlimmerModel::reset_cache(int slot_id) {
     }
 }
 
+bool MuseGlimmerModel::supports_native_nvfp4_tiled_prefill_reuse() const {
+    // This signal never enables the INT4 short scopes or final-to-KV promotion.
+    static_assert(Impl::kPrefillDeqMin <= kMgNvfp4ReuseMinRows &&
+                  Impl::kPrefillMpp64Max < kMgNvfp4ReuseMinRows);
+    const auto& p = *impl_;
+    if (max_slots != 1 || num_snapshots || max_seq_len < kMgReuseChunk ||
+        max_batch_tokens != kMgReuseChunk || profile_stages || spec_ngram ||
+        !p.has_nvfp4_weights || p.has_int4_weights || !p.metal4_lib ||
+        !mg_is_m3_ultra_gpu_name(p.gpu_name.c_str()) || p.opt_profile_effective != MgOptProfile::M3Ultra ||
+        !p.nvfp4_fast_alu_enabled || !p.nvfp4_alu_v3_enabled || p.nvfp4_alu_v2_enabled ||
+        p.prefill_gemm_mode == 0 || p.gqa_attn_mode != -1 || p.attn_split_kv_mode != -1 ||
+        p.kv_only_prefill_mode != 3 || p.resident_bf16_active || p.w9_direct || p.w9_sg4 ||
+        p.w9_flat || p.w10_tile != "off" || p.mlp_panels != MgMlpPanels::Off) return false;
+
+    constexpr uint32_t d = 6656, inter = 19968, q = 4096, kv = 256;
+    if (cfg.hidden_size != d || cfg.intermediate_size != inter || cfg.num_attention_heads != 32 ||
+        cfg.num_key_value_heads != 2 || cfg.head_dim != 128 || cfg.sliding_window != kMgReuseChunk ||
+        cfg.sliding_window_size != kMgReuseChunk || cfg.num_hidden_layers <= 0 ||
+        p.layers.size() != size_t(cfg.num_hidden_layers)) return false;
+    const auto ready = [](id<MTLComputePipelineState> ps, NSUInteger threads) {
+        return ps && ps.threadExecutionWidth == 32 && ps.maxTotalThreadsPerThreadgroup >= threads;
+    };
+    if (!p.has_e5_bf16_qkvg(false) || !p.has_e5_bf16_swiglu_ep(false) ||
+        !ready(p.p_qk_gqa, 32) || !ready(p.p_k_kv_write, 32) || !ready(p.p_attn_gqa_devq64, 256) ||
+        !ready(p.p_bf16_gemm128_sg8, 256) || !ready(p.p_bf16_qkvg128_sg8, 256) ||
+        !ready(p.p_bf16_swiglu_ep128_sg8, 256) || !ready(p.p_dequant_bf16, 256) ||
+        !ready(p.p_dequant_qkvg, 256)) return false;
+    const auto packed = [](const MetalNvfp4Weight& w, uint32_t n, uint32_t k) {
+        // One E4M3 scale per 16 E2M1 values, plus the projection-wide scale.
+        return !w.is_int4 && w.N == n && w.K == k && n && k && !(k & 15u) &&
+               w.fp4.length >= size_t(n)*k/2 && w.sc.length >= size_t(n)*k/16 &&
+               std::isfinite(w.gscale);
+    };
+    const auto sw_cap = uint32_t(cfg.sliding_kv_cap_for(max_seq_len, max_batch_tokens));
+    for (const auto& l : p.layers) {
+        const auto stride = uint64_t(l.kv_cap)*kv;
+        if (l.kv_cap != (l.is_sliding ? sw_cap : uint32_t(max_seq_len)) || l.slot_stride != stride ||
+            l.k_cache.length < stride*2 || l.v_cache.length < stride*2 ||
+            !packed(l.q_proj,q,d) || !packed(l.k_proj,kv,d) || !packed(l.v_proj,kv,d) ||
+            !packed(l.gate_proj,q,d) || !packed(l.o_proj,d,q) ||
+            !packed(l.mlp_gate_proj,inter,d) || !packed(l.mlp_up_proj,inter,d) ||
+            !packed(l.mlp_down_proj,d,inter)) return false;
+        // Check real PSOs and grouped-Q capacity for both attention types.
+        for (int rows : {kMgNvfp4ReuseMinRows, kMgReuseChunk}) {
+            const auto plan = p.make_attn_plan(l, cfg, rows, kMgReuseChunk - rows,
+                cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, p.gqa_attn_mode);
+            if (!mg_tiled_attention(plan)) return false;
+        }
+    }
+
+    const auto taps = p.df2_target_layer_ids.size();
+    if (draft_k != 7 || !df2.loaded || df2.window != kMgReuseChunk || !p.df2_loaded || p.df2_block <= draft_k ||
+        p.gpu_df2_verify_mode != MgGpuDf2VerifyMode::Chained || !p.df2_fusion_enabled ||
+        p.df2_window != kMgReuseChunk || p.df2_kv_cap < p.df2_window || p.df2_aux_stride < kMgReuseChunk ||
+        p.df2_hidden != d || p.df2_head_dim != 128 || p.df2_kv_heads < 1 || p.df2_kv_heads > 32 ||
+        !taps || taps > p.layers.size() || taps > UINT32_MAX/d || !packed(p.df2_fc,d,uint32_t(taps)*d) ||
+        p.b_aux_taps.length < taps * size_t(p.df2_aux_stride) * d * 2 ||
+        p.df2_ctx_cat.length < taps * size_t(kMgReuseChunk) * d * 2 ||
+        p.df2_ctx_fc.length < size_t(kMgReuseChunk)*d*2 || p.df2_ctx_norm.length < size_t(kMgReuseChunk)*d*2 ||
+        !ready(p.p_df2_concat_taps, 256) || !ready(p.p_df2_rmsnorm, 256) ||
+        !ready(p.p_df2_k_rope_store_ring_kv, 64) || p.df2_num_layers <= 0 ||
+        p.df2_layers.size() != size_t(p.df2_num_layers) || p.df2_k_cache.size() != p.df2_layers.size() ||
+        p.df2_v_cache.size() != p.df2_layers.size()) return false;
+    for (int id : p.df2_target_layer_ids) if (id < 1 || id > cfg.num_hidden_layers) return false;
+    const uint32_t dk = uint32_t(p.df2_kv_heads)*128u;
+    const auto ring = size_t(p.df2_kv_cap)*dk*2;
+    if (p.df2_ctx_k.length < size_t(kMgReuseChunk)*dk*2 || p.df2_ctx_v.length < size_t(kMgReuseChunk)*dk*2)
+        return false;
+    for (size_t i=0; i<p.df2_layers.size(); ++i) {
+        const auto& l = p.df2_layers[i];
+        if (!packed(l.k_proj,dk,d) || !packed(l.v_proj,dk,d) ||
+            p.df2_k_cache[i].length < ring || p.df2_v_cache[i].length < ring) return false;
+    }
+    return true;
+}
+
 bool MuseGlimmerModel::supports_tiled_prefill_reuse() const {
     static_assert(Impl::kPrefillDeqMin == kMgReuseMinRows &&
                   Impl::kPrefillMpp64Max + 1 == kMgReuseMinRows);

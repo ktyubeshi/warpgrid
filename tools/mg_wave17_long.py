@@ -228,9 +228,13 @@ class Progress:
                                 getattr(args, "partial_tiles", False))
         self.append_tiles = getattr(args, "append_tiles", False)
         self.append_startup = []
+        self.nvfp4_tiles = getattr(args, "nvfp4_tiles", False)
+        self.native_startup = []
 
     def configure(self, env):
         env["WARPGRID_MG_WIDTH_TRACE"] = "1"
+        if self.nvfp4_tiles:
+            env["WARPGRID_MG_NVFP4_TILED_PREFILL"] = "1"
         if self.append_tiles:
             env["WARPGRID_MG_APPEND_TILED_PREFILL"] = "1"
         if self.tiles.partial:
@@ -244,6 +248,11 @@ class Progress:
         if self.cfg["policy"] == "fixed":
             env["WARPGRID_MG_SPEC_POLICY"] = "fixed"
 
+    def verify_native_startup(self):
+        expected = ["[mg-startup] nvfp4_tiled_prefill=1 requested=1"] if self.nvfp4_tiles else []
+        if self.native_startup != expected:
+            raise ValueError("unexpected native NVFP4 startup or fallback")
+
     def diagnostics(self):
         return server.parse_lines(self.lines, self.cfg)
 
@@ -256,6 +265,7 @@ class Progress:
             raise ValueError("inconsistent request limits or engine timing")
         mode = args.inplace_reuse
         wanted = ["[mg-startup] append_tiled_prefill=1 requested=1"] if self.append_tiles else []
+        self.verify_native_startup()
         if self.append_startup != wanted:
             raise ValueError("unexpected append startup or fallback")
         if (self.startup != [f"[mg-startup] inplace_reuse={mode} requested={mode}"] or
@@ -287,6 +297,8 @@ class Progress:
         for line in lines:
             self.commands.observe(line)
             self.tiles.observe(line)
+            if line.startswith(b"[mg-startup] nvfp4_tiled_prefill="):
+                self.native_startup.append(line.decode("ascii").strip())
             if line.startswith(b"[mg-startup] append_tiled_prefill="):
                 self.append_startup.append(line.decode("ascii").strip())
             if line.startswith(b"[mg-id-range]"):
@@ -329,7 +341,7 @@ def layout(args):
     return vocab, cache.Geometry(2048, ring, 2048 if args.dflash2 else 0, ring if args.dflash2 else 0,
                                  args.max_chunk, tiled=args.inplace_reuse == "exact+tiled", exact=True,
                                  short_tiles=args.short_tiles, append_tiles=getattr(args, "append_tiles", False),
-                                 partial_tiles=args.partial_tiles)
+                                 partial_tiles=args.partial_tiles, nvfp4_tiles=getattr(args, "nvfp4_tiles", False))
 
 
 def options(argv=None, *, session=False, edits=False):
@@ -357,6 +369,8 @@ def options(argv=None, *, session=False, edits=False):
     p.add_argument("--timeout", type=int, default=14400)
     p.add_argument("--plan", action="store_true")
     if not session:
+        p.add_argument("--nvfp4-tiles", action="store_true",
+                       help="verify native K=7 NVFP4 reuse within a complete 2048-row chunk")
         p.add_argument("--edited-first", action="store_true",
                        help="cold-start with the edited value to cross-check the other process")
     p.add_argument("--inplace-reuse", choices=("exact", "exact+tiled"),
@@ -389,6 +403,9 @@ def options(argv=None, *, session=False, edits=False):
         p.error("tiled long-prompt edits require 2048-row chunks")
     if args.short_tiles and args.inplace_reuse != "exact+tiled":
         p.error("--short-tiles requires --inplace-reuse exact+tiled")
+    if not session and args.nvfp4_tiles and (args.inplace_reuse != "exact+tiled" or args.short_tiles or
+                                           not args.dflash2 or args.draft_k != 7):
+        p.error("--nvfp4-tiles requires exact+tiled, a K=7 assistant and no short tile override")
     if args.partial_tiles and not args.short_tiles:
         p.error("--partial-tiles requires --short-tiles")
     if session and args.append_tiles and args.inplace_reuse != "exact+tiled":
@@ -469,6 +486,7 @@ def run(args, emit):
          changed_at=changed, digest=cold.digest, edited_digest=edit.digest, layers_per_command=args.layers_per_command,
          seed=args.seed, chunk=args.max_chunk, max_tokens=args.tokens, edited_first=args.edited_first,
          inplace_reuse=args.inplace_reuse, short_tiles=args.short_tiles, partial_tiles=args.partial_tiles,
+         nvfp4_tiles=args.nvfp4_tiles,
          expected_edit_hit=expected_edit_hit(args.length, changed, geo),
          k=args.draft_k if args.dflash2 else None, tokenizer_sha256=server.sha(args.model / "tokenizer.json"),
          target_config_sha256=server.sha(args.model / "config.json"),

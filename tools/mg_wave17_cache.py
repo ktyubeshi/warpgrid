@@ -390,8 +390,12 @@ class Geometry:
     short_tiles: bool = False
     append_tiles: bool = False
     partial_tiles: bool = False
+    nvfp4_tiles: bool = False
 
     def tile_floor(self, rows):
+        if self.nvfp4_tiles:
+            # Never retain an interior tile of a partial final call.
+            return 512 if rows == 2048 else rows
         small_end = self.partial_tiles and 513 <= rows < 2048
         return 128 if self.short_tiles and (rows == 2048 or small_end) else 385
 
@@ -787,6 +791,8 @@ def main(argv=None):
         del flags["short_tiles"]
     if not geo.append_tiles:
         del flags["append_tiles"]
+    if not geo.nvfp4_tiles:
+        del flags["nvfp4_tiles"]
     if not geo.partial_tiles:
         del flags["partial_tiles"]
     if args.split_cold or args.numeric_logits:

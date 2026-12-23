@@ -261,16 +261,26 @@ class OpenAIServer : public HttpServerBase {
             return false;
         }();
         const bool align_prefill = mg_align_inplace_prefix(mg_metal, use_inplace_cache, reuse_policy);
-        const bool tiled_prefill = [&] {
+        const bool int4_tiles = [&] {
             if constexpr (requires(const ModelT& m) { m.supports_tiled_prefill_reuse(); })
                 return request_tiles && model_.supports_tiled_prefill_reuse();
             return false;
         }();
+        const char* nv_mode = request_tiles ? std::getenv("WARPGRID_MG_NVFP4_TILED_PREFILL") : nullptr;
+        const bool nvfp4_tiles = [&] {
+            if constexpr (requires(const ModelT& m) { m.supports_native_nvfp4_tiled_prefill_reuse(); })
+                return !int4_tiles && nv_mode && !std::strcmp(nv_mode, "1") &&
+                       model_.supports_native_nvfp4_tiled_prefill_reuse();
+            return false;
+        }();
+        if (nv_mode && !std::strcmp(nv_mode, "1"))
+            fprintf(stderr, "[mg-startup] nvfp4_tiled_prefill=%d requested=1\n", int(nvfp4_tiles));
+        const bool tiled_prefill = int4_tiles || nvfp4_tiles;
         const char* short_mode = request_tiles ? std::getenv("WARPGRID_MG_SHORT_TILED_PREFILL") : nullptr;
         const bool short_tiles = [&] {
             if constexpr (requires(ModelT& m) { m.supports_short_tiled_prefill_reuse();
                                                m.short_tiled_prefill_scope(0, 0, 0, 0); })
-                return tiled_prefill && short_mode && !std::strcmp(short_mode, "1") &&
+                return int4_tiles && short_mode && !std::strcmp(short_mode, "1") &&
                        model_.supports_short_tiled_prefill_reuse();
             return false;
         }();
@@ -279,7 +289,7 @@ class OpenAIServer : public HttpServerBase {
         const char* append_mode = request_tiles ? std::getenv("WARPGRID_MG_APPEND_TILED_PREFILL") : nullptr;
         const bool append_tiles = [&] {
             if constexpr (requires(const ModelT& m) { m.supports_short_tiled_prefill_reuse(); })
-                return tiled_prefill && append_mode && !std::strcmp(append_mode, "1") &&
+                return int4_tiles && append_mode && !std::strcmp(append_mode, "1") &&
                        (short_tiles || model_.supports_short_tiled_prefill_reuse());
             return false;
         }();
@@ -301,6 +311,7 @@ class OpenAIServer : public HttpServerBase {
             fprintf(stderr, "[mg-startup] inplace_reuse=%s requested=%s\n", effective, reuse_policy);
         }
 #else
+        constexpr bool nvfp4_tiles = false;
         constexpr bool mg_metal = false, align_prefill = false, tiled_prefill = false, replay_enabled = false;
         constexpr bool short_tiles = false, append_tiles = false, partial_tiles = false;
 #endif
@@ -348,6 +359,8 @@ class OpenAIServer : public HttpServerBase {
         auto partition_hit = [&](int sid, int raw, int plen, bool text) {
             if (!align_prefill) return raw;
             const int aligned = mg_aligned_prefill_hit(raw, slot_chunk_end[sid], model_.max_batch_tokens);
+            if (nvfp4_tiles && text)
+                return mg_nvfp4_tiled_hit(raw, aligned, slot_prompt_end[sid], plen);
             return tiled_prefill && text
                 ? mg_tiled_prefill_hit(raw, aligned, slot_prompt_end[sid], plen, tile_options) : aligned;
         };

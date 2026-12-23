@@ -482,6 +482,116 @@ void check_prefill_commands() {
     }
 }
 
+void check_native_nvfp4_tiles() {
+    using ink::mg_nvfp4_tiled_hit;
+    CHECK(mg_nvfp4_tiled_hit(4092,2048,4096,4096)==3584);
+    CHECK(mg_nvfp4_tiled_hit(4092,2048,4097,4608)==3584);
+    CHECK(mg_nvfp4_tiled_hit(1536,0,2048,2048)==1536);
+    CHECK(mg_nvfp4_tiled_hit(2175,2048,4096,4096)==2048);
+    CHECK(mg_nvfp4_tiled_hit(2176,2048,4096,4096)==2176);
+    CHECK(mg_nvfp4_tiled_hit(4096,2048,4096,4097)==2048);  // No promotion
+    CHECK(mg_nvfp4_tiled_hit(4130,2048,4096,4200)==2048);  // Generated overlap
+    CHECK(mg_nvfp4_tiled_hit(4092,2048,4096,4097)==2048);  // Final to KV-only
+    CHECK(mg_nvfp4_tiled_hit(4092,2048,4097,4096)==2048);  // KV-only to final
+    CHECK(mg_nvfp4_tiled_hit(3068,2048,3072,3072)==2048);  // Partial
+    CHECK(mg_nvfp4_tiled_hit(3072,2048,3072,3224)==2048);
+    CHECK(mg_nvfp4_tiled_hit(4092,2048,0,4096)==2048);
+    CHECK(ink::mg_checked_prefill_hit(3584,true,[](int p) { return p==2048; })==2048);
+    CHECK(ink::mg_checked_prefill_hit(3584,true,[](int) { return false; })==0);
+    for (int raw=2048;raw<4096;++raw) {
+        int hit=mg_nvfp4_tiled_hit(raw,2048,4096,4096);
+        CHECK(hit<=raw && hit%128==0 && 4096-hit>=512);
+        CHECK(ink::mg_tiled_complete_step(2048,hit,hit,4096-hit,4096));
+    }
+
+    // Two target layers exercise both attention kinds. Eligibility depends on
+    // each loaded projection and ring, independent of a checkpoint layer count.
+    MgFakeSubmission* cmd=[MgFakeSubmission new];
+    set_fault(cmd,Fault::None);
+    MuseGlimmerModel model;
+    configure(model,cmd,true);
+    model.cfg=ink::MuseGlimmerConfig{};
+    model.cfg.num_hidden_layers=2;
+    model.cfg.vocab_size=128;
+    model.num_snapshots=0;
+    model.max_seq_len=16384;
+    model.max_batch_tokens=2048;
+    model.draft_k=7;
+    model.df2.loaded=true;
+    auto* p=MgTestAccess::impl(model);
+    p->gpu_name="Apple M3 Ultra";
+    p->opt_profile_effective=ink::MgOptProfile::M3Ultra;
+    p->metal4_lib=p->has_nvfp4_weights=p->nvfp4_fast_alu_enabled=p->nvfp4_alu_v3_enabled=true;
+    p->kv_only_prefill_mode=3;
+    auto b=(id<MTLBuffer>)cmd;
+    auto s=(id<MTLComputePipelineState>)cmd;
+    p->p_k_kv_write=p->p_qk_gqa=p->p_attn_gqa_devq64=p->p_attn_gqa_reduce=s;
+    p->p_bf16_gemm128_sg8=p->p_bf16_gemm64_sg8=p->p_bf16_gemm32_sg4=s;
+    p->p_bf16_qkvg128_sg8=p->p_bf16_qkvg64_sg8=p->p_bf16_qkvg32_sg4=s;
+    p->p_bf16_swiglu_ep128_sg8=p->p_bf16_swiglu_ep64_sg8=p->p_bf16_swiglu_ep32_sg4=s;
+    p->p_dequant_qkvg=p->p_dequant_bf16=p->p_df2_concat_taps=p->p_df2_rmsnorm=s;
+    p->d_q_gqa=p->d_logits_f32=p->d_w_deq=b;
+    p->d_w_deq_cap=b.length;
+    auto packed=[&](auto& w,uint32_t n,uint32_t k) {
+        w.fp4=w.sc=b; w.N=n; w.K=k;
+    };
+    p->layers.resize(2);
+    for (int i=0;i<2;++i) {
+        auto& l=p->layers[i];
+        l.is_sliding=i==0;
+        l.kv_cap=i?16384:10240;
+        l.slot_stride=l.kv_cap*256u;
+        l.k_cache=l.v_cache=b;
+        packed(l.q_proj,4096,6656); packed(l.k_proj,256,6656); packed(l.v_proj,256,6656);
+        packed(l.gate_proj,4096,6656); packed(l.o_proj,6656,4096);
+        packed(l.mlp_gate_proj,19968,6656); packed(l.mlp_up_proj,19968,6656);
+        packed(l.mlp_down_proj,6656,19968);
+    }
+    p->df2_hidden=6656; p->df2_head_dim=128; p->df2_kv_heads=8;
+    p->df2_window=p->df2_aux_stride=2048; p->df2_kv_cap=10240;
+    p->df2_num_layers=1; p->df2_layers.resize(1);
+    p->df2_k_cache=p->df2_v_cache={b};
+    p->df2_ctx_cat=p->df2_ctx_norm=p->df2_ctx_fc=p->df2_ctx_k=p->df2_ctx_v=b;
+    packed(p->df2_fc,6656,6656);
+    packed(p->df2_layers[0].k_proj,1024,6656);
+    packed(p->df2_layers[0].v_proj,1024,6656);
+    auto supported=[&] {return model.supports_native_nvfp4_tiled_prefill_reuse();};
+    CHECK(supported() && !model.supports_tiled_prefill_reuse() &&
+          !model.supports_short_tiled_prefill_reuse());
+    auto deny=[&](auto& field,auto bad) {
+        auto good=field;
+        field=bad;
+        CHECK(!supported());
+        field=good;
+    };
+    deny(model.max_slots,2); deny(model.max_batch_tokens,1024); deny(model.num_snapshots,1);
+    deny(model.profile_stages,true); deny(model.spec_ngram,true); deny(model.draft_k,15);
+    deny(p->has_int4_weights,true); deny(p->nvfp4_alu_v3_enabled,false);
+    deny(p->p_dequant_qkvg,nil); deny(p->p_dequant_bf16,nil); deny(p->p_attn_gqa_devq64,nil);
+    deny(p->d_q_gqa,nil); deny(p->attn_split_kv_mode,4); deny(p->w9_direct,true);
+    deny(p->layers[0].q_proj.gscale,INFINITY); deny(p->layers[1].o_proj.sc,nil);
+    deny(p->layers[1].k_proj.is_int4,true); deny(p->layers[0].slot_stride,0u);
+    deny(p->df2_loaded,false); deny(p->df2_layers[0].k_proj.is_int4,true);
+    deny(p->df2_target_layer_ids[0],3); deny(p->df2_fc.K,128u); deny(p->df2_ctx_cat,nil);
+    CHECK(supported());
+
+    std::array<int32_t,2048> ids{};
+    for (int rows:{512,640,1024,1920,2048}) for (bool last:{false,true}) {
+        const int pos=4096-rows;
+        p->reset_trace(); p->trace_dispatch=p->trace_printed=true;
+        if (last) (void)model.forward_and_greedy(ids.data(),rows,pos);
+        else model.forward_kv_only(ids.data(),rows,pos);
+        model.commit_dspark_context(rows,pos);
+        model.flush_pending_dspark_commit();
+        const unsigned layers=last?2:1;
+        CHECK(p->qkvg_deq_sg8_calls==layers && p->gate_up_deq_sg8_calls==layers);
+        CHECK(p->attn_gqa_devq64_calls==layers && !p->attn_gqa_splitkv_calls);
+        CHECK(p->last_layer_kv_proj_chunks==unsigned(!last));
+        CHECK(p->dequant_ffn_calls==3*layers && p->dequant_other_calls==(last?5u:6u));
+        CHECK(!p->short_tile.rows && !model.has_pending_dspark_commit());
+    }
+}
+
 void check_context_bounds() {
     constexpr int N = 1 << 20;
     MgFakeSubmission* cmd = [MgFakeSubmission new];
@@ -616,6 +726,7 @@ public:
 
 int main() {
     @autoreleasepool {
+        check_native_nvfp4_tiles();
         check_context_bounds();
         check_prefill_commands();
         {

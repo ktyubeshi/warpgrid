@@ -129,6 +129,42 @@ class LongContext(unittest.TestCase):
         self.assertNotIn("44444", json.dumps(transport.stats))
         self.assertGreaterEqual(transport.stats["elapsed_ms"], transport.stats["visible_ms"])
 
+    def test_nvfp4_tiles_only_on_complete_calls(self):
+        cache = long.cache
+        geo = cache.Geometry(2048, 10240, 2048, 10240, 2048, tiled=True, exact=True, nvfp4_tiles=True)
+        for n, lcp, hit in ((4096, 4095, 3584), (4096, 2111, 2048),
+                            (4097, 4095, 3584), (4095, 4094, 2048), (6144, 6055, 5632)):
+            self.assertEqual(long.expected_edit_hit(n, lcp, geo), hit)
+            if hit % 2048:
+                cache.verify_tile(geo, 1, n, n, lcp, hit)
+        for before, n, hit in ((4095, 4095, 3456), (4096, 4097, 3584),
+                               (4097, 4096, 3584), (4096, 4096, 3712), (4096, 4096, 3456)):
+            with self.assertRaises(ValueError):
+                cache.verify_tile(geo, 1, before, n, min(before, n) - 1, hit)
+        self.assertEqual(geo.append_hit(4096, 4097), 2048)
+
+    def test_nvfp4_startup_requires_native_signal(self):
+        base = ["--model", "m", "--out", "o", "--nvfp4-tiles"]
+        policy = ["--inplace-reuse", "exact+tiled"]
+        assistant = ["--dflash2", "a"]
+        for extra in ([], policy, assistant, policy+assistant+["--short-tiles"],
+                      policy+assistant+["--draft-k", "15"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                long.options(base + extra)
+        args = long.options(base + policy + assistant)
+        event = b"[mg-startup] nvfp4_tiled_prefill=1 requested=1\n"
+        for lines in ([], [event, event], [event.replace(b"=1 ", b"=0 ")], [event]):
+            observer = long.Progress(args)
+            env = {}
+            observer.configure(env)
+            self.assertEqual(env["WARPGRID_MG_NVFP4_TILED_PREFILL"], "1")
+            list(observer.capture(lines))
+            if lines == [event]:
+                observer.verify_native_startup()
+            else:
+                with self.assertRaisesRegex(ValueError, "NVFP4"):
+                    observer.verify_native_startup()
+
     def test_startup_and_width(self):
         args = long.options(["--model", "m", "--dflash2", "a", "--out", "tmp"])
         observer = long.Progress(args)
