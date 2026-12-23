@@ -6,6 +6,7 @@
 #include "runtime_profile.hpp"
 #include "safetensors.hpp"
 #include "sampling.hpp"
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -243,6 +244,10 @@ public:
     bool prefers_fixed_spec_k() const;
 
     void forward_kv_only(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
+    // False means that only a prefix of the layers completed. The caller
+    // must discard this slot before admitting another request.
+    bool forward_kv_only_checked(const int32_t* tokens, int rows, int pos, int slot,
+                                 int cancel_layers, const std::atomic<bool>* cancelled);
     int32_t forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id = 0);
     void forward_logits(const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id = 0);
 

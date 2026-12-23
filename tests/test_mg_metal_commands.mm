@@ -884,6 +884,22 @@ void check_prefill_commands() {
         CHECK(next == 52 && hooks == 1 && !p->inflight_hook);
         CHECK(cmd.commits == count && cmd.waits == count && p->wait_count == uint64_t(count));
     }
+    for (int stop : {1, 4, 6, 7, 8}) {
+        MuseGlimmerModel model;
+        auto* cmd = [MgFakeSubmission new];
+        configure(model, cmd, true);
+        set_fault(cmd, Fault::None);
+        auto* p = MgTestAccess::impl(model);
+        std::atomic<bool> cancelled{false};
+        int encodes = 0;
+        const bool complete = p->submit_forward_layers(52, 8, 2048, 131072,
+            [&](id<MTLComputeCommandEncoder>, int, int) {
+                if (++encodes == stop) cancelled.store(true, std::memory_order_relaxed);
+            }, &cancelled);
+        CHECK(complete == (stop >= 7));
+        CHECK(encodes == std::min(stop, 7) && cmd.commits == encodes && cmd.waits == encodes);
+        CHECK(!model.has_pending_dspark_commit());
+    }
     for (int fail : {1, 4, 7}) {
         MuseGlimmerModel model;
         auto* cmd = [MgFakeSubmission new];

@@ -1784,6 +1784,37 @@ static void test_clamp_max_tokens() {
 }
 
 static void test_sse_keepalive_and_disconnect() {
+    // No socket timing assumptions. The worker cannot publish the error
+    // before the HTTP path requests cancellation.
+    {
+        ink::RequestChannel req;
+        std::condition_variable scheduler;
+        std::atomic<bool> stopping{false};
+        EXPECT_TRUE(req.read_error().message.empty());
+        std::thread worker([&] {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!req.cancelled.load() && std::chrono::steady_clock::now() < until)
+                std::this_thread::yield();
+            if (!req.cancelled.load()) return req.mark_done();
+            req.mark_done("command failed", 503, "server_error", "worker_unhealthy");
+        });
+        const auto error = ink::cancel_disconnected_request(req, scheduler, stopping);
+        worker.join();
+        EXPECT_TRUE(req.cancelled.load());
+        EXPECT_EQ(error.status, 503);
+        EXPECT_TRUE(error.message == "command failed" && error.code == "worker_unhealthy");
+        ink::RequestChannel done;
+        done.mark_done();
+        EXPECT_TRUE(ink::cancel_disconnected_request(done, scheduler, stopping).message.empty());
+    }
+    EXPECT_EQ(ink::mg_cancel_layers(true, "1", "4"), 4);
+    EXPECT_EQ(ink::mg_cancel_layers(true, "1", "8"), 8);
+    EXPECT_EQ(ink::mg_cancel_layers(true, "1", "16"), 16);
+    EXPECT_EQ(ink::mg_cancel_layers(false, "1", "4"), 0);
+    EXPECT_EQ(ink::mg_cancel_layers(true, nullptr, "8"), 0);
+    EXPECT_EQ(ink::mg_cancel_layers(true, "0", "4"), 0);
+    EXPECT_EQ(ink::mg_cancel_layers(true, "1", nullptr), 0);
+    EXPECT_EQ(ink::mg_cancel_layers(true, "1", "4x"), 0);
     EXPECT_EQ(ink::mg_initial_keepalive_ms(5000, true, "1"), 250);
     EXPECT_EQ(ink::mg_initial_keepalive_ms(200, true, "1"), 200);
     EXPECT_EQ(ink::mg_initial_keepalive_ms(5000, false, "1"), 5000);

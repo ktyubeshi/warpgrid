@@ -47,6 +47,23 @@ inline int mg_initial_keepalive_ms(int normal, bool stream, const char* opt) {
     return stream && opt && std::strcmp(opt, "1") == 0 ? std::min(normal, 250) : normal;
 }
 
+inline int mg_cancel_layers(bool stream, const char* keepalive, const char* layers) {
+    if (!stream || !keepalive || std::strcmp(keepalive, "1") || !layers) return 0;
+    return !std::strcmp(layers, "4") ? 4 : !std::strcmp(layers, "8") ? 8 :
+           !std::strcmp(layers, "16") ? 16 : 0;
+}
+
+// A failed stream write can race a worker failure. Wait for the worker
+// (or shutdown) before capturing its result for telemetry.
+inline RequestErrorInfo cancel_disconnected_request(RequestChannel& req,
+                                                    std::condition_variable& scheduler,
+                                                    const std::atomic<bool>& stop_worker) {
+    req.cancelled.store(true, std::memory_order_relaxed);
+    scheduler.notify_one();
+    req.wait_until_finished(stop_worker);
+    return req.read_error();
+}
+
 inline bool can_resume_dspark_in_place(
     int slot_start, int slot_written, int cached_tokens, int plen, int df2_swa, int df2_cap) {
     if (cached_tokens == 0) return true;
@@ -177,6 +194,7 @@ class OpenAIServer : public HttpServerBase {
 
     struct RequestState : public RequestChannel {
         uint64_t req_id = 0;
+        int cancel_layers = 0;
         std::vector<int32_t> prompt_ids;
         std::vector<int64_t> cache_keys;
         std::vector<PreprocessedImage> images;
@@ -1455,7 +1473,16 @@ class OpenAIServer : public HttpServerBase {
                     first_tok = sample_token(logits, r->temperature, r->top_p, r->rng,
                                              model_.cfg.final_logit_softcapping, -1, 0.0f, r->top_k, r->min_p);
                 } else if (!last) {
-                    if constexpr (requires(ModelT& m, const int32_t* t, int cnt, int pos, int sid) {
+                    if constexpr (requires { model_.forward_kv_only_checked(r->prompt_ids.data(), n, p,
+                                                                     r->slot_id, 0, &r->cancelled); }) {
+                        const int limit = short_tiles && !encoder_only && r->images.empty() ? r->cancel_layers : 0;
+                        if (!model_.forward_kv_only_checked(r->prompt_ids.data() + p, n, p, r->slot_id,
+                                                            limit, &r->cancelled)) {
+                            // Never commit DF2, advance the watermark or save a replay after cancellation.
+                            finish_active_at(idx, "", 500, "server_error", "cancelled", false);
+                            continue;
+                        }
+                    } else if constexpr (requires(ModelT& m, const int32_t* t, int cnt, int pos, int sid) {
                         m.forward_kv_only(t, cnt, pos, sid);
                     }) {
                         model_.forward_kv_only(r->prompt_ids.data() + p, n, p, r->slot_id);
@@ -2573,6 +2600,11 @@ class OpenAIServer : public HttpServerBase {
             return;
         }
         st->req_id = next_req_id_.fetch_add(1, std::memory_order_relaxed);
+#ifdef WARPGRID_METAL
+        if (stream && tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer)
+            st->cancel_layers = mg_cancel_layers(stream, std::getenv("WARPGRID_MG_PREFILL_KEEPALIVE"),
+                                                std::getenv("WARPGRID_MG_PREFILL_CANCEL_LAYERS"));
+#endif
         st->max_tokens = clamped_max_tokens;
         const int reserve_ans = parse_reserve_answer_tokens(req, default_reserve_answer_tokens_);
         st->think_tracker.budget = compute_effective_thinking_budget(
@@ -3063,7 +3095,8 @@ class OpenAIServer : public HttpServerBase {
                 client_ok = maybe_keepalive();
             }
         }
-        RequestErrorInfo worker_err = st->read_error();
+        RequestErrorInfo worker_err = client_ok ? st->read_error()
+            : cancel_disconnected_request(*st, sched_cv_, stop_worker_);
         auto record_telemetry = [&](bool cancelled, const std::string& fin_reason) {
 #ifdef WARPGRID_MG_SERVER_PARITY
             if (!consumed_ids.empty() && tok_.chat_template == Tokenizer::ChatTemplate::MuseGlimmer) {
@@ -3101,9 +3134,6 @@ class OpenAIServer : public HttpServerBase {
         };
 
         if (!client_ok) {
-            st->cancelled.store(true, std::memory_order_relaxed);
-            sched_cv_.notify_one();
-            st->wait_until_finished(stop_worker_);
             record_telemetry(true, "cancelled");
             return;
         }

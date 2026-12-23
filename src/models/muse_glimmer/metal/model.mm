@@ -5173,7 +5173,8 @@ struct MuseGlimmerModel::Impl {
     // inter-layer state lives in persistent buffers. Stop at the first failed
     // command so its outputs cannot feed a subsequent group.
     template<class Encode>
-    void submit_forward_layers(int layers, int limit, uint32_t T, uint32_t start_pos, Encode encode) {
+    bool submit_forward_layers(int layers, int limit, uint32_t T, uint32_t start_pos, Encode encode,
+                               const std::atomic<bool>* cancelled = nullptr) {
         auto hook = std::move(inflight_hook);
         inflight_hook = nullptr;
         int first = 0;
@@ -5204,13 +5205,26 @@ struct MuseGlimmerModel::Impl {
                             start_pos, T, first, end, ms);
                 }
             }
+            // Only stop between completed, successful submissions. No
+            // partially written layer can be published as a prompt hit.
+            if (cancelled && trace_dispatch)
+                fprintf(stderr, "[mg-prefill-group] pos=%u rows=%u first=%d end=%d\n",
+                        start_pos, T, first, end);
+            if (end < layers && cancelled && cancelled->load(std::memory_order_relaxed)) {
+                if (trace_dispatch)
+                    fprintf(stderr, "[mg-prefill-cancel] pos=%u rows=%u end=%d layers=%d\n",
+                            start_pos, T, end, layers);
+                return false;
+            }
             first = end;
         } while (first < layers);
+        return true;
     }
 
-    void run_forward_single_slot(const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
+    bool run_forward_single_slot(const MuseGlimmerConfig& cfg, uint32_t T, uint32_t start_pos,
                                  uint32_t slot_id, MgOutputNeed need, bool do_prof,
-                                 uint32_t aux_row_offset = 0u) {
+                                 uint32_t aux_row_offset = 0u, int cancel_layers = 0,
+                                 const std::atomic<bool>* cancelled = nullptr) {
         const bool all_logits = (need == MgOutputNeed::AllLogits || need == MgOutputNeed::AllGreedy);
         const bool want_output = (need != MgOutputNeed::KvOnly);
         const bool do_argmax = (need == MgOutputNeed::LastGreedy || need == MgOutputNeed::AllGreedy);
@@ -5231,12 +5245,13 @@ struct MuseGlimmerModel::Impl {
                 throw std::logic_error("invalid MuseGlimmer short tile route");
         }
         if (!do_prof) {
-            const int limit = !all_logits && T >= 16 ? prefill_layers_per_command : 0;
-            submit_forward_layers(cfg.num_hidden_layers, limit, T, start_pos,
+            const int limit = cancel_layers ? cancel_layers :
+                              !all_logits && T >= 16 ? prefill_layers_per_command : 0;
+            if (!submit_forward_layers(cfg.num_hidden_layers, limit, T, start_pos,
                 [&](id<MTLComputeCommandEncoder> enc, int first, int end) {
                     encode_forward_single_slot_enc(enc, cfg, T, start_pos, slot_id, need, aux_row_offset,
                                                    first, end, cold_rows);
-                });
+                }, cancelled)) return false;
             if (cold_rows) {
                 short_tile.forwarded = true;
                 if (trace_dispatch) {
@@ -5248,7 +5263,7 @@ struct MuseGlimmerModel::Impl {
                                 start_pos, T, cold_rows, mg_output_need_name(need));
                 }
             }
-            return;
+            return true;
         }
         flush_pending_df2_commit();
 
@@ -5391,6 +5406,7 @@ struct MuseGlimmerModel::Impl {
             });
         }
         ++prof.steps;
+        return true;
     }
 
     void run_forward_batch_decode(const MuseGlimmerConfig& cfg, uint32_t B, bool do_argmax) {
@@ -7909,13 +7925,24 @@ static void mg_check_target_batch(const MuseGlimmerModel& m, int B, int L,
 }
 
 void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
+    (void)forward_kv_only_checked(h_tokens, T, start_pos, slot_id, 0, nullptr);
+}
+
+bool MuseGlimmerModel::forward_kv_only_checked(const int32_t* h_tokens, int T, int start_pos, int slot_id,
+                                               int cancel_layers, const std::atomic<bool>* cancelled) {
     impl_->short_tile.validate(start_pos, T, slot_id, true);
-    if (T == 0) return;
+    if (cancel_layers && (!cancelled || (cancel_layers != 4 && cancel_layers != 8 && cancel_layers != 16) ||
+        slot_id || T != kMgReuseChunk || start_pos % kMgReuseChunk || impl_->short_tile.rows ||
+        profile_stages || impl_->inflight_hook || impl_->kv_only_prefill_mode < 1 ||
+        impl_->resident_bf16_mode != MgResidentBf16Mode::Off ||
+        !supports_short_tiled_prefill_reuse()))
+        cancel_layers = 0;
+    if (T == 0) return true;
     mg_check_target_span(*this, slot_id, start_pos, T);
     if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
     if (impl_->kv_only_prefill_mode < 1) {
         (void)forward_and_greedy(h_tokens, T, start_pos, slot_id);
-        return;
+        return true;
     }
     if (slot_id >= 0 && slot_id < max_slots) {
         if (start_pos == 0) {
@@ -7944,8 +7971,10 @@ void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start
         const int n = std::min(max_batch_tokens, T - offset);
         const bool is_last = (offset + n >= T);
         std::memcpy(impl_->d_tokens.contents, h_tokens + offset, (size_t)n * sizeof(int32_t));
-        impl_->run_forward_single_slot(cfg, (uint32_t)n, (uint32_t)pos, (uint32_t)slot_id,
-                                       MgOutputNeed::KvOnly, profile_stages);
+        if (!impl_->run_forward_single_slot(cfg, (uint32_t)n, (uint32_t)pos, (uint32_t)slot_id,
+                                            MgOutputNeed::KvOnly, profile_stages, 0, cancel_layers,
+                                            cancel_layers ? cancelled : nullptr))
+            return false;
         if (impl_->df2_loaded && !is_last && slot_id >= 0 && slot_id < max_slots) {
             commit_dspark_context(n, pos, slot_id, 0);
             impl_->df2_precommitted_len[(size_t)slot_id] += n;
@@ -7956,6 +7985,7 @@ void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start
     if (slot_id >= 0 && slot_id < max_slots) {
         impl_->slot_prefilled_pos[(size_t)slot_id] = pos;
     }
+    return true;
 }
 
 int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
