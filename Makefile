@@ -134,7 +134,7 @@ tests/test_metal_kernels: tests/test_metal_kernels.mm src/models/muse_glimmer/me
 tools/mg_lookup_replay: tools/mg_lookup_replay.cpp src/models/muse_glimmer/spec_lookup.hpp src/models/muse_glimmer/edit_prompt.hpp src/models/muse_glimmer/suffix_drafter.hpp src/json.hpp
 	$(CXX) $(CXXFLAGS) tools/mg_lookup_replay.cpp -o tools/mg_lookup_replay
 
-# Separate experimental libraries for INT4 Down. Nothing is linked into warpgrid.
+# Separate experimental libraries for INT4 projections. Nothing is linked into warpgrid.
 MG_HUFF_HDRS := tests/mg_huff_input.hpp src/models/muse_glimmer/weight_codec.hpp src/safetensors.hpp src/json.hpp
 MG_BITSPLIT_HDRS := tests/mg_bitsplit.hpp tests/mg_bitsplit_lut.hpp
 MG_HUFF_METAL := src/models/muse_glimmer/metal
@@ -144,9 +144,17 @@ tests/test_weight_codec: tests/test_weight_codec.cpp src/models/muse_glimmer/wei
 tests/test_mg_bitsplit: tests/test_mg_bitsplit.cpp $(MG_BITSPLIT_HDRS)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-.PHONY: mg-bandwidth-bench
+tests/test_mg_g4: tests/test_mg_g4.cpp tests/mg_g4.hpp
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+.PHONY: mg-bandwidth-bench mg-g4-bench
 ifeq ($(HAS_METAL_CLI)$(HAS_METAL4),11)
 mg-bandwidth-bench: tests/test_mg_bitsplit tests/mg_bitsplit_down.metallib tests/test_weight_codec tests/mg_huff_pack tests/mg_huff_down tests/mg_huff_down.metallib src/metal/kernels.metallib
+
+mg-g4-bench: tests/test_mg_g4 tests/mg_g4_mlp tests/mg_g4_mlp.metallib src/metal/kernels.metallib
+
+tests/mg_g4_mlp: tests/mg_g4_mlp.mm tests/mg_g4.hpp $(MG_HUFF_HDRS) Makefile
+	$(CXX) $(OBJCXXFLAGS) -fno-fast-math $< -o $@ -framework Metal -framework Foundation
 
 tests/mg_huff_pack: tests/mg_huff_pack.cpp $(MG_HUFF_HDRS) Makefile
 	$(CXX) $(CXXFLAGS) $< -o $@
@@ -157,13 +165,13 @@ tests/mg_huff_down: tests/mg_huff_down.mm $(MG_HUFF_HDRS) $(MG_BITSPLIT_HDRS) Ma
 tests/mg_huff_oracle.inc: tests/mg_huff_oracle.py $(MG_HUFF_METAL)/kernels.metal
 	python3 -B $< $(MG_HUFF_METAL)/kernels.metal > $@.tmp && mv $@.tmp $@
 
-tests/mg_huff_down.metallib tests/mg_bitsplit_down.metallib: %.metallib: %.metal tests/mg_huff_oracle.inc Makefile $(addprefix $(MG_HUFF_METAL)/,kernels.metal tree_ops.metal tree_plan.metal tree_walk.metal)
+tests/mg_huff_down.metallib tests/mg_bitsplit_down.metallib tests/mg_g4_mlp.metallib: %.metallib: %.metal tests/mg_huff_oracle.inc Makefile $(addprefix $(MG_HUFF_METAL)/,kernels.metal tree_ops.metal tree_plan.metal tree_walk.metal)
 	xcrun -sdk macosx metal -std=metal4.0 -O2 -fno-fast-math -DMG_TREE_KERNELS=1 -Isrc -c $< -o $@.air
 	xcrun -sdk macosx metallib $@.air -o $@
 	rm -f $@.air
 else
-mg-bandwidth-bench:
-	@echo "mg-bandwidth-bench requires the Metal 4 command line tools" >&2
+mg-bandwidth-bench mg-g4-bench:
+	@echo "$@ requires the Metal 4 command line tools" >&2
 	@exit 1
 endif
 
@@ -227,7 +235,7 @@ tests/test_mg_cache_probe: tests/test_mg_cache_probe.cpp src/models/muse_glimmer
 tests/test_mg_df2_shape: tests/test_mg_df2_shape.cpp src/models/muse_glimmer/df2_shape.hpp $(COMMON_HDRS)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
-test: tests/test_mg_df2_shape tests/test_weight_codec tests/test_mg_bitsplit
+test: tests/test_mg_df2_shape tests/test_weight_codec tests/test_mg_bitsplit tests/test_mg_g4
 
 tests/test_mg_id_range: tests/test_mg_id_range.cpp src/models/muse_glimmer/width_trace.hpp
 	$(CXX) $(CXXFLAGS) -UNDEBUG $< -o $@
@@ -238,11 +246,13 @@ test: tests/test_host tests/test_mg_cache_probe tests/test_mg_id_range tests/tes
 	./tests/test_mg_df2_shape
 	./tests/test_weight_codec
 	./tests/test_mg_bitsplit
+	./tests/test_mg_g4
 	./tests/test_host
 	./tests/test_mg_metal_commands
 	./tests/test_metal_kernels
 
 clean:
+	rm -f tests/test_mg_g4 tests/mg_g4_mlp tests/mg_g4_mlp.metallib tests/mg_g4_mlp.metallib.air
 	rm -f tests/test_mg_bitsplit tests/mg_bitsplit_down.metallib tests/mg_bitsplit_down.metallib.air
 	rm -f tests/test_weight_codec tests/mg_huff_pack tests/mg_huff_down tests/mg_huff_down.metallib tests/mg_huff_down.metallib.air tests/mg_huff_oracle.inc tests/mg_huff_oracle.inc.tmp
 	rm -f tests/test_mg_absolute_gqa tests/test_mg_df2_shape tests/test_mg_tree_plan tests/test_mg_tree_metal tests/test_mg_tree_walk tests/mg_tree_plan.metallib tests/mg_tree_plan.metallib.air

@@ -1,4 +1,4 @@
-# Lossless INT4 Down experiments on M3 Ultra
+# Lossless INT4 projection experiments on M3 Ultra
 
 The question is whether reading fewer bytes pays for the extra work of
 decoding them during a single-row projection. This benchmark keeps the
@@ -165,3 +165,92 @@ the late exchange took 169.6 µs. Both failed the performance screen.
 
 These results cover one projection in a controlled loop. They do not
 measure full generation, prefill or speculative verification.
+
+## Four-code exception masks (G4)
+
+The G4 test covers Down and fused Gate/Up with SwiGLU. A code keeps its
+low two bits and its high bit. For codes 4 through 11 the missing bit is
+the inverse of the high bit. Each group of four codes has one occupancy
+bit. A set bit adds a four-bit correction mask to the side stream. The
+decoder uses a SIMD prefix sum to find the masks for each lane. A shared
+4 KiB constant buffer holds the lookup table for expanding the masks.
+
+A tile contains 32 lanes of 32 codes. Down pairs adjacent rows. Gate/Up
+pairs the same row of both matrices. Two tiles at a time share loads
+and a prefix sum. A final half-width step exchanges data between the
+two halves of a SIMD group. The original FP16 scales and offsets stay
+in their own buffers. Each verified image includes 16 readable guard
+bytes for unaligned side-stream loads.
+
+Use the same machine, toolchain and local INT4 directory as above.
+The runner exercises synthetic inputs under ordinary Metal, API
+validation and shader validation. A run with a model also checks every
+recovered weight word, the FP32 results and the BF16 outputs for the
+selected layers before timing.
+
+```sh
+make mg-g4-bench
+./tests/test_mg_g4
+python3 -B -m unittest bench.tests.test_mg_g4_bench
+work=$(mktemp -d)
+python3 -B tools/mg_g4_bench.py --out "$work/synth"
+python3 -B tools/mg_g4_bench.py --model "$MODEL" --layers 25 --pairs 1 --out "$work/probe"
+python3 -B tools/mg_g4_bench.py --model "$MODEL" --layers three --pairs 10 --out "$work/three"
+python3 -B tools/mg_g4_bench.py --model "$MODEL" --layers all --check-only --out "$work/check"
+```
+
+Use `--op down` or `--op gate` to select one operation. The Gate/Up
+audit holds the original codes, a compressed copy and the full GPU
+reconstruction at the same time. Each process builds its images in
+memory and verifies them on the CPU at load time. Timed GPU kernels
+reconstruct codes for the dot products with no weight audit or writeback.
+
+Both BF16 references use the production Metal library. For FP32,
+a separate instrumented copy of the production Down kernel records
+the result before rounding. A separate Gate/Up kernel reproduces
+the INT4 branch by hand and records both dot products, the SiLU
+output and the final product. Recheck that copy when the production
+branch changes. The host checks the entire BF16 output after each
+command buffer, outside the timers. When an arm
+repeats the same layer, only its last output remains. The runner matches
+these outputs and input fingerprints to the independent audit process.
+
+One pair is a smoke test. For timing use an even number of at least ten
+processes per operation. Each process runs a first pair, five warmup
+pairs and one measured pair. The runner reverses the order across
+processes. The reported microseconds are batch times divided by dispatch
+count. The runner rejects missing or unordered GPU timestamps and GPU
+times exceeding the enclosing wall time by more than 1 µs per command
+buffer. A one-sided 95% upper bound below one for the paired G4/raw
+time ratios on both clocks qualifies rotating layers for further testing.
+Full generation speed and physical register allocation require separate
+measurements.
+
+### M3 Ultra G4 result
+
+An independent check over all 52 INT4 layers matched every reconstructed
+code and the FP32 and BF16 reference arrays on the seeded activations.
+The byte counts include scales, offsets and G4 guard regions. The common
+4 KiB lookup table and copies of the original weights are excluded.
+
+| Projection | Codes checked | FP32 values | BF16 values | Raw bytes | G4 bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Down | 6,911,164,416 | 346,112 | 346,112 | 3,563,569,152 | 3,337,599,616 |
+| Gate/Up | 13,822,328,832 | 4,153,344 | 1,038,336 | 7,127,138,304 | 6,689,752,144 |
+
+For each projection, ten fresh processes on the 80-core M3 Ultra visited
+layers 0, 25 and 51 six times per command. Values below are warm medians
+in microseconds per dispatch. The last column gives the geometric mean
+of the paired GPU speed ratios with a two-sided 95% bootstrap interval.
+
+| Projection | Raw GPU | G4 GPU | Raw wall | G4 wall | Raw GPU time / G4 GPU time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Down | 105.29 | 101.32 | 118.00 | 113.99 | 1.039 [1.037, 1.041] |
+| Gate/Up | 198.19 | 191.48 | 210.79 | 204.01 | 1.035 [1.033, 1.037] |
+
+The first pair went the other way on the GPU. Down took 112.97 µs
+with raw weights and 136.29 µs with G4. Gate/Up took 205.10 µs and
+220.23 µs respectively. The two clocks cover individual command buffers
+and exclude packing, input checks and process startup. These measurements
+support a separate application trial. They do not establish an improvement
+in request time. The application still uses its original weights.

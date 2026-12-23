@@ -120,6 +120,17 @@ def positive(value):
     return type(value) in (float, int) and math.isfinite(value) and value > 0
 
 
+def check_command_timing(r, *, allow_zero=False):
+    # Match checked_gpu_us in mg_huff_input.hpp, in microseconds per buffer.
+    gpu, wall, submit = (r.get(k) for k in TIMES)
+    require(
+        positive(submit) and positive(wall) and submit <= wall
+        and (positive(gpu) or (allow_zero and type(gpu) in (int, float) and gpu == 0))
+        and gpu <= wall + 1.0,
+        "invalid command timing",
+    )
+
+
 def natural(value):
     return type(value) is int and value >= 0
 
@@ -212,13 +223,7 @@ class Trace:
             bit_exact=None if checksum else True,
         )
         require(natural(r["checksum"]) and (checksum or not r["checksum"]), "unexpected checksum")
-        require(
-            positive(r["submit_us"])
-            and positive(r["wall_us"])
-            and r["wall_us"] >= r["submit_us"]
-            and (positive(r["gpu_us"]) or (synth and type(r["gpu_us"]) in (int, float) and r["gpu_us"] == 0)),
-            "invalid command timing",
-        )
+        check_command_timing(r, allow_zero=synth)
         return r
 
 
@@ -688,6 +693,7 @@ def check_idle():
                 "test_metal_kernels",
                 "mg_huff_down",
                 "mg_huff_pack",
+                "mg_g4_mlp",
             )
             and not name.startswith("warpgrid_"),
             "another WarpGrid process is running",

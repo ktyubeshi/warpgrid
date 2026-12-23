@@ -391,9 +391,8 @@ void run(Device& dev, Layers& inputs, const Variant& v, unsigned repeat,
         [cb waitUntilCompleted];
         double wall = us(start);
         metal_check(cb.status == MTLCommandBufferStatusCompleted, cb.error, v.label().c_str());
-        double gpu = 1e6 * (cb.GPUEndTime - cb.GPUStartTime);
-        check(std::isfinite(gpu) && gpu >= 0 && (gpu > 0 || inputs.front().shape.n == 2),
-              "bad GPU timestamp");
+        const double gpu = checked_gpu_us(cb.GPUStartTime, cb.GPUEndTime, submit, wall,
+                                          inputs.front().shape.n == 2);
         uint64_t guard = 0;
         for (auto& d : inputs) {
             if (v.kind != 'C') {

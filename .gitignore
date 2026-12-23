@@ -63,6 +63,10 @@ tests/test_mg_tree_walk
 tests/test_mg_absolute_gqa
 tests/test_weight_codec
 tests/test_mg_bitsplit
+tests/test_mg_g4
+tests/mg_g4_mlp
+tests/mg_g4_mlp.metallib
+tests/mg_g4_mlp.metallib.air
 tests/mg_bitsplit_down.metallib
 tests/mg_bitsplit_down.metallib.air
 tests/mg_huff_pack

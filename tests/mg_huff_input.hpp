@@ -1,10 +1,11 @@
 #pragma once
 
-// Offline input for the M=1 Down experiment. No production loader reads it.
+// Offline input for M=1 INT4 experiments. No production loader reads it.
 #include "models/muse_glimmer/weight_codec.hpp"
 #include "safetensors.hpp"
 #include <CommonCrypto/CommonDigest.h>
 #include <chrono>
+#include <cmath>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,20 @@ inline double us(Clock::time_point t) {
 inline void check(bool ok, const std::string& what) {
     if (!ok) throw std::runtime_error(what);
 }
+// GPU time is nested in the CPU's encode-through-completion interval.
+// Allow one microsecond of clock rounding per command buffer. A tiny
+// correctness-only dispatch can have equal timestamps.
+inline double checked_gpu_us(double begin, double end, double submit, double wall,
+                             bool allow_zero = false) {
+    check(std::isfinite(begin) && std::isfinite(end) && begin >= 0 &&
+          ((begin > 0 && end > begin) || (allow_zero && end == begin)),
+          "missing or unordered GPU timestamps");
+    const double gpu = (end - begin) * 1e6;
+    check(std::isfinite(wall) && submit > 0 && submit <= wall && gpu <= wall + 1.0,
+          "invalid command timing");
+    return gpu;
+}
+
 inline unsigned number(const char* arg) {
     unsigned value = 0;
     const auto end = arg + std::strlen(arg);
@@ -52,14 +67,17 @@ struct Input {
     std::string scale_hash() const { return sha(so.data(), so.size() * sizeof(uint32_t)); }
     size_t raw_size() const { return w.size() + so.size() * sizeof(uint32_t); }
 
-    static Input load(const SafetensorsFile& model, unsigned layer) {
+    enum class Projection { Down, Gate, Up };
+    static Input load(const SafetensorsFile& model, unsigned layer, Projection proj = Projection::Down) {
         check(layer < 52, "layer out of range");
-        Input x(6656, 19968);
-        const auto prefix = "model.language_model.layers." + std::to_string(layer) + ".mlp.down_proj.";
+        const bool down = proj == Projection::Down;
+        Input x(down ? 6656 : 19968, down ? 19968 : 6656);
+        const char* key = down ? "down" : proj == Projection::Gate ? "gate" : "up";
+        const auto prefix = "model.language_model.layers." + std::to_string(layer) + ".mlp." + key + "_proj.";
         auto read = [&](const char* key, const char* dtype, unsigned cols, void* dst, size_t n) {
             const auto& m = model.info(prefix + key);
             check(m.dtype == dtype && m.shape == std::vector<int64_t>{x.n, cols} && m.nbytes == n,
-                  "unsupported Down tensor " + prefix + key);
+                  "unsupported INT4 tensor " + prefix + key);
             model.read_into(prefix + key, dst, n);
         };
         read("weight_packed", "U8", x.k / 2, x.w.data(), x.w.size());

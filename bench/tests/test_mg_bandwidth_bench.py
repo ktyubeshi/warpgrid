@@ -236,6 +236,16 @@ class BitsplitTest(unittest.TestCase):
 
 
 class TraceTest(unittest.TestCase):
+    def test_timing_bounds(self):
+        r = run("A", "sample", 1)
+        b.check_command_timing(dict(r, gpu_us=111))
+        b.check_command_timing(dict(r, gpu_us=0), allow_zero=True)
+        for v in (111.01, 1e9, float("inf"), -1, True, None):
+            with self.subTest(gpu_us=v), self.assertRaises(ValueError):
+                b.check_command_timing(dict(r, gpu_us=v), allow_zero=True)
+        with self.assertRaises(ValueError):
+            b.check_command_timing(dict(r, gpu_us=0))
+
     def test_synth(self):
         data = synth()
         self.assertEqual(b.synthetic(data)["inputs"], 76)
@@ -293,6 +303,7 @@ class TraceTest(unittest.TestCase):
             changed(d, "run", "B-direct", repeat=1),
             changed(d, "run", "B-direct", dispatches=6),
             changed(d, "run", "A", submit_us=999),
+            changed(d, "run", "A", gpu_us=1e9),
             changed(d, "run", "B-tg", gpu_us=float("nan")),
             changed(d, "timed_oracle", sha256=digest("another-reference")),
             changed(d, "timed_oracle", rows=6655),
