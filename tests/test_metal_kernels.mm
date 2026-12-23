@@ -19369,6 +19369,7 @@ int main(int argc, char** argv) {
                     ai4(lp + ".mlp.gate_proj", I, D); ai4(lp + ".mlp.up_proj", I, D); ai4(lp + ".mlp.down_proj", D, I);
                 });
 
+            EnvGuard heads("WARPGRID_MG_INT4_THREE_ROW_HEADS", "both");
             EnvGuard eg_res("WARPGRID_MG_RESIDENT_BF16", "ffn");
             ink::MuseGlimmerModel m;
             m.enable_prefix_snapshots = false;
@@ -19486,7 +19487,135 @@ int main(int argc, char** argv) {
             run_e18(t1);
             run_e18(t2);
             EXPECT_TRUE(t1 == t2 && t1.size() >= 4u);
+            // The small fixture has INT4 weights but lacks Wave 20's 30B geometry.
+            m.reset_cache(0);
+            int32_t check[3] = {};
+            m.forward_verify_greedy(prompt.data(), 3, 0, check, 0);
+            const auto rejected = m.startup_diagnostics();
+            EXPECT_TRUE(rejected.int4_three_row_heads == "off");
+            EXPECT_TRUE(!rejected.light_int4_three_row_qkvg_calls && !rejected.light_int4_three_row_lm_calls);
         });
+#ifdef WARPGRID_METAL_PRECOMPILED
+        run_test("muse_glimmer_metal_wave24_three_row_heads", []() {
+            struct Qkvg { uint32_t M, K, nq, nk, nv, ng; float gq, gk, gv, gg; };
+            struct Lm { uint32_t M, V, K; float gs, mult, cap; };
+            auto oracle = [](const char* name) -> id<MTLComputePipelineState> {
+                NSString* ns = [NSString stringWithUTF8String:name];
+                auto fn = [g_ctx.lib newFunctionWithName:ns];
+                if (!fn) return nil;
+                // The M3 Ultra INT4 GEMV profile uses fast magic subnormal unpack.
+                auto cv = [[MTLFunctionConstantValues alloc] init];
+                for (MTLFunctionConstant* c in fn.functionConstantsDictionary.allValues) {
+                    if (c.type == MTLDataTypeBool) {
+                        bool yes = c.index == 1 || c.index == 2 || c.index == 3 || c.index == 6;
+                        [cv setConstantValue:&yes type:c.type atIndex:c.index];
+                    }
+                }
+                NSError* err = nil;
+                fn = [g_ctx.lib newFunctionWithName:ns constantValues:cv error:&err];
+                return fn ? [g_ctx.dev newComputePipelineStateWithFunction:fn error:&err] : nil;
+            };
+            auto q1 = oracle("mg_nvfp4_gemv_qkvg_t1"), lm1 = oracle("mg_nvfp4_lm_head_softcap_t1");
+            auto q3 = g_ctx.pso("mg_exact_int4_qkvg_m3n2x8"), lm3 = g_ctx.pso("mg_exact_int4_lm_m3n2x8");
+            for (auto pso : {q1, lm1, q3, lm3})
+                EXPECT_TRUE(pso && pso.threadExecutionWidth == 32u && pso.maxTotalThreadsPerThreadgroup >= 128u);
+
+            struct Shape { uint32_t M, K, nq, nk, nv, ng, V; };
+            // Cover the full target QKVG shape and vocabulary width separately.
+            // Only the direct kernel test dispatches partial three-row tiles.
+            const Shape cases[] = {
+                {3, 6656, 4096, 256, 256, 4096, 257}, {3, 256, 17, 9, 3, 13, 202048},
+                {3, 1280, 1, 2, 9, 0, 7}, {3, 6656, 17, 9, 3, 13, 31},
+                {1, 256, 3, 1, 3, 5, 9}, {2, 256, 7, 1, 5, 0, 1}, {5, 768, 7, 5, 3, 9, 17}
+            };
+            for (auto [M,K,nq,nk,nv,ng,V] : cases) @autoreleasepool {
+                const uint32_t N[] = {nq,nk,nv,ng,V,V};
+                uint32_t seed = 0x920bac23u ^ (K+M);
+                auto next = [&] { seed = seed*1664525u + 1013904223u; return seed >> 24u; };
+                std::vector<uint16_t> hx((size_t)M*K);
+                for (size_t i = 0; i < hx.size(); ++i)
+                    hx[i] = f32_to_bf16((int(next())-128) * (i < K ? 0.00293f : 0.0183f));
+                auto x = g_ctx.buf(2*hx.size(), hx.data());
+                id<MTLBuffer> w[5], sc[5], y[6], ref[6][5];
+                for (uint32_t j = 0; j < 5; ++j) {
+                    const size_t nk_j = (size_t)std::max(1u, N[j])*K;
+                    std::vector<uint8_t> packed(nk_j/2);
+                    std::vector<_Float16> scale_offset(nk_j/128);
+                    for (auto& v : packed) v = (uint8_t)next();
+                    for (size_t i = 0; i < scale_offset.size(); i += 2) {
+                        scale_offset[i] = (_Float16)((next()+1u)*0.000241f);
+                        scale_offset[i+1] = (_Float16)(-9.5f + next()*0.015625f);
+                    }
+                    w[j] = g_ctx.buf(packed.size(), packed.data());
+                    sc[j] = g_ctx.buf(2*scale_offset.size(), scale_offset.data());
+                }
+                constexpr size_t guard = 256;
+                auto sentinel = [](size_t bytes) {
+                    auto buf = g_ctx.buf(bytes+2*guard);
+                    std::memset(buf.contents, 0xff, buf.length);
+                    return buf;
+                };
+                for (uint32_t j = 0; j < 6; ++j) {
+                    const size_t bytes = N[j]*(j < 4 ? 2u : 4u);
+                    y[j] = sentinel(M*bytes);
+                    for (uint32_t r = 0; r < M; ++r) ref[j][r] = sentinel(bytes);
+                }
+                id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (uint32_t r = 0; r <= M; ++r) {
+                    const bool tile = r == M;
+                    const uint32_t rows = tile ? M : 1u;
+                    const size_t offset = tile ? 0u : (size_t)r*K*2u;
+                    auto output = [&](unsigned j) { return tile ? y[j] : ref[j][r]; };
+                    auto run = [&](uint32_t groups) {
+                        [enc dispatchThreadgroups:MTLSizeMake(groups+1u, (rows+2u)/3u, 1)
+                            threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                    };
+                    Qkvg p{rows,K,nq,nk,nv,ng,1.0f,0.91f,1.07f,0.96f};
+                    [enc setComputePipelineState:tile ? q3 : q1];
+                    [enc setBuffer:x offset:offset atIndex:0];
+                    uint32_t group_count = 0;
+                    for (unsigned j = 0; j < 4; ++j) {
+                        [enc setBuffer:w[j] offset:0 atIndex:3*j+1];
+                        [enc setBuffer:sc[j] offset:0 atIndex:3*j+2];
+                        [enc setBuffer:output(j) offset:guard atIndex:3*j+3];
+                        group_count += (N[j]+7u)/8u;
+                    }
+                    [enc setBytes:&p length:sizeof(p) atIndex:13];
+                    run(tile ? group_count : (nq+nk+nv+ng+7u)/8u);
+                    for (unsigned j : {4u, 5u}) {
+                        Lm lp{rows,V,K,0.99f,0.19611613f,j == 4 ? 0.0f : 20.0f};
+                        [enc setComputePipelineState:tile ? lm3 : lm1];
+                        [enc setBuffer:x offset:offset atIndex:0];
+                        [enc setBuffer:w[4] offset:0 atIndex:1];
+                        [enc setBuffer:sc[4] offset:0 atIndex:2];
+                        [enc setBuffer:output(j) offset:guard atIndex:3];
+                        [enc setBytes:&lp length:sizeof(lp) atIndex:4];
+                        run(tile ? (V+7u)/8u : (V+15u)/16u);
+                    }
+                }
+                [enc endEncoding];
+                EXPECT_TRUE(g_ctx.run_cb(cb));
+                for (uint32_t j = 0; j < 6; ++j) {
+                    const size_t width = j < 4 ? 2u : 4u;
+                    const auto* dst = static_cast<const uint8_t*>(y[j].contents);
+                    for (size_t i = 0; i < guard; ++i)
+                        EXPECT_TRUE(dst[i] == 0xffu && dst[guard+M*N[j]*width+i] == 0xffu);
+                    for (uint32_t r = 0; r < M; ++r) {
+                        const auto* source = static_cast<const uint8_t*>(ref[j][r].contents)+guard;
+                        for (uint32_t c = 0; c < N[j]; ++c) {
+                            const auto* got = dst+guard+((size_t)r*N[j]+c)*width;
+                            const float val = j < 4 ? bf16_to_f32(*(const uint16_t*)got) : *(const float*)got;
+                            const bool ok = std::isfinite(val) && std::memcmp(got,source+c*width,width)==0;
+                            if (!ok) fprintf(stderr,"INT4 M=%u K=%u matrix=%u row=%u col=%u value=%a\n", M,K,j,r,c,val);
+                            EXPECT_TRUE(ok);
+                        }
+                    }
+                }
+            }
+        });
+#endif
+
         run_test("muse_glimmer_metal_e18b_int4_fast_parity", []() {
             namespace fs = std::filesystem;
             struct EnvGuard {

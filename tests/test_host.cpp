@@ -28324,6 +28324,47 @@ int main(int argc, char** argv) {
         EXPECT_TRUE(!ink::muse_glimmer_parse_gpu_df2_verify_env("bogus").valid);
     });
 
+    run_test("muse_glimmer_wave24_three_row_heads", []() {
+        using namespace ink;
+        for (auto s : {(const char*)nullptr, "", "off", "0"}) {
+            auto parsed = parse_mg_int4_three_row_heads(s);
+            EXPECT_TRUE(parsed.valid && parsed.mode == 0);
+        }
+        for (int i = 0; i <= 3; ++i) {
+            auto name = mg_int4_three_row_heads_name(i & kMgThreeQkvg, i & kMgThreeLm);
+            auto parsed = parse_mg_int4_three_row_heads(name);
+            EXPECT_TRUE(parsed.valid && parsed.mode == i);
+        }
+        for (auto s : {"down", "linear", "all", "qkv", "LM", " both"}) {
+            auto parsed = parse_mg_int4_three_row_heads(s);
+            EXPECT_TRUE(!parsed.valid && parsed.mode == 0);
+        }
+        MuseGlimmerConfig cfg;
+        constexpr auto ultra = MgOptProfile::M3Ultra;
+        EXPECT_TRUE(mg_int4_three_row_supported(cfg, true, ultra, true, 3u));
+        EXPECT_TRUE(!mg_int4_three_row_supported(cfg, false, ultra, true, 3u));
+        EXPECT_TRUE(!mg_int4_three_row_supported(cfg, true, ultra, false, 3u));
+        EXPECT_TRUE(!mg_int4_three_row_supported(cfg, true, ultra, true, 2u));
+        for (auto p : {MgOptProfile::Legacy, MgOptProfile::M3UltraFast, MgOptProfile::Auto})
+            EXPECT_TRUE(!mg_int4_three_row_supported(cfg, true, p, true, 3u));
+        cfg.hidden_size = 4096;
+        EXPECT_TRUE(!mg_int4_three_row_supported(cfg, true, ultra, true, 3u));
+        cfg.hidden_size = 6656;
+        cfg.intermediate_size = 16384;
+        EXPECT_TRUE(!mg_int4_three_row_supported(cfg, true, ultra, true, 3u));
+        for (auto m : {1u, 2u, 3u, 4u, 8u}) {
+            EXPECT_TRUE(mg_three_row_qkvg_groups(m, 6656, 4096, 256) == (m == 3 ? 1088u : 0u));
+            EXPECT_TRUE(mg_three_row_lm_groups(m, 6656, 202048, true) == (m == 3 ? 25256u : 0u));
+            EXPECT_TRUE(mg_three_row_lm_groups(m, 6656, 202048, false) == 0u);
+        }
+        EXPECT_TRUE(mg_three_row_qkvg_groups(3, 6656, 4096, 1024) == 0u);
+        EXPECT_TRUE(mg_three_row_qkvg_groups(3, 6656, 2048, 256) == 0u);
+        EXPECT_TRUE(mg_three_row_qkvg_groups(3, 4096, 4096, 256) == 0u);
+        EXPECT_TRUE(mg_three_row_lm_groups(3, 6656, 0, true) == 0u);
+        EXPECT_TRUE(mg_three_row_lm_groups(3, 6656, 17, true) == 3u);
+        EXPECT_TRUE(mg_three_row_lm_groups(3, 4096, 17, true) == 0u);
+    });
+
     run_test("muse_glimmer_e18b_int4_fast_env", []() {
         for (const char* s : {(const char*)nullptr, "", "auto"}) {
             auto r = ink::parse_mg_int4_fast_env(s);

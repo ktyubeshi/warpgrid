@@ -40,8 +40,8 @@ src/metal/deepseek_v41_kernels.air: src/metal/deepseek_v41_kernels.metal
 src/metal/muse_glimmer_kernels.air: src/models/muse_glimmer/metal/kernels.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/muse_glimmer/metal/kernels.metal -o src/metal/muse_glimmer_kernels.air
 
-src/metal/muse_glimmer_int4_three_row.air: src/models/muse_glimmer/metal/int4_m3n2x8.metal src/models/muse_glimmer/metal/int4_heads.h
-	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c $< -o $@
+src/metal/muse_glimmer_int4_three_row.air: src/models/muse_glimmer/metal/int4_m3n2x8.metal src/models/muse_glimmer/metal/int4_heads.h Makefile
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -DMG_ORDERED_HEADS=1 -c $< -o $@
 
 src/metal/nemochonk_kernels.air: src/models/nemochonk/metal/kernels.metal
 	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -c src/models/nemochonk/metal/kernels.metal -o src/metal/nemochonk_kernels.air

@@ -49,6 +49,7 @@ public:
         bool metal4_lib = false;
         uint32_t linear_multi_m_max = 3u;
         std::string int4_three_row = "off";
+        std::string int4_three_row_heads = "off";
         std::string attn_split_kv;
         std::string gqa_attn;
         std::string gqa_balanced_split;
@@ -127,6 +128,8 @@ public:
         uint64_t light_linear_sg8_calls = 0;
         uint64_t light_int4_three_row_o_calls = 0;
         uint64_t light_int4_three_row_down_calls = 0;
+        uint64_t light_int4_three_row_qkvg_calls = 0;
+        uint64_t light_int4_three_row_lm_calls = 0;
         uint64_t light_linear_v2_calls = 0;
         uint64_t light_qkvg_sg8_calls = 0;
         uint64_t light_qkvg_v2_calls = 0;

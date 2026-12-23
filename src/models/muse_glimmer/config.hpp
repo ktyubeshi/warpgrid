@@ -1572,6 +1572,38 @@ inline MgEnvParseResult parse_mg_opt_profile_env(const char* ev) {
     return r;
 }
 
+// Independent of WARPGRID_MG_INT4_THREE_ROW, which still controls O and down.
+enum MgThreeRowHead { kMgThreeQkvg = 1, kMgThreeLm = 2 };
+
+inline MgEnvParseResult parse_mg_int4_three_row_heads(const char* raw) {
+    if (!raw || !*raw || std::strcmp(raw, "off") == 0 || std::strcmp(raw, "0") == 0)
+        return {0, true};
+    if (std::strcmp(raw, "qkvg") == 0) return {kMgThreeQkvg, true};
+    if (std::strcmp(raw, "lm") == 0) return {kMgThreeLm, true};
+    if (std::strcmp(raw, "both") == 0) return {kMgThreeQkvg | kMgThreeLm, true};
+    return {0, false};
+}
+
+inline const char* mg_int4_three_row_heads_name(bool qkvg, bool lm) {
+    return qkvg ? (lm ? "both" : "qkvg") : (lm ? "lm" : "off");
+}
+
+inline bool mg_int4_three_row_supported(const MuseGlimmerConfig& cfg, bool int4, MgOptProfile profile,
+                                         bool subnorm, uint32_t multi_m_limit) {
+    return int4 && cfg.hidden_size == 6656 && cfg.intermediate_size == 19968 &&
+           profile == MgOptProfile::M3Ultra && subnorm && multi_m_limit >= 3u;
+}
+
+inline uint32_t mg_three_row_qkvg_groups(uint32_t M, uint32_t D, uint32_t Q, uint32_t KV) {
+    if (M != 3u || D != 6656u || Q != 4096u || KV != 256u) return 0u;
+    return 2u * ((Q+7u)/8u + (KV+7u)/8u);
+}
+
+inline uint32_t mg_three_row_lm_groups(uint32_t M, uint32_t D, uint32_t V, bool target) {
+    if (!target || M != 3u || D != 6656u || !V) return 0u;
+    return 1u + (V-1u)/8u;
+}
+
 inline bool mg_is_m3_ultra_gpu_name(const char* gpu_name) {
     return gpu_name != nullptr && std::strstr(gpu_name, "M3 Ultra") != nullptr;
 }

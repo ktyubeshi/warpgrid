@@ -490,6 +490,8 @@ struct MuseGlimmerModel::Impl {
     id<MTLComputePipelineState> p_lm_v2_sg8_argmax = nil;
     struct Int4PsoBank {
         id<MTLComputePipelineState> p_three_row = nil;
+        id<MTLComputePipelineState> p_three_qkvg = nil;
+        id<MTLComputePipelineState> p_three_lm = nil;
         bool three_row_o = false;
         id<MTLComputePipelineState> p_embed = nil;
         id<MTLComputePipelineState> p_gemv1 = nil;
@@ -961,6 +963,8 @@ struct MuseGlimmerModel::Impl {
     uint64_t light_linear_sg8_calls = 0;
     uint64_t light_int4_three_row_o_calls = 0;
     uint64_t light_int4_three_row_down_calls = 0;
+    uint64_t light_int4_three_row_qkvg_calls = 0;
+    uint64_t light_int4_three_row_lm_calls = 0;
     uint64_t light_linear_v2_calls = 0;
     uint64_t light_qkvg_sg8_calls = 0;
     uint64_t light_qkvg_v2_calls = 0;
@@ -1082,6 +1086,8 @@ struct MuseGlimmerModel::Impl {
         light_linear_sg8_calls = 0;
         light_int4_three_row_o_calls = 0;
         light_int4_three_row_down_calls = 0;
+        light_int4_three_row_qkvg_calls = 0;
+        light_int4_three_row_lm_calls = 0;
         light_linear_v2_calls = 0;
         light_qkvg_sg8_calls = 0;
         light_qkvg_v2_calls = 0;
@@ -2877,7 +2883,7 @@ struct MuseGlimmerModel::Impl {
 
     void encode_qkvg(id<MTLComputeCommandEncoder> enc, uint32_t M,
                      const MetalLayerWeights& lw, uint32_t Qdim, uint32_t KVdim, uint32_t D,
-                       TimedStage* timer = nullptr) {
+                     TimedStage* timer = nullptr, bool verify_rows = false) {
         const bool i4 = lw.q_proj.is_int4;
         const bool same_fmt = (lw.k_proj.is_int4 == i4 && lw.v_proj.is_int4 == i4 && lw.gate_proj.is_int4 == i4);
         const bool k_ok_q = same_fmt && (!i4 || ((D & 255u) == 0u));
@@ -2897,6 +2903,12 @@ struct MuseGlimmerModel::Impl {
         id<MTLComputePipelineState> l_qkvg16 = i4 ? int4_psos.p_qkvg16 : p_qkvg16;
         const uint32_t multi_m_lim = std::clamp<uint32_t>(linear_multi_m_max, 3u, 8u);
         if (M <= multi_m_lim) {
+            const uint32_t groups = verify_rows && i4 && int4_psos.p_three_qkvg
+                ? mg_three_row_qkvg_groups(M, D, Qdim, KVdim) : 0u;
+            if (groups) {
+                l_qkvgm = int4_psos.p_three_qkvg;
+                ++light_int4_three_row_qkvg_calls;
+            }
             record_pso_dispatch((M == 1u ? l_qkvg1 : l_qkvgm), LinearCaller::Other);
             MgNvfp4QkvgParams qp{
                 M, D, Qdim, KVdim, KVdim, Qdim,
@@ -2918,7 +2930,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:lw.gate_proj.sc offset:0 atIndex:11];
             [enc setBuffer:d_gate offset:0 atIndex:12];
             [enc setBytes:&qp length:sizeof(qp) atIndex:13];
-            uint32_t tg_x = (M == 1u) ? ((total_N + 7u) / 8u) : ((total_N + 3u) / 4u);
+            const uint32_t tg_x = groups ? groups : (M == 1u) ? ((total_N + 7u) / 8u) : ((total_N + 3u) / 4u);
             [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         } else if (try_encode_qkvg_v2(enc, M, d_norm, lw.q_proj, lw.k_proj, lw.v_proj, lw.gate_proj,
@@ -3384,7 +3396,8 @@ struct MuseGlimmerModel::Impl {
 
     void encode_lm_head_buf(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x_buf, id<MTLBuffer> logits_buf,
                             uint32_t n_logits, const MuseGlimmerConfig& cfg,
-                            float out_mult_override = -1.0f, float softcap_override = -1.0f) {
+                            float out_mult_override = -1.0f, float softcap_override = -1.0f,
+                            bool verify_rows = false) {
         const uint32_t V = (uint32_t)cfg.vocab_size;
         const uint32_t D = (uint32_t)cfg.hidden_size;
         const bool i4 = lm_head.is_int4;
@@ -3467,6 +3480,13 @@ struct MuseGlimmerModel::Impl {
         while (off < n_logits) {
             uint32_t bm = std::min<uint32_t>(8u, n_logits - off);
             id<MTLComputePipelineState> lm_pso = (bm == 1u ? l_lm1 : (i4 ? int4_psos.p_lmm[bm] : p_lmm[bm]));
+            // Only use full single-slot target verification, never a draft or tail of a larger call.
+            const uint32_t groups = i4 && int4_psos.p_three_lm
+                ? mg_three_row_lm_groups(n_logits, D, V, verify_rows) : 0u;
+            if (groups) {
+                lm_pso = int4_psos.p_three_lm;
+                ++light_int4_three_row_lm_calls;
+            }
             MgLmHeadParams lp{bm, V, D, lm_head.gscale, om, sc};
             [enc setComputePipelineState:lm_pso];
             [enc setBuffer:x_buf offset:(size_t)off * (size_t)D * 2u atIndex:0];
@@ -3474,7 +3494,7 @@ struct MuseGlimmerModel::Impl {
             [enc setBuffer:lm_head.sc offset:0 atIndex:2];
             [enc setBuffer:logits_buf offset:(size_t)off * (size_t)V * sizeof(float) atIndex:3];
             [enc setBytes:&lp length:sizeof(lp) atIndex:4];
-            uint32_t tg_x = (bm == 1u) ? ((V + 15u) / 16u) : ((V + 3u) / 4u);
+            const uint32_t tg_x = groups ? groups : (bm == 1u) ? ((V + 15u) / 16u) : ((V + 3u) / 4u);
             [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             record_pso_dispatch(lm_pso, LinearCaller::Other);
@@ -3483,9 +3503,9 @@ struct MuseGlimmerModel::Impl {
     }
 
     void encode_lm_head(id<MTLComputeCommandEncoder> enc, uint32_t n_logits,
-                        const MuseGlimmerConfig& cfg) {
+                        const MuseGlimmerConfig& cfg, bool verify_rows = true) {
         if (trace_dispatch) target_lm_head_calls++;
-        encode_lm_head_buf(enc, d_norm, d_logits_f32, n_logits, cfg);
+        encode_lm_head_buf(enc, d_norm, d_logits_f32, n_logits, cfg, -1.0f, -1.0f, verify_rows);
     }
 
     void encode_argmax(id<MTLComputeCommandEncoder> enc, uint32_t B, uint32_t V) {
@@ -3995,6 +4015,8 @@ struct MuseGlimmerModel::Impl {
         d.metal4_lib = metal4_lib;
         d.linear_multi_m_max = linear_multi_m_max;
         d.int4_three_row = int4_psos.p_three_row ? (int4_psos.three_row_o ? "linear" : "down") : "off";
+        d.int4_three_row_heads = mg_int4_three_row_heads_name(int4_psos.p_three_qkvg != nil,
+                                                               int4_psos.p_three_lm != nil);
         d.attn_split_kv = (attn_split_kv_mode == kMgDecodeSplits) ? "decode"
                         : (attn_split_kv_mode == -1) ? "auto"
                         : (attn_split_kv_mode == 0) ? "off"
@@ -4063,6 +4085,8 @@ struct MuseGlimmerModel::Impl {
         d.light_linear_sg8_calls = light_linear_sg8_calls;
         d.light_int4_three_row_o_calls = light_int4_three_row_o_calls;
         d.light_int4_three_row_down_calls = light_int4_three_row_down_calls;
+        d.light_int4_three_row_qkvg_calls = light_int4_three_row_qkvg_calls;
+        d.light_int4_three_row_lm_calls = light_int4_three_row_lm_calls;
         d.light_linear_v2_calls = light_linear_v2_calls;
         d.light_qkvg_sg8_calls = light_qkvg_sg8_calls;
         d.light_qkvg_v2_calls = light_qkvg_v2_calls;
@@ -4780,7 +4804,7 @@ struct MuseGlimmerModel::Impl {
 #ifdef WARPGRID_MG_PARITY_PROBE
                     parity_capture(enc, l, "norm", d_norm, D);
 #endif
-                    encode_qkvg(enc, T, lw, Qdim, KVdim, D);
+                    encode_qkvg(enc, T, lw, Qdim, KVdim, D, nullptr, all_logits);
 #ifdef WARPGRID_MG_PARITY_PROBE
                     parity_capture(enc, l, "q", d_q, Qdim);
                     parity_capture(enc, l, "k", d_k, KVdim);
@@ -4979,7 +5003,7 @@ struct MuseGlimmerModel::Impl {
             }
             run_stage(prof.qkvg_ms, [&](id<MTLComputeCommandEncoder> enc, TimedStage* stage) {
                 encode_qkvg(enc, T, lw, Qdim, KVdim, D,
-                              split_dequant ? stage : nullptr);
+                             split_dequant ? stage : nullptr, all_logits);
             });
             run_timed(prof.attn_ms, [&](id<MTLComputeCommandEncoder> enc) {
                 encode_single_slot_attn(enc, lw, cfg, T, start_pos, slot_id, Hq, Hkv, HD);
@@ -5198,7 +5222,7 @@ struct MuseGlimmerModel::Impl {
                 }
             }
 
-            encode_lm_head(enc, B, cfg);
+            encode_lm_head(enc, B, cfg, false);
             if (do_argmax) encode_argmax(enc, B, V);
 
             [enc endEncoding];
@@ -5751,21 +5775,33 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
     }
 
+    const bool three_row_ok = mg_int4_three_row_supported(cfg, detected_is_int4, impl_->opt_profile_effective,
+                                                            impl_->int4_subnorm_alu_enabled, impl_->linear_multi_m_max);
+    auto make_three_row = [&](const char* name) -> id<MTLComputePipelineState> {
+        auto pso = impl_->make_pso_optional(name);
+        if (!pso || pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 128) return nil;
+        impl_->register_pso_telemetry(pso, kMgTelInt4SubnormAlu);
+        return pso;
+    };
     if (const char* env = std::getenv("WARPGRID_MG_INT4_THREE_ROW"); env && *env && std::strcmp(env, "off")) {
         const bool linear = !std::strcmp(env, "linear");
-        if ((linear || !std::strcmp(env, "down")) && detected_is_int4 &&
-            cfg.hidden_size == 6656 && cfg.intermediate_size == 19968 &&
-            impl_->opt_profile_effective == MgOptProfile::M3Ultra && impl_->int4_subnorm_alu_enabled &&
-            impl_->linear_multi_m_max >= 3) {
-            auto pso = impl_->make_pso_optional("mg_exact_int4_m3n2x8");
-            if (pso && pso.threadExecutionWidth == 32 && pso.maxTotalThreadsPerThreadgroup >= 128) {
-                impl_->int4_psos.p_three_row = pso;
-                impl_->int4_psos.three_row_o = linear;
-                impl_->register_pso_telemetry(pso, kMgTelInt4SubnormAlu);
-            }
+        if ((linear || !std::strcmp(env, "down")) && three_row_ok) {
+            impl_->int4_psos.p_three_row = make_three_row("mg_exact_int4_m3n2x8");
+            impl_->int4_psos.three_row_o = linear && impl_->int4_psos.p_three_row != nil;
         }
         fprintf(stderr, "[warpgrid] INT4 three-row projections requested=%s effective=%s\n",
                 env, impl_->int4_psos.p_three_row ? env : "off");
+    }
+    if (const char* env = std::getenv("WARPGRID_MG_INT4_THREE_ROW_HEADS"); env && *env) {
+        const auto requested = parse_mg_int4_three_row_heads(env);
+        auto& bank = impl_->int4_psos;
+        if (three_row_ok && (requested.mode & kMgThreeQkvg) && cfg.num_attention_heads == 32 &&
+            cfg.num_key_value_heads == 2 && cfg.head_dim == 128)
+            bank.p_three_qkvg = make_three_row("mg_exact_int4_qkvg_m3n2x8");
+        if (three_row_ok && (requested.mode & kMgThreeLm) && st.has("lm_head.weight_packed"))
+            bank.p_three_lm = make_three_row("mg_exact_int4_lm_m3n2x8");
+        fprintf(stderr, "[warpgrid] INT4 three-row heads requested=%s effective=%s\n", env,
+                mg_int4_three_row_heads_name(bank.p_three_qkvg != nil, bank.p_three_lm != nil));
     }
     impl_->p_embed = impl_->make_pso("mg_embed_norm_nvfp4");
     impl_->p_rms = impl_->make_pso("mg_rmsnorm");
