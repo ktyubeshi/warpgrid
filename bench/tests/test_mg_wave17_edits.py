@@ -36,6 +36,8 @@ class TinyEdits(unittest.TestCase):
     def test_limits(self):
         for extra in (["--lines", "0"], ["--steps", "898"], ["--steps", "0"], ["--length", "4096"],
                       ["--tokens", "2049"], ["--max-seq-len", "1048577"], ["--edited-first"],
+                      ["--grow-to", "-16384"], ["--grow-to", "8192"], ["--grow-to", "32768"],
+                      ["--grow-to", "147456", "--max-seq-len", "150000"],
                       ["--partial-tiles"], ["--append-tiles", "--inplace-reuse", "exact"]):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 edits.long.options(BASE + extra, edits=True)
@@ -80,22 +82,40 @@ class TinyEdits(unittest.TestCase):
         self.assertEqual(stream.content, "visible")
         self.assertEqual(set(stream.stats), {"visible_ms", "elapsed_ms"})
 
-    def exercise(self, fault=None):
+    def exercise(self, fault=None, *, grow=False):
         args = edits.long.options(BASE + ["--steps", "3", "--lines", "64", "--short-tiles",
                                          "--append-tiles", "--partial-tiles"], edits=True)
         args.plan = fault == "plan"
+        args.length = 16384 if grow else 0
         geo = edits.cache.Geometry(2048, 10240, 2048, 10240, 2048, tiled=True, exact=True,
                                    short_tiles=True, append_tiles=True, partial_tiles=True)
         replies, sent, rows = [], [], []
         self.rows = rows
+        vocabulary = {}
+
+        def words(body):
+            # Like the real chat template, start a reply with the same ID
+            # that will begin its message in the next turn.
+            ids = [1] * 140
+            for m in body["messages"]:
+                ids.append(2 if m["role"] == "user" else 3)
+                ids.extend(vocabulary.setdefault(w, len(vocabulary)+5) for w in m["content"].split())
+                ids.append(4)
+            return tuple(ids + [3])
 
         @contextmanager
         def measured(args, emit, vocab, geometry, *, growing=False, label="server"):
             emit(phase=label)
 
             def send(turn, expected):
-                self.assertIsNone(expected)
-                if growing:
+                if expected is not None:
+                    self.assertTrue(grow and growing)
+                    visible = " " + ", ".join(expected) + " "
+                    lcp = edits.cache.common(sent[-1].ids, turn.ids) if sent else 0
+                    old = len(sent[-1].ids) if sent else 0
+                    sent.append(turn)
+                    replies.append(visible)
+                elif growing:
                     if sent:
                         self.assertEqual(turn.body["messages"][-2], dict(role="assistant", content=replies[-1]))
                     text = turn.body["messages"][-1]["content"].split("must now be ")[1].split(".")[0]
@@ -109,11 +129,20 @@ class TinyEdits(unittest.TestCase):
                     self.assertIs(turn, sent[-1])
                     visible, lcp = replies[-1], 0
                 n = len(turn.ids)
-                hit = geometry.append_hit(lcp, n) if lcp else 0
+                if expected is not None and n == old:
+                    hit = n if lcp == n else edits.long.expected_edit_hit(n, lcp, geometry)
+                else:
+                    hit = geometry.append_hit(lcp, n) if lcp else 0
                 row = dict(prompt_count=n, prompt_sha256=turn.digest, lcp=lcp, cached=hit,
                            finish="stop", generated=20, content_sha256=hashlib.sha256(visible.encode()).hexdigest(),
                            reasoning_content_sha256="a"*64, ids_sha256="b"*64, logits=dict(sha256="c"*64, argmax=1),
                            visible_ms=3, elapsed_ms=4)
+                if expected is not None:
+                    row.update(exact_format=fault != "history_wrong", prompt_length_delta=n-old)
+                    if fault == "history_stop":
+                        row["finish"] = "length"
+                    if fault == "history_replay" and n == lcp:
+                        row["ids_sha256"] = "e"*64
                 if not growing and fault == "ids":
                     row["ids_sha256"] = "d"*64
                 if fault == "stop":
@@ -126,13 +155,29 @@ class TinyEdits(unittest.TestCase):
             yield send
 
         with patch.object(edits.long, "layout", return_value=(2, geo)), \
-                patch.object(edits.cache, "tokenizer", return_value=nullcontext(encode)), \
+                patch.object(edits.cache, "tokenizer", return_value=nullcontext(words if grow else encode)), \
                 patch.object(edits.server, "sha", return_value="a"*64), \
                 patch.object(edits.server, "exclusive", return_value=nullcontext()) as lock, \
                 patch.object(edits.server, "check_idle"), patch.object(edits.long, "measured", measured):
             edits.run(args, lambda **r: rows.append(r))
         if args.plan:
             lock.assert_not_called()
+
+    def test_edits_after_growth_continue_the_same_slot(self):
+        self.exercise("plan", grow=True)
+        self.assertEqual([r["phase"] for r in self.rows[-4:]], ["history_geometry"] + ["input"]*3)
+        self.exercise(grow=True)
+        self.assertEqual(sum(r["phase"] == "server" for r in self.rows), 1)
+        geometry, = (r for r in self.rows if r["phase"] == "history_geometry")
+        self.assertEqual((geometry["correct"], geometry["stopped"]), (11, 11))
+        first = next(r for r in self.rows if r["phase"] == "edit")
+        self.assertEqual((first["lcp"], first["cached"]), (16384, 16384))
+        self.assertEqual(self.rows[-2]["cached"], 0)
+        self.assertTrue(self.rows[-1]["ids_match"])
+        for fault in ("history_wrong", "history_stop", "history_replay"):
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, "history|replay"):
+                self.exercise(fault, grow=True)
+            self.assertNotIn("edit", [r["phase"] for r in self.rows])
 
     def test_plan_and_live_history(self):
         self.exercise("plan")

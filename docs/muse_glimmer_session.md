@@ -94,3 +94,37 @@ and some CPU tests and builds overlapped the growing session. Peak child
 RSS was 30.30 GiB. Swap usage was zero before and after both trials.
 The exercise demonstrates retrieval in this conversation. It does not
 establish fixed-context p95, general coding accuracy or full 1M support.
+
+## Continue coding in the same slot
+
+A conversation with 131,072 tokens of history is different from sending
+a new 131,072-token request before every small change. To measure the
+former, let the history reach the target once, then make 32 one-line
+changes without restarting the server. The first request in the run has
+3,072 tokens. The capacity includes room for later prompts and replies.
+
+```sh
+out=$(mktemp -d)
+python3 -B tools/mg_wave17_edits.py --model "$MODEL" --dflash2 "$DRAFT" \
+  --draft-k 7 --grow-to 16384 --max-seq-len 32768 --lines 32 --steps 32 \
+  --short-tiles --append-tiles --partial-tiles --out "$out/edits16.jsonl"
+python3 -B tools/mg_wave17_edits.py --model "$MODEL" --dflash2 "$DRAFT" \
+  --draft-k 7 --grow-to 131072 --max-seq-len 135168 --lines 32 --steps 32 \
+  --short-tiles --append-tiles --partial-tiles --out "$out/edits128.jsonl"
+```
+
+Run with `--plan` and a different output path first to check the
+expected size. Only a measured request captures actual reply lengths.
+The 128K run can take many minutes. Keep other GPU trials idle.
+
+The `history_*` records describe the growing part. They include the
+mid-conversation correction, the late edit and its exact replay. Check
+the expected cache boundaries, retrieved values and stop reasons before
+starting the short edits. The next turn adds a new synthetic file. Its
+tokenized prefix must include the whole last request, followed by the
+actual visible answer. Remaining turns change the same function. Each
+`edit` uses the existing slot. Report the new file separately from the
+later corrections. A single `reference` recomputes the **last** prompt
+in a fresh process after all the edits. It is excluded from the time
+for interactive turns. Logit and ID equality there does not by itself
+prove equality at earlier turns.

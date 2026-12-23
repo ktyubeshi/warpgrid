@@ -5,16 +5,22 @@
 
 A plan uses the canonical replies. A measured session keeps actual visible replies
 in memory. No generated code is compiled, evaluated or written to the log.
+Use --grow-to 16384 or --grow-to 131072 with room for the edits to exercise
+the same workload after a conversation in the same server slot.
 """
 from dataclasses import dataclass
 import json
 import math
 import random
 import re
+import resource
+import sys
 
 if __package__:
+    from . import mg_wave17_session as session
     from . import mg_wave17_cache as cache, mg_wave17_long as long, mg_wave17_server as server
 else:
+    import mg_wave17_session as session
     import mg_wave17_cache as cache, mg_wave17_long as long, mg_wave17_server as server
 
 
@@ -36,15 +42,20 @@ class Fix:
                     code_exact=visible == self.answer, one_line=len(visible.splitlines()) == 1)
 
 
-def exchange(args, encode, visit):
+def exchange(args, encode, visit, *, prefix=None):
     # Keep the sample size fixed for a given step count. It affects the seeded sequence.
     values = iter(random.Random(args.seed).sample(range(100, 1000), args.steps + 3))
     initial = ("This file holds independent C++ helpers. We will fix adjust_offset in small steps.\n"
                "```cpp\n" + Fix("+", next(values)).answer + "\n" +
                "".join(f"int entry_{i:03}(int x) {{ return x + {(args.seed+i*33)%791+100}; }}\n"
                        for i in range(args.lines)) + "```\n")
-    history = []
-    previous = ()
+    history, previous = [], ()
+    if prefix is not None:
+        turn, reply = prefix
+        if not reply.strip():
+            raise ValueError("missing visible history at the handoff")
+        history = turn.body["messages"] + [dict(role="assistant", content=reply)]
+        previous = turn.ids
     for step in range(1, args.steps + 1):
         fix = Fix(("+", "-", "^")[(step - 1) // 3 % 3], next(values))
         text = ((initial if step == 1 else "") +
@@ -68,13 +79,35 @@ def exchange(args, encode, visit):
 
 def run(args, emit):
     vocab, geo = long.layout(args)
-    emit(phase="plan", planned_only=args.plan, steps=args.steps, lines=args.lines, seed=args.seed,
+    emit(phase="plan", planned_only=args.plan, grow_to=args.length, steps=args.steps, lines=args.lines, seed=args.seed,
          tokens=args.tokens, k=args.draft_k if args.dflash2 else None, context=args.max_seq_len,
          chunk=args.max_chunk, layers_per_command=args.layers_per_command, inplace_reuse=args.inplace_reuse,
          short_tiles=args.short_tiles, append_tiles=args.append_tiles, partial_tiles=args.partial_tiles,
          target_config_sha256=server.sha(args.model / "config.json"),
          draft_config_sha256=server.sha(args.dflash2 / "config.json") if args.dflash2 else None,
          tokenizer_sha256=server.sha(args.model / "tokenizer.json"))
+
+    def grow(send=None):
+        if not args.length:
+            return None
+
+        def record(phase, **row):
+            emit(phase="history_" + phase, **row)
+
+        if send is None:
+            def preview(phase, step, turn, answer):
+                record(phase, step=step, prompt_count=len(turn.ids), prompt_sha256=turn.digest)
+                return ",".join(answer)
+
+            turn, answer, places = session.walk(args, encode, preview)
+            record("geometry", positions=places)
+            return turn, ",".join(answer)
+        history = session.measure_history(args, encode, record, geo, send)
+        record("geometry", positions=history.positions, requests=history.requests,
+               correct=history.correct, stopped=history.stopped)
+        if history.requests != history.correct or history.requests != history.stopped:
+            raise ValueError("incomplete or incorrect history before the edits")
+        return history.final, history.visible
 
     def plan(step, turn, fix, lcp):
         n = len(turn.ids)
@@ -110,17 +143,19 @@ def run(args, emit):
 
     with cache.tokenizer(args) as encode:
         if args.plan:
-            exchange(args, encode, plan)
+            exchange(args, encode, plan, prefix=grow())
             return
         with server.exclusive():
             server.check_idle()
             with long.measured(args, emit, vocab, geo, growing=True) as send:
-                final, fix = exchange(args, encode, edit)
+                final, fix = exchange(args, encode, edit, prefix=grow(send))
             with long.measured(args, emit, vocab, geo, label="reference_server") as replay:
                 ref, ref_values, _ = request(replay, final, fix)
                 emit(phase="reference", **ref)
     same = cache.compare(last, ref, last_values, ref_values)
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     emit(phase="summary", checked=args.steps, correct=correct, exact=exact, one_line=one_line,
+         max_child_rss_bytes=usage.ru_maxrss if sys.platform == "darwin" else None,
          stopped=stopped, reference_valid=ref["code_correct"], **same)
     if not all(same[k] is True for k in ("ids_match", "logits_match", "argmax_match", "response_match")):
         raise ValueError("final edit differs from fresh replay")

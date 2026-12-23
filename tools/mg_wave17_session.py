@@ -1,4 +1,5 @@
 """Grow an editing conversation in one slot, retaining only visible assistant replies."""
+from typing import NamedTuple
 import json
 import random
 import resource
@@ -118,6 +119,54 @@ def walk(args, encode, visit):
     return turn, answer, positions(encode, turn, answer)
 
 
+class History(NamedTuple):
+    final: cache.Turn
+    expected: list
+    positions: list
+    visible: str
+    edit: dict
+    edit_values: object
+    requests: int
+    correct: int
+    stopped: int
+
+
+def measure_history(args, encode, emit, geo, send):
+    """Grow a real conversation in an already open slot, leaving its reply available."""
+    checked = correct = stopped = 0
+    last_visible = ""
+    edited = edited_values = None
+
+    def visit(phase, step, turn, answer):
+        nonlocal checked, correct, stopped, edited, edited_values, last_visible
+        row, values, visible = send(turn, answer)
+        n, lcp, hit = row["prompt_count"], row["lcp"], row["cached"]
+        row.update(changed_suffix=n-lcp, shared_recomputed=lcp-hit)
+        if phase == "append":
+            if n-row["prompt_length_delta"] != lcp:
+                raise ValueError("chat template changed a previous prompt")
+            row["expected_hit"] = geo.append_hit(lcp, n)
+        if phase in ("edit", "rewind"):
+            row["expected_hit"] = long.expected_edit_hit(n, lcp, geo)
+        if phase == "edit":
+            edited, edited_values = row, values
+        if phase == "repeat":
+            row["replay"] = cache.compare_outputs(row, edited)
+        emit(phase=phase, step=step, **row)
+        if phase == "repeat" and (hit != n or not all(row["replay"].values())):
+            raise ValueError("edited reply or replay mismatch")
+        if row.get("expected_hit", hit) != hit:
+            raise ValueError("unexpected edit or append alignment or retention")
+        correct += int(row["exact_format"])
+        checked += 1
+        stopped += row["finish"] == "stop"
+        last_visible = visible
+        return visible
+
+    final, expected, places = walk(args, encode, visit)
+    return History(final, expected, places, last_visible, edited, edited_values, checked, correct, stopped)
+
+
 def run(args, emit):
     vocab, geo = long.layout(args)
     emit(phase="plan", length=args.length, context=args.max_seq_len, deltas=DELTAS, seed=args.seed,
@@ -139,48 +188,21 @@ def run(args, emit):
         return
     with server.exclusive(), cache.tokenizer(args) as encode:
         server.check_idle()
-        checked = correct = 0
-        edited = edited_values = None
-
-        def visit(phase, step, turn, answer):
-            nonlocal checked, correct, edited, edited_values
-            row, values, visible = send(turn, answer)
-            n, lcp, hit = row["prompt_count"], row["lcp"], row["cached"]
-            row.update(changed_suffix=n-lcp, shared_recomputed=lcp-hit)
-            if phase == "append":
-                if n-row["prompt_length_delta"] != lcp:
-                    raise ValueError("chat template changed a previous prompt")
-                row["expected_hit"] = geo.append_hit(lcp, n)
-            if phase in ("edit", "rewind"):
-                row["expected_hit"] = long.expected_edit_hit(n, lcp, geo)
-            if phase == "edit":
-                edited, edited_values = row, values
-            if phase == "repeat":
-                row["replay"] = cache.compare_outputs(row, edited)
-            emit(phase=phase, step=step, **row)
-            if phase == "repeat" and (hit != n or not all(row["replay"].values())):
-                raise ValueError("edited reply or replay mismatch")
-            if row.get("expected_hit", hit) != hit:
-                raise ValueError("unexpected edit or append alignment or retention")
-            correct += int(row["exact_format"])
-            checked += 1
-            return visible
-
         with long.measured(args, emit, vocab, geo, growing=True) as send:
-            final, expected, places = walk(args, encode, visit)
-        emit(phase="geometry", positions=places)
+            history = measure_history(args, encode, emit, geo, send)
+        emit(phase="geometry", positions=history.positions)
         # Reuse the *actual* final request, including the original visible replies.
         # The comparison is against the edit, not against its zero-prefill replay.
         with long.measured(args, emit, vocab, geo, label="reference_server") as send:
-            fresh, fresh_values, _ = send(final, expected)
+            fresh, fresh_values, _ = send(history.final, history.expected)
             emit(phase="reference", **fresh)
-        same = cache.compare(edited, fresh, edited_values, fresh_values)
+        same = cache.compare(history.edit, fresh, history.edit_values, fresh_values)
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-        emit(phase="summary", session_requests=checked, session_exact=correct, fresh_exact=fresh["exact_format"],
+        emit(phase="summary", session_requests=history.requests, session_exact=history.correct, fresh_exact=fresh["exact_format"],
              max_child_rss_bytes=usage.ru_maxrss if sys.platform == "darwin" else None, **same)
         if not all(same[k] is True for k in ("response_match", "ids_match", "argmax_match", "logits_match")):
             raise ValueError("session differs from fresh final history")
-        if checked != correct or not fresh["exact_format"]:
+        if history.requests != history.correct or not fresh["exact_format"]:
             raise ValueError("one or more retrieval or answer format errors")
 
 

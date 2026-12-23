@@ -344,6 +344,8 @@ def options(argv=None, *, session=False, edits=False):
     p.add_argument("--cxx", default="c++")
     p.add_argument("--max-seq-len", type=int, default=32768 if edits else 135168)
     if edits:
+        p.add_argument("--grow-to", dest="length", type=int, default=0,
+                       help="grow a real history to this many tokens before starting the edits")
         p.add_argument("--steps", type=int, default=32, help="number of successive C++ edits")
         p.add_argument("--lines", type=int, default=192, help="number of independent helpers in the initial file")
     else:
@@ -370,6 +372,9 @@ def options(argv=None, *, session=False, edits=False):
     p.set_defaults(smoke=False, split_cold=False, numeric_logits=True)
     args = p.parse_args(argv)
     if edits:
+        if (not 0 <= args.length <= 131072 or args.length % 16384 or
+                args.length + args.tokens > args.max_seq_len):
+            p.error("use zero or a multiple of 16384 up to 131072 and reserve output space")
         if not (1 <= args.steps <= 897 and 1 <= args.lines <= args.max_seq_len):
             p.error("use 1..897 edits and a positive helper count within the context")
         if not (1 <= args.tokens <= 2048 and args.tokens < args.max_seq_len <= 1 << 20
