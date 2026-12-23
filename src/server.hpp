@@ -354,7 +354,7 @@ class OpenAIServer : public HttpServerBase {
             metrics_.update_slot(st);
             metrics_.update_cold_moe_metrics(collect_cold_moe_metrics(model_));
         };
-        auto release_slot = [&](int sid, bool keep_inplace = true) {
+        auto release_slot = [&](int sid, bool keep_inplace) {
             if (trace_width) width_traces[sid].flush(sid);
             if (!(use_inplace_cache && keep_inplace && !slot_inplace_toks[sid].empty())) {
                 prefix_cache.release_slot_blocks(slot_blocks[sid]);
@@ -971,10 +971,7 @@ class OpenAIServer : public HttpServerBase {
                         }
                     }
                     for (auto it = finished_indices.rbegin(); it != finished_indices.rend(); ++it) {
-                        auto& r = active[*it];
-                        r->mark_done();
-                        release_slot(r->slot_id);
-                        active.erase(active.begin() + (ptrdiff_t)(*it));
+                        finish_active_at(*it);
                     }
                 }
             }
@@ -1048,6 +1045,12 @@ class OpenAIServer : public HttpServerBase {
                     }
                 } else {
                     first_tok = model_.forward_and_greedy(r->prompt_ids.data() + p, n, p, r->slot_id);
+                }
+                // The client can disconnect while a command buffer is in flight,
+                // including when the first generated token exhausts the budget.
+                if (mg_metal && r->cancelled.load(std::memory_order_relaxed)) {
+                    finish_active_at(idx);
+                    continue;
                 }
 #ifdef WARPGRID_MG_SERVER_PARITY
                 if (cache_probe.trace) {
@@ -1155,9 +1158,7 @@ class OpenAIServer : public HttpServerBase {
                     publish_slot(r);
                     defer_heavy_for_ttft = true;
                     if (tok_.is_stop_token(first_tok) || r->generated >= r->max_tokens) {
-                        r->mark_done();
-                        release_slot(r->slot_id);
-                        active.erase(active.begin() + (ptrdiff_t)idx);
+                        finish_active_at(idx);
                         continue;
                     }
                 } else if (!is_tiny && heavy_chunks_done < max_heavy_chunks && !defer_heavy_for_ttft &&
@@ -1198,17 +1199,13 @@ class OpenAIServer : public HttpServerBase {
             {
                 auto& r = active[0];
                 if (r->cancelled) {
-                    r->mark_done();
-                    release_slot(r->slot_id, !mg_metal);
-                    active.clear();
+                    finish_active_at(0);
                     continue;
                 }
                 bool is_df2 = !model_.dflash2_dir.empty();
                 int rem = r->max_tokens - r->generated;
                 if (rem <= 0) {
-                    r->mark_done();
-                    release_slot(r->slot_id);
-                    active.clear();
+                    finish_active_at(0);
                     continue;
                 }
                 int ctx_rem = std::max(0, model_.max_seq_len - r->pos - 1);
@@ -1469,9 +1466,7 @@ class OpenAIServer : public HttpServerBase {
 #endif
                 publish_slot(r);
                 if (done || r->generated >= r->max_tokens) {
-                    r->mark_done();
-                    release_slot(r->slot_id);
-                    active.clear();
+                    finish_active_at(0);
                 }
                 continue;
                 } // else (verify_k > 0)
@@ -1758,9 +1753,7 @@ class OpenAIServer : public HttpServerBase {
                         r->pos += emitted;
                         publish_slot(r);
                         if (done || r->generated >= r->max_tokens) {
-                            r->mark_done();
-                            release_slot(r->slot_id);
-                            active.erase(active.begin() + (ptrdiff_t)dec_indices[b]);
+                            finish_active_at(dec_indices[b]);
                         }
                     }
                     if (rb_n > 0) {
@@ -1912,9 +1905,7 @@ class OpenAIServer : public HttpServerBase {
                         slot_inplace_toks[r->slot_id].push_back(h_toks[b]);
                     }
                     if (r->cancelled) {
-                        r->mark_done();
-                        release_slot(r->slot_id, !mg_metal);
-                        active.erase(active.begin() + (ptrdiff_t)ai);
+                        finish_active_at(ai);
                         continue;
                     }
                     r->last_tok = h_out[b];
@@ -1926,9 +1917,7 @@ class OpenAIServer : public HttpServerBase {
                     r->push_token(r->last_tok);
                     publish_slot(r);
                     if (tok_.is_stop_token(r->last_tok) || r->generated >= r->max_tokens) {
-                        r->mark_done();
-                        release_slot(r->slot_id);
-                        active.erase(active.begin() + (ptrdiff_t)ai);
+                        finish_active_at(ai);
                     }
                 }
             }
