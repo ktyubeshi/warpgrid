@@ -8,6 +8,7 @@ NOCUDA_IS_WIN := $(if $(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S)
 COMMON_HDRS := src/auth.hpp src/cold_moe_cache.hpp src/models/inkling/config.hpp src/models/qwen4/config.hpp src/models/ergo/config.hpp src/models/nemochonk/config.hpp src/models/ergo/hicache.hpp src/models/muse_glimmer/config.hpp src/models/muse_glimmer/draft_width.hpp src/models/muse_glimmer/width_trace.hpp src/models/muse_glimmer/spec_lookup.hpp src/models/muse_glimmer/edit_prompt.hpp src/models/muse_glimmer/suffix_drafter.hpp src/models/muse_glimmer/w8_route.hpp src/models/muse_glimmer/weight_pack.hpp src/dashboard_html.hpp src/http_server_common.hpp src/hw_affinity.hpp src/json.hpp src/json_schema_grammar.hpp src/loop_guard.hpp src/plugin_abi.h src/plugin_loader.hpp src/prefill_scout.hpp src/prefix_cache.hpp src/ssd_prefix_cache.hpp src/storage_preflight.hpp src/safetensors.hpp src/sampling.hpp src/telemetry.hpp src/memory_budget.hpp src/expert_eviction.hpp src/qwen4_expert_stream.hpp src/runtime_profile.hpp src/models/inkling/cuda/model.hpp src/tokenizer.hpp src/unicode_tables.hpp src/server.hpp src/tp_comm.hpp src/vision_preprocess.hpp src/win32_compat.hpp src/gguf_loader.hpp src/model_family.hpp src/generic_model.hpp src/ngram_drafter.hpp src/lifecycle.hpp src/version_stamp.hpp src/vulkan/spv_builder.hpp src/vulkan/vulkan_mobile_plan.hpp
 COMMON_HDRS += src/expert_offload.hpp src/async_io.hpp src/predictive_tier_orchestrator.hpp src/ds_cold_moe.hpp src/models/qwen4/loop_sidecar.hpp src/hicache_policy.hpp src/models/qwen4/hicache_policy.hpp src/deepseek_unicode_tables.hpp src/rank_cache.hpp src/cache_reclaim.hpp src/ds_tp_comm.hpp src/tier_policy.hpp src/auto_optimize.hpp src/csa2_indexer_tile.hpp src/host_test_filter.hpp src/exl3_format.hpp src/exl3_math.hpp
 
+COMMON_HDRS += src/models/muse_glimmer/tree_plan.hpp src/models/muse_glimmer/tree_round.hpp
 COMMON_HDRS += src/models/muse_glimmer/tiled_reuse.hpp src/models/muse_glimmer/greedy_replay.hpp src/models/muse_glimmer/snapshot_reuse.hpp
 
 ifeq ($(UNAME_S),Darwin)
@@ -88,7 +89,7 @@ tools/mg_server_probe: src/main.cpp $(COMMON_HDRS) $(METAL_MODEL_OBJS)
 	$(CXX) $(CXXFLAGS) -DWARPGRID_MG_SERVER_PARITY $< $(METAL_MODEL_OBJS) -o $@ $(LDFLAGS)
 tools/mg_server_probe: src/models/muse_glimmer/cache_probe.hpp
 
-tests/test_host: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
+tests/test_host: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_mg_tree_host.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(CXX) $(CXXFLAGS) tests/test_host.cpp -o tests/test_host
 
 ifeq ($(HAS_METAL_CLI),1)
@@ -131,6 +132,35 @@ tests/test_metal_kernels: tests/test_metal_kernels.mm src/models/muse_glimmer/me
 
 tools/mg_lookup_replay: tools/mg_lookup_replay.cpp src/models/muse_glimmer/spec_lookup.hpp src/models/muse_glimmer/edit_prompt.hpp src/models/muse_glimmer/suffix_drafter.hpp src/json.hpp
 	$(CXX) $(CXXFLAGS) tools/mg_lookup_replay.cpp -o tools/mg_lookup_replay
+
+# Check the independent tree fixtures even when the live route is off.
+MG_TREE_FIXTURE := tests/fixtures/tree_vectors.json
+MG_TREE_TEST_HDRS := tests/mg_tree_cases.hpp src/models/muse_glimmer/tree_plan.hpp src/json.hpp
+
+tests/test_mg_tree_plan: tests/test_mg_tree_plan.cpp $(MG_TREE_TEST_HDRS)
+	$(CXX) $(CXXFLAGS) -fno-fast-math $< -o $@
+
+ifeq ($(HAS_METAL_CLI),1)
+# The test-only walk kernel stays out of the application's Metal library.
+tests/mg_tree_plan.metallib: src/models/muse_glimmer/metal/tree_plan.metal Makefile
+	xcrun -sdk macosx metal -std=$(METAL_STD) -O2 -fno-fast-math -DWARPGRID_MG_TREE_TEST_WALK=1 -c $< -o $@.air
+	xcrun -sdk macosx metallib $@.air -o $@
+	rm -f $@.air
+
+tests/test_mg_tree_metal: tests/test_mg_tree_metal.mm $(MG_TREE_TEST_HDRS)
+	$(CXX) $(OBJCXXFLAGS) -fno-fast-math $< -o $@ $(LDFLAGS)
+
+test-mg-tree: tests/test_mg_tree_metal tests/mg_tree_plan.metallib
+endif
+
+.PHONY: test-mg-tree
+test-mg-tree: tests/test_mg_tree_plan $(MG_TREE_FIXTURE)
+	./tests/test_mg_tree_plan $(MG_TREE_FIXTURE)
+ifeq ($(HAS_METAL_CLI),1)
+	./tests/test_mg_tree_metal tests/mg_tree_plan.metallib $(MG_TREE_FIXTURE)
+endif
+
+test: test-mg-tree
 
 # The fake Metal command queue tests the real submission code without a device.
 tests/test_mg_metal_commands: tests/test_mg_metal_commands.mm tests/mg_mock/metal/kernels_source_embed.hpp src/models/muse_glimmer/metal/model.mm src/models/muse_glimmer/metal/model.hpp $(COMMON_HDRS)
@@ -230,7 +260,7 @@ src/rocm/deepseek_v41_rocm.o: src/rocm/deepseek_v41_rocm.hip $(COMMON_HDRS) $(RO
 $(TARGET): $(ROCM_OBJS)
 	$(HIPCC) $(HIPFLAGS) $(ROCM_OBJS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
+tests/test_host: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_mg_tree_host.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host -ldl
 
 tests/test_rocm_kernels: tests/test_rocm_kernels.hip src/models/inkling/rocm/kernels.o src/models/qwen4/rocm/kernels.o src/models/muse_glimmer/rocm/kernels.o src/models/nemochonk/rocm/kernels.o src/models/nemochonk/rocm/dsa_kernels.o src/rocm/kernels_exl3.o src/rocm/deepseek_v41_kernels.o src/models/inkling/rocm/kernels.hpp src/models/qwen4/rocm/kernels.hpp src/models/muse_glimmer/rocm/kernels.hpp src/models/muse_glimmer/config.hpp src/models/nemochonk/rocm/kernels.hpp src/models/nemochonk/rocm/dsa_kernels.hpp src/rocm/kernels_exl3.hpp src/rocm/deepseek_v41_kernels.hpp src/exl3_math.hpp src/sampling.hpp
@@ -289,7 +319,7 @@ all: $(TARGET)
 $(TARGET): $(SRCS) $(COMMON_HDRS) $(CUDA_HDRS)
 	$(NVCC) $(CXXFLAGS) $(GENCODE) $(SRCS) -o $(TARGET) $(LDFLAGS)
 
-tests/test_host: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
+tests/test_host: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_mg_tree_host.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	g++ -O3 -std=c++20 -Isrc -pthread -Wall $(HOST_SIMD_FLAGS) -DWARPGRID_METAL $(if $(filter 1,$(NOCUDA_IS_WIN)),-DWARPGRID_WIN32_DLOPEN_VULKAN,) tests/test_host.cpp -o tests/test_host $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,-ldl)
 
 tests/test_dflash2_cuda: tests/test_dflash2_cuda.cu src/models/inkling/cuda/dspark.cu src/models/inkling/cuda/kernels.cu src/models/inkling/cuda/quant_q3_q2.cu src/models/inkling/cuda/vision.cu src/sealkv.cu src/models/qwen4/cuda/kernels.cu $(CUDA_HDRS) $(COMMON_HDRS)
@@ -443,7 +473,7 @@ endif
 $(NOCUDA_TARGET): src/main.cpp $(NOCUDA_HDRS)
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) src/main.cpp -o $(NOCUDA_TARGET) $(NOCUDA_STRIP) $(NOCUDA_LDLIBS)
 
-test-nocuda: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
+test-nocuda: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_mg_tree_host.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) $(NOCUDA_HDRS) src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/android/warpgrid_mobile_api.h src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(NOCUDA_CXX) $(NOCUDA_CXXFLAGS) -DWARPGRID_METAL tests/test_host.cpp -o tests/test_host $(NOCUDA_LDLIBS)
 	./tests/test_host
 
@@ -523,7 +553,7 @@ ASAN_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
 ASAN_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(ASAN_SIMD_FLAGS) -DWARPGRID_METAL -fsanitize=address,undefined -fno-omit-frame-pointer
 ASAN_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 
-tests/test_host_asan: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
+tests/test_host_asan: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_mg_tree_host.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(ASAN_CXX) $(ASAN_CXXFLAGS) tests/test_host.cpp -o tests/test_host_asan $(ASAN_LDLIBS)
 
 asan: tests/test_host_asan
@@ -537,7 +567,7 @@ COV_SIMD_FLAGS ?= $(if $(filter x86_64,$(shell uname -m)),-mavx2 -mfma -mf16c,)
 COV_CXXFLAGS := -O1 -g -std=c++20 -Isrc -pthread -Wall -Wno-unused-function $(COV_SIMD_FLAGS) $(if $(filter 1,$(NO_CUDA)),-DWARPGRID_NO_CUDA,) -DWARPGRID_METAL -fprofile-instr-generate -fcoverage-mapping
 COV_LDLIBS := $(if $(filter 1,$(NOCUDA_IS_WIN)),-lws2_32,$(if $(filter Darwin,$(UNAME_S)),,-ldl))
 
-tests/test_host_cov: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
+tests/test_host_cov: tests/test_host.cpp tests/test_mg_edit_prompt.inc tests/test_mg_tree_host.inc tests/test_host_coverage.inc tests/test_expert_offload.inc $(COMMON_HDRS) src/models/muse_glimmer/metal/model.hpp src/metal/metal_smallbox.hpp src/cpu_moe.hpp src/deepseek_server.hpp src/models/ergo/hot_experts.hpp src/models/ergo/cuda/cpu_expert.hpp src/models/qwen4/rocm/nvfp4_gfx11.hpp src/models/qwen4/rocm/cold_moe_offload.hpp
 	$(COV_CXX) $(COV_CXXFLAGS) tests/test_host.cpp -o tests/test_host_cov $(COV_LDLIBS)
 
 coverage: tests/test_host_cov

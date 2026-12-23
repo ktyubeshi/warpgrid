@@ -11347,6 +11347,7 @@ static void test_tokenizer_template_dispatch_decoupling() {
 
 #include "test_host_coverage.inc"
 #include "test_mg_edit_prompt.inc"
+#include "test_mg_tree_host.inc"
 
 // ---- Codex R2 regression: strict host RAM / KV budget cap (never exceeds envelope) ----
 static void test_generic_ram_kv_budget_strict_cap() {
@@ -17190,6 +17191,7 @@ int main(int argc, char** argv) {
     g_list_only = cli.list;
     g_filter = cli.filter;
     run_test("test_mg_edit_prompt", mg_edit_test::run);
+    run_test("muse_glimmer_tree_plan", mg_tree_host_test::run);
     run_test("host_test_cli_flag_parsing", test_host_test_cli_flag_parsing);
     run_test("host_test_name_matches", test_host_test_name_matches);
     run_test("host_test_exit_code", test_host_test_exit_code);
