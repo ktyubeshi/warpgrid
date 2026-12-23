@@ -27007,6 +27007,28 @@ int main(int argc, char** argv) {
         EXPECT_EQ(ink::mg_assistant_block_size(json::parse(R"({"block_size":8})")), 8);
     });
 
+    run_test("muse_glimmer_context_bounds", []() {
+        constexpr int limit = 1 << 20;
+        ink::MuseGlimmerConfig cfg;
+        cfg.max_position_embeddings = limit;
+        cfg.check_bench_context(INT32_MAX, limit, 0, 128);  // prefill takes precedence
+        cfg.check_bench_context(limit, 0, limit, 1);
+        cfg.check_bench_context(limit, 0, limit - 15, 16);
+        auto rejects = [&](int max_seq, int prefill, size_t prompt, int count, const char* text) {
+            try { cfg.check_bench_context(max_seq, prefill, prompt, count); }
+            catch (const std::out_of_range& e) { return std::string(e.what()).find(text) != std::string::npos; }
+            return false;
+        };
+        EXPECT_TRUE(rejects(INT32_MAX, limit + 1, 0, 1, "--bench-prefill 1048577"));
+        EXPECT_TRUE(rejects(2048, INT32_MAX, 0, 1, "effective context 2048"));
+        EXPECT_TRUE(rejects(limit, 0, SIZE_MAX, 1, "prompt length"));
+        EXPECT_TRUE(rejects(limit, 0, limit - 15, 17, "--bench-tokens 17 exceeds maximum 16"));
+        EXPECT_TRUE(rejects(128, 0, 128, INT32_MAX, "maximum 1 "));
+        cfg.max_position_embeddings = INT32_MAX;
+        cfg.check_bench_context(INT32_MAX, 0, 1, INT32_MAX);
+        EXPECT_TRUE(rejects(INT32_MAX, 0, 2, INT32_MAX, "maximum 2147483646"));
+    });
+
     run_test("muse_glimmer_verify_tail_and_eos", []() {
         for (int rem = 0; rem <= 18; ++rem) {
             for (int room = 0; room <= 18; ++room) {

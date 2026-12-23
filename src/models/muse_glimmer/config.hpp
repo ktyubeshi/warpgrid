@@ -74,6 +74,28 @@ struct MuseGlimmerConfig {
         return num_hidden_layers - num_sliding_layers();
     }
 
+    // CLI only. Prefill predicts the first output, so N outputs require
+    // N-1 additional input rows. Compare before narrowing the prompt length.
+    void check_bench_context(int max_seq, int prefill, size_t prompt, int outputs) const {
+        const int limit = std::min(max_seq, max_position_embeddings);
+        if (limit <= 0 || prefill < 0 || (!prefill && outputs < 1))
+            throw std::invalid_argument("MuseGlimmer requires positive context and benchmark lengths");
+        if (prefill) {
+            if (prefill > limit)
+                throw std::out_of_range("MuseGlimmer --bench-prefill " + std::to_string(prefill) +
+                    " exceeds effective context " + std::to_string(limit));
+            return;
+        }
+        if (!prompt || prompt > size_t(limit))
+            throw std::out_of_range("MuseGlimmer prompt length " + std::to_string(prompt) +
+                " outside effective context 1.." + std::to_string(limit));
+        const int available = limit - int(prompt) + 1;
+        if (outputs > available)
+            throw std::out_of_range("MuseGlimmer --bench-tokens " + std::to_string(outputs) +
+                " exceeds maximum " + std::to_string(available) + " for " + std::to_string(prompt) +
+                " prompt tokens and effective context " + std::to_string(limit));
+    }
+
     static constexpr int kDefaultSwaSlack = 8192;
 
     int sliding_kv_cap_for(int max_seq_len, int max_batch_tokens) const {

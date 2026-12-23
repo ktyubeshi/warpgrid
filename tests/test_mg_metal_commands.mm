@@ -96,6 +96,30 @@ void configure(MuseGlimmerModel& model, MgFakeSubmission* cmd, bool fused) {
     p->gpu_df2_verify_mode = ink::MgGpuDf2VerifyMode::Chained;
 }
 
+void check_dispatch_lengths() {
+    constexpr int N = 1 << 20;
+    const ink::MuseGlimmerConfig cfg;
+    auto blocks = [&](int seq, int chunk, int slots) {
+        return ink::mg_checked_blocks_per_seq(cfg, seq, chunk, slots);
+    };
+    auto overflow = [](auto run) {
+        try { run(); } catch (const std::overflow_error&) { return true; }
+        return false;
+    };
+    CHECK(blocks(N, 2048, 8) == 16384);
+    CHECK(blocks(INT32_MAX, 2048, 1) == 33554432);
+    CHECK(blocks(128, N, 1) == 2);  // only 128 rows reachable
+    const int m = int((UINT32_MAX - 3u) / cfg.intermediate_size);
+    CHECK(blocks(N, m, 1) == 16384);
+    CHECK(overflow([&]{ blocks(N, m + 1, 1); }));
+    CHECK(overflow([&]{ blocks(INT32_MAX, 2048, 64); }));
+    CHECK(overflow([&]{ blocks(64, 2048, 1 + int((UINT32_MAX - 3u) / cfg.vocab_size)); }));
+    const int taps = int(UINT32_MAX / cfg.hidden_size);
+    CHECK(ink::mg_checked_aux_stride(taps, cfg.hidden_size) == taps);
+    CHECK(overflow([&]{ ink::mg_checked_aux_stride(taps + 1, cfg.hidden_size); }));
+    CHECK(overflow([&]{ ink::mg_checked_aux_stride(SIZE_MAX, 1); }));
+}
+
 void set_fault(MgFakeSubmission* cmd, Fault fault) {
     cmd.noBuffer = fault == Fault::Buffer;
     cmd.noEncoder = fault == Fault::Encoder;
@@ -153,6 +177,85 @@ void exercise(Route route, Fault fault) {
     set_fault(cmd, Fault::None);
 }
 
+void check_context_bounds() {
+    constexpr int N = 1 << 20;
+    MgFakeSubmission* cmd = [MgFakeSubmission new];
+    set_fault(cmd, Fault::None);
+    MuseGlimmerModel m;
+    configure(m, cmd, true);
+    m.max_seq_len = N;
+    m.max_slots = 2;
+    m.spec_ngram = true;
+    auto* p = MgTestAccess::impl(m);
+    p->slot_prefilled_pos[0] = 99;
+    p->slot_saved_blocks[0] = 1;
+    p->slot_ngram_hist[0] = {31};
+    p->kv_only_prefill_mode = 1;
+    m.commit_dspark_context(1, 98);
+    int32_t ids[32]{42}, slots[] = {0,1}, pos[] = {0,N}, out[32]{-9};
+    std::vector<float> logits{-7.0f};
+    std::mt19937 rng(42);
+    std::mt19937* rngs[] = {&rng, &rng};
+    float params[] = {1,1};
+    ink::SpecVerifyResult sampled[2]{};
+    sampled[0].next_token = -9;
+    auto reject = [&](auto run) {
+        bool threw = false;
+        try { run(); } catch (const std::out_of_range&) { threw = true; }
+        CHECK(threw && !cmd.commits && !cmd.waits && m.has_pending_dspark_commit());
+        CHECK(p->slot_saved_blocks[0] == 1 && p->slot_prefilled_pos[0] == 99);
+        CHECK(p->slot_ngram_hist[0].size() == 1 && p->slot_ngram_hist[0][0] == 31);
+        CHECK(p->slot_ngram_pre_verify_len[0] == 0 && static_cast<int32_t*>(cmd.contents)[0] == 0);
+        CHECK(logits.size() == 1 && logits[0] == -7.0f && out[0] == -9 && sampled[0].next_token == -9);
+        CHECK(rng == std::mt19937(42));
+    };
+    reject([&]{ m.forward_and_greedy(ids, N + 1, 0); });
+    reject([&]{ m.forward_kv_only(ids, INT32_MAX, 1); });
+    reject([&]{ m.forward_logits(ids, 2, N - 1, logits); });
+    reject([&]{ m.forward_logits(ids, 1, INT32_MIN, logits); });
+    reject([&]{ m.forward_verify_greedy(ids, 3, N - 2, out); });
+    reject([&]{ m.forward_verify_sampled(ids, 17, 0, 1, 1, rng); });
+    reject([&]{ m.forward_batch_decode_logits(ids, slots, pos, 2, logits); });
+    reject([&]{ m.forward_batch_decode_greedy(ids, slots, pos, 2, out); });
+    reject([&]{ m.forward_batch_decode_sampled(ids, slots, pos, 2, params, params, rngs, nullptr, out); });
+    reject([&]{ m.forward_batch_decode_greedy(ids, slots, pos, INT32_MAX, out); });
+    pos[1] = N - 2;
+    reject([&]{ m.draft_tokens_batch(ids, pos, slots, 2, 2, out); });
+    reject([&]{ m.forward_batch_verify_greedy(ids, slots, pos, 2, 3, out); });
+    reject([&]{ m.forward_batch_verify_sampled(ids, slots, pos, 2, 3, params, params, rngs, nullptr, sampled); });
+    pos[1] = 0;
+    reject([&]{ m.forward_batch_verify_greedy(ids, slots, pos, 2, 9, out); }); // 18 taps > 16
+    slots[1] = 2;
+    reject([&]{ m.forward_batch_verify_greedy(ids, slots, pos, 2, 2, out); });
+    m.spec_ngram = false;
+    m.max_slots = 1;
+    CHECK(!m.draft_and_verify_greedy_round(42, N - 2, 2, ids, out));
+    CHECK(m.try_draft_tokens(42, N - 1, 7, ids, 0) == 0);
+    CHECK(!cmd.commits && out[0] == -9 && ids[0] == 42);
+
+    // A partial accept leaves only three physical rows. Clip k=7 to 2,
+    // guard both output buffers, then fall back to scalar for the last row.
+    int32_t drafts[] = {-1,-1,-1,-1}, verify[] = {-1,-1,-1,-1,-1};
+    const int k = ink::mg_round_candidates(7, 3, 3);
+    CHECK(k == 2 && m.draft_and_verify_greedy_round(42, N - 3, k, drafts + 1, verify + 1));
+    CHECK(drafts[0] == -1 && drafts[2] != -1 && drafts[3] == -1);
+    CHECK(verify[0] == -1 && verify[3] != -1 && verify[4] == -1);
+    const auto e = ink::mg_draft_commit(drafts + 1, 1, verify[2], 3, [](int32_t){ return false; });
+    CHECK(e.emitted == 2 && ink::mg_round_candidates(7, 3 - e.emitted, 3 - e.emitted) == 0);
+    const int before = cmd.commits;
+    (void)m.forward_and_greedy(ids, 1, N - 1);
+    CHECK(cmd.commits == before + 1 && p->slot_prefilled_pos[0] == N);
+    CHECK(m.try_draft_tokens(42, N - 3, INT32_MAX, drafts + 1, 0) == 2 && drafts[3] == -1);
+
+    // Per-sequence scratch is shared, so B*L may exceed the logits row count.
+    m.max_slots = 2;
+    slots[1] = 1;
+    pos[0] = pos[1] = N - 16;
+    p->df2_aux_stride = 32;
+    m.forward_batch_verify_greedy(ids, slots, pos, 2, 16, out);
+    CHECK(cmd.commits == before + 4);
+}
+
 class TestWorker final : public ink::HttpServerBase {
     void handle_chat(ink::socket_t, const json::Value&) override {}
     void log_listening() const override {}
@@ -208,6 +311,7 @@ public:
 
 int main() {
     @autoreleasepool {
+        check_context_bounds();
         {
             MuseGlimmerModel model;
             auto* impl = MgTestAccess::impl(model);
@@ -220,6 +324,7 @@ int main() {
                 CHECK(profile.kv_format == "BF16");
             }
         }
+        check_dispatch_lengths();
         for (Route route : {Route::Eager, Route::Flush, Route::Forward, Route::Verify, Route::Draft,
                             Route::Chained, Route::Save, Route::Restore, Route::Reset}) {
             for (Fault fault : {Fault::Buffer, Fault::Encoder, Fault::Failed, Fault::Incomplete, Fault::Error})

@@ -4511,7 +4511,7 @@ struct MuseGlimmerModel::Impl {
         const uint32_t D = (uint32_t)df2_hidden;
         const uint32_t n_taps = (uint32_t)df2_target_layer_ids.size();
         const uint32_t kv_dim = (uint32_t)(df2_kv_heads * df2_head_dim);
-        const uint32_t stack_stride = (uint32_t)(df2_aux_stride * (int)D);
+        const uint32_t stack_stride = uint32_t(df2_aux_stride) * D;
         const size_t aux_byte_off = (size_t)pc.aux_tok_offset * (size_t)D * 2u;
         const size_t slot_kv_off = (size_t)pc.slot_id * (size_t)df2_kv_cap * (size_t)kv_dim * 2u;
 
@@ -5390,6 +5390,29 @@ MuseGlimmerModel::~MuseGlimmerModel() {
     }
 }
 
+// Called after the positive model geometry checks. The context can be much
+// larger than a dispatch. SwiGLU and split reductions round M*N up using
+// 32-bit (M*N+3)/4, while KV block indices are signed.
+static int mg_checked_blocks_per_seq(const MuseGlimmerConfig& cfg, int seq, int chunk, int slots) {
+    const int blocks = (seq - 1) / kKvBlockSize + 1;
+    if (slots > INT32_MAX / blocks)
+        throw std::overflow_error("MuseGlimmer context and slots exceed KV block capacity");
+    const uint64_t qdim = uint64_t(cfg.num_attention_heads) * cfg.head_dim;
+    const uint64_t width = std::max({qdim, uint64_t(cfg.hidden_size), uint64_t(cfg.intermediate_size)});
+    const int rows = std::max(slots, std::min(seq, std::max(chunk, kMgDraftRows)));
+    if (qdim > INT32_MAX || uint64_t(rows) > (UINT32_MAX - 3u) / width ||
+        uint64_t(slots) > (UINT32_MAX - 3u) / uint64_t(cfg.vocab_size))
+        throw std::overflow_error("MuseGlimmer Metal row capacity exceeded, reduce --max-chunk or --max-slots");
+    return blocks;
+}
+
+// qwen4_df2_concat_taps_kernel takes the stride in elements, not bytes.
+static int mg_checked_aux_stride(size_t rows, uint32_t hidden) {
+    if (rows > INT32_MAX || rows > UINT32_MAX / hidden)
+        throw std::overflow_error("MuseGlimmer DF2 tap stride exceeds Metal indexing capacity");
+    return int(rows);
+}
+
 void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_chunk, int n_slots) {
     auto t0 = std::chrono::steady_clock::now();
     impl_->optional_pso_status.clear();
@@ -5780,10 +5803,13 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         cfg.head_dim <= 0 || max_seq_len <= 0) {
         throw std::runtime_error("Invalid MuseGlimmer model geometry or max_seq_len");
     }
-    max_batch_tokens = std::max(1, max_chunk);
+    // No active prefill can exceed the context. Apply the same bound to
+    // the scratch allocations as to the dispatch geometry below.
+    max_batch_tokens = std::clamp(max_chunk, 1, max_seq_len);
     max_slots = std::max(1, n_slots);
     num_snapshots = 0;
-    num_kv_blocks = std::max(1, ((max_seq_len + kKvBlockSize - 1) / kKvBlockSize) * max_slots);
+    const int blocks_per_seq = mg_checked_blocks_per_seq(cfg, max_seq_len, max_batch_tokens, max_slots);
+    num_kv_blocks = blocks_per_seq * max_slots;
 
     impl_->dev = MTLCreateSystemDefaultDevice();
     if (!impl_->dev) throw std::runtime_error("No Metal device available");
@@ -6374,7 +6400,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         }
 
         const size_t aux_T = std::max(max_T, (size_t)max_slots * (size_t)std::max(impl_->df2_block, 16));
-        impl_->df2_aux_stride = (int)aux_T;
+        impl_->df2_aux_stride = mg_checked_aux_stride(aux_T, dD);
         impl_->b_aux_taps = impl_->alloc_private((size_t)n_taps * aux_T * (size_t)dD * 2u);
         impl_->df2_ctx_cat = impl_->alloc_private(max_T * (size_t)n_taps * (size_t)dD * 2u);
         impl_->df2_ctx_fc = impl_->alloc_private(max_T * (size_t)dD * 2u);
@@ -6492,8 +6518,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                     ? (uint64_t)impl_->df2_num_layers * 2ull *
                       (uint64_t)impl_->df2_snapshot.stored * (uint64_t)(impl_->df2_kv_heads * impl_->df2_head_dim) * 2ull
                     : 0u;
-                const int blocks_per_seq = std::max(1, (max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
-                const uint64_t min_blocks = (uint64_t)max_slots * (uint64_t)blocks_per_seq;
+                const uint64_t min_blocks = num_kv_blocks;
                 const uint64_t one_block_bytes = (uint64_t)impl_->full_layer_ids.size() * 2ull *
                                                  (uint64_t)kKvBlockSize * (uint64_t)KVdim * 2ull;
                 explicit_prefix_min = (uint64_t)impl_->prefix_snaps_mode * (swa_snap_bytes + df2_snap_bytes) +
@@ -6684,10 +6709,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
     }
 
     {
-        const int blocks_per_seq = std::max(1, (max_seq_len + kKvBlockSize - 1) / kKvBlockSize);
-        const int min_blocks = max_slots * blocks_per_seq;
+        const int min_blocks = num_kv_blocks;
         num_snapshots = 0;
-        num_kv_blocks = min_blocks;
         if (impl_->prefix_snaps_mode != 0) {
             const size_t swa_slice_bytes = (size_t)impl_->swa_snapshot.stored * KVdim * 2u;
             const size_t swa_snap_bytes = impl_->swa_layer_ids.size() * 2u * swa_slice_bytes;
@@ -6712,6 +6735,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
             int req_snaps = 0;
             int chosen_blocks = min_blocks;
+            const int desired_blocks = int(std::min<int64_t>(INT32_MAX,
+                std::max<int64_t>(int64_t(max_slots) + 4, 8) * blocks_per_seq));
             if (impl_->prefix_snaps_mode < 0) {
                 if (enable_prefix_snapshots) {
                     const size_t prefix_budget = free_ws / 2u;
@@ -6729,7 +6754,6 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                         if (req_snaps > 0) {
                             const size_t rem_pool = std::min<size_t>(
                                 12ULL << 30, prefix_budget - (size_t)req_snaps * one_snap_bytes);
-                            const int desired_blocks = std::max(max_slots + 4, 8) * blocks_per_seq;
                             const int cap_blocks = (one_block_bytes > 0)
                                 ? (int)(rem_pool / one_block_bytes) : desired_blocks;
                             chosen_blocks = std::max(min_blocks, std::min(desired_blocks, cap_blocks));
@@ -6738,7 +6762,6 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                 }
             } else {
                 req_snaps = impl_->prefix_snaps_mode;
-                const int desired_blocks = std::max(max_slots + 4, 8) * blocks_per_seq;
                 const size_t snap_total = (size_t)req_snaps * one_snap_bytes;
                 const size_t rem_ws = (free_ws > snap_total)
                     ? std::min<size_t>(12ULL << 30, (free_ws - snap_total) / 2u) : 0u;
@@ -6793,8 +6816,8 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
                                 impl_->df2_snapshot.stored, impl_->df2_snapshot.capacity, one_snap_bytes);
                     }
                     fprintf(stderr,
-                            "[warpgrid] MuseGlimmer RadixPrefixCache: snapshots=%d, kv_blocks=%d (%d tok, %.2f GiB)\n",
-                            num_snapshots, num_kv_blocks, num_kv_blocks * kKvBlockSize,
+                            "[warpgrid] MuseGlimmer RadixPrefixCache: snapshots=%d, kv_blocks=%d (%zu tok, %.2f GiB)\n",
+                            num_snapshots, num_kv_blocks, size_t(num_kv_blocks) * kKvBlockSize,
                             (double)prefix_bytes / (1024.0 * 1024.0 * 1024.0));
                 } catch (const std::exception& e) {
                     if (impl_->prefix_snaps_mode < 0) {
@@ -7346,8 +7369,31 @@ bool MuseGlimmerModel::restore_boundary_snapshot(int slot_id, int snap_id, int e
     return true;
 }
 
+// Check the entire input span before resetting history, flushing a deferred
+// DF2 commit, copying tokens, or sending even the first chunk to Metal.
+static void mg_check_target_span(const MuseGlimmerModel& m, int slot, int pos, int rows) {
+    if (slot < 0 || slot >= m.max_slots || pos < 0 || rows < 1 ||
+        rows > m.max_seq_len || pos > m.max_seq_len - rows)
+        throw std::out_of_range("MuseGlimmer target slot " + std::to_string(slot) +
+            ", position " + std::to_string(pos) + ", rows " + std::to_string(rows) +
+            " outside " + std::to_string(m.max_slots) + " slots and context " + std::to_string(m.max_seq_len));
+}
+
+// Batch verification reuses the logits/ID scratch one sequence at a time.
+// Only the DF2 taps retain all B * L rows. Decode is the L=1 case.
+static void mg_check_target_batch(const MuseGlimmerModel& m, int B, int L,
+                                  const int32_t* slots, const int32_t* positions,
+                                  bool df2, int aux_stride) {
+    if (B < 1 || B > m.max_slots || L < 1 || L > std::max(m.target_verify_capacity, m.max_slots) ||
+        (df2 && B > aux_stride / L) || !slots || !positions)
+        throw std::out_of_range("MuseGlimmer target batch exceeds slot, row or DF2 tap capacity");
+    for (int b = 0; b < B; ++b) mg_check_target_span(m, slots[b], positions[b], L);
+}
+
 void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
-    if (T <= 0) return;
+    if (T == 0) return;
+    mg_check_target_span(*this, slot_id, start_pos, T);
+    if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
     if (impl_->kv_only_prefill_mode < 1) {
         (void)forward_and_greedy(h_tokens, T, start_pos, slot_id);
         return;
@@ -7394,7 +7440,9 @@ void MuseGlimmerModel::forward_kv_only(const int32_t* h_tokens, int T, int start
 }
 
 int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int start_pos, int slot_id) {
-    if (T <= 0) return 0;
+    if (T == 0) return 0;
+    mg_check_target_span(*this, slot_id, start_pos, T);
+    if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
     if (slot_id >= 0 && slot_id < max_slots) {
         if (start_pos == 0) {
             impl_->slot_prefilled_pos[(size_t)slot_id] = 0;
@@ -7441,7 +7489,9 @@ int32_t MuseGlimmerModel::forward_and_greedy(const int32_t* h_tokens, int T, int
 
 void MuseGlimmerModel::forward_logits(
     const int32_t* h_tokens, int T, int start_pos, std::vector<float>& h_logits, int slot_id) {
-    if (T <= 0) return;
+    if (T == 0) return;
+    mg_check_target_span(*this, slot_id, start_pos, T);
+    if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing input tokens");
     if (slot_id >= 0 && slot_id < max_slots) {
         if (start_pos == 0) {
             impl_->slot_prefilled_pos[(size_t)slot_id] = 0;
@@ -7490,7 +7540,9 @@ void MuseGlimmerModel::forward_logits(
 void MuseGlimmerModel::forward_batch_decode_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int32_t* h_out_tokens) {
-    if (B <= 0) return;
+    if (B == 0) return;
+    mg_check_target_batch(*this, B, 1, h_slots, h_positions, impl_->df2_loaded, impl_->df2_aux_stride);
+    if (!h_tokens || !h_out_tokens) throw std::invalid_argument("MuseGlimmer missing decode buffers");
     if (B == 1) {
         h_out_tokens[0] = forward_and_greedy(h_tokens, 1, h_positions[0], h_slots[0]);
         return;
@@ -7518,7 +7570,9 @@ void MuseGlimmerModel::forward_batch_decode_greedy(
 void MuseGlimmerModel::forward_batch_decode_logits(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, std::vector<float>& h_logits_flat) {
-    if (B <= 0) return;
+    if (B == 0) return;
+    mg_check_target_batch(*this, B, 1, h_slots, h_positions, impl_->df2_loaded, impl_->df2_aux_stride);
+    if (!h_tokens) throw std::invalid_argument("MuseGlimmer missing decode buffers");
     if (B == 1) {
         forward_logits(h_tokens, 1, h_positions[0], h_logits_flat, h_slots[0]);
         return;
@@ -7550,7 +7604,7 @@ void MuseGlimmerModel::forward_batch_decode_sampled(
     const ThinkingBudgetTracker* const* think_trackers, int32_t* h_out_tokens,
     const int* top_ks, const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers) {
-    if (B <= 0) return;
+    if (B == 0) return;
     std::vector<float> logits_flat;
     forward_batch_decode_logits(h_tokens, h_slots, h_positions, B, logits_flat);
     std::vector<std::pair<int32_t, float>> dry_pens;
@@ -7638,9 +7692,9 @@ int MuseGlimmerModel::try_draft_tokens(
         draft_tokens(anchor_tok, anchor_pos, nd, h_out_drafts, slot_id);
         return nd;
     }
-    (void)anchor_pos;
-    if (!spec_ngram || !h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return 0;
-    const int capped = std::min(num_draft, 7);
+    if (!spec_ngram || !h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots ||
+        anchor_pos < 0 || anchor_pos >= max_seq_len - 1) return 0;
+    const int capped = std::min({num_draft, 7, max_seq_len - anchor_pos - 1});
     auto& ng = impl_->slot_ngram_gate[(size_t)slot_id];
     const int budget = std::min(ngram_gate_budget(ng, anchor_tok, capped, -1, -1), 7);
     if (budget <= 0) return 0;
@@ -7658,8 +7712,10 @@ void MuseGlimmerModel::draft_tokens(
         return;
     }
     if (!h_out_drafts || num_draft <= 0 || slot_id < 0 || slot_id >= max_slots) return;
+    num_draft = std::min(num_draft, impl_->df2_block - 1);
+    mg_check_target_span(*this, slot_id, anchor_pos, num_draft + 1);
     @autoreleasepool {
-        const uint32_t B = (uint32_t)std::min(num_draft + 1, impl_->df2_block);
+        const uint32_t B = (uint32_t)(num_draft + 1);
         const int nd = (int)B - 1;
         const uint32_t D = (uint32_t)impl_->df2_hidden;
         const uint32_t I = (uint32_t)impl_->df2_inter;
@@ -7913,6 +7969,11 @@ void MuseGlimmerModel::draft_tokens_batch(
     const int32_t* h_anchors, const int32_t* h_pos, const int32_t* h_slots,
     int B_seq, int num_draft, int32_t* h_out_drafts,
     const DFlash2SelectParams* h_sel_params, DraftTokenDist* h_out_q) {
+    if (B_seq <= 0 || num_draft <= 0 || !h_out_drafts) return;
+    if (B_seq > max_slots || !h_anchors || !h_pos || !h_slots)
+        throw std::out_of_range("MuseGlimmer invalid draft batch");
+    const int rows = impl_->df2_loaded ? std::min(num_draft, impl_->df2_block - 1) + 1 : 1;
+    for (int b = 0; b < B_seq; ++b) mg_check_target_span(*this, h_slots[b], h_pos[b], rows);
     for (int b = 0; b < B_seq; ++b) {
         draft_tokens(h_anchors[b], h_pos[b], num_draft,
                      h_out_drafts + (size_t)b * (size_t)num_draft, h_slots[b],
@@ -8048,11 +8109,8 @@ bool MuseGlimmerModel::draft_and_verify_greedy_round(
 
 void MuseGlimmerModel::forward_verify_greedy(
     const int32_t* h_tokens, int L, int start_pos, int32_t* h_out_tokens, int slot_id) {
-    if (L <= 0 || !h_tokens || !h_out_tokens) return;
-    if (slot_id < 0 || slot_id >= max_slots || start_pos < 0 || L > max_seq_len - start_pos ||
-        L > std::max(target_verify_capacity, max_slots) ||
-        (df2.loaded && L > impl_->df2_aux_stride))
-        throw std::out_of_range("target verify exceeds slot, context or allocated row capacity");
+    if (L == 0 || !h_tokens || !h_out_tokens) return;
+    mg_check_target_batch(*this, 1, L, &slot_id, &start_pos, impl_->df2_loaded, impl_->df2_aux_stride);
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         impl_->slot_ngram_pre_verify_len[(size_t)slot_id] = impl_->slot_ngram_hist[(size_t)slot_id].size();
         auto& h = impl_->slot_ngram_hist[(size_t)slot_id];
@@ -8078,7 +8136,8 @@ void MuseGlimmerModel::forward_verify_greedy(
 void MuseGlimmerModel::forward_batch_verify_greedy(
     const int32_t* h_tokens, const int32_t* h_slots, const int32_t* h_positions,
     int B, int L, int32_t* h_out_tokens) {
-    if (B <= 0 || L <= 0 || !h_tokens || !h_out_tokens) return;
+    if (B == 0 || L == 0 || !h_tokens || !h_out_tokens) return;
+    mg_check_target_batch(*this, B, L, h_slots, h_positions, impl_->df2_loaded, impl_->df2_aux_stride);
     for (int b = 0; b < B; ++b) {
         const int sid = h_slots[b];
         const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
@@ -8089,7 +8148,7 @@ void MuseGlimmerModel::forward_batch_verify_greedy(
         }
         std::memcpy(impl_->d_tokens.contents, seq_toks, (size_t)L * sizeof(int32_t));
         impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)h_positions[b], (uint32_t)sid,
-                                       MgOutputNeed::AllGreedy, profile_stages, (uint32_t)(b * L));
+                                       MgOutputNeed::AllGreedy, profile_stages, impl_->df2_loaded ? uint32_t(b) * uint32_t(L) : 0u);
         std::memcpy(h_out_tokens + (size_t)b * (size_t)L, impl_->d_out_ids.contents, (size_t)L * sizeof(int32_t));
     }
 }
@@ -8115,7 +8174,8 @@ SpecVerifyResult MuseGlimmerModel::forward_verify_sampled(
     int slot_id) {
     (void)draft_dists;
     SpecVerifyResult res{};
-    if (L <= 0 || !h_tokens) return res;
+    if (L == 0 || !h_tokens) return res;
+    mg_check_target_batch(*this, 1, L, &slot_id, &start_pos, impl_->df2_loaded, impl_->df2_aux_stride);
     if (spec_ngram && slot_id >= 0 && slot_id < max_slots) {
         impl_->slot_ngram_pre_verify_len[(size_t)slot_id] = impl_->slot_ngram_hist[(size_t)slot_id].size();
         auto& h = impl_->slot_ngram_hist[(size_t)slot_id];
@@ -8172,7 +8232,8 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
     const float* min_ps,
     const DryRepetitionTracker* const* dry_trackers) {
     (void)draft_dists;
-    if (B <= 0 || L <= 0 || !h_tokens || !h_out_results) return;
+    if (B == 0 || L == 0 || !h_tokens || !h_out_results) return;
+    mg_check_target_batch(*this, B, L, h_slots, h_positions, impl_->df2_loaded, impl_->df2_aux_stride);
     for (int b = 0; b < B; ++b) {
         const int sid = h_slots[b];
         const int32_t* seq_toks = h_tokens + (size_t)b * (size_t)L;
@@ -8184,7 +8245,7 @@ void MuseGlimmerModel::forward_batch_verify_sampled(
         }
         std::memcpy(impl_->d_tokens.contents, seq_toks, (size_t)L * sizeof(int32_t));
         impl_->run_forward_single_slot(cfg, (uint32_t)L, (uint32_t)h_positions[b], (uint32_t)sid,
-                                       MgOutputNeed::AllLogits, profile_stages, (uint32_t)(b * L));
+                                       MgOutputNeed::AllLogits, profile_stages, impl_->df2_loaded ? uint32_t(b) * uint32_t(L) : 0u);
         const float* logits_ptr = reinterpret_cast<const float*>(impl_->d_logits_f32.contents);
         ThinkingBudgetTracker local_think = (think_trackers && think_trackers[b]) ? *think_trackers[b] : ThinkingBudgetTracker{};
         const bool use_think_bias = (local_think.budget > 0 && local_think.end_message_id >= 0);

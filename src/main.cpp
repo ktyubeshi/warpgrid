@@ -3109,6 +3109,38 @@ int main(int argc, char** argv) {
 #else
             int mg_chunk = max_chunk_explicit ? max_chunk : 1024;
 #endif
+            std::vector<int32_t> prompt_ids;
+            if (bench_mode && bench_prefill <= 0) {
+                json::Value req;
+                req.type = json::Value::Object;
+                json::Value msgs;
+                msgs.type = json::Value::Array;
+                json::Value um;
+                um.type = json::Value::Object;
+                json::Value role_v;
+                role_v.type = json::Value::String;
+                role_v.str = "user";
+                json::Value content_v;
+                content_v.type = json::Value::String;
+                content_v.str = bench_prompt.empty() ? "What is the capital of France?" : bench_prompt;
+                um.obj["role"] = std::move(role_v);
+                um.obj["content"] = std::move(content_v);
+                msgs.arr.push_back(std::move(um));
+                req.obj["messages"] = std::move(msgs);
+                json::Value eff_v;
+                eff_v.type = json::Value::String;
+                eff_v.str = "low";
+                req.obj["reasoning_effort"] = std::move(eff_v);
+                prompt_ids = tok.encode_chat(req);
+            }
+#if defined(WARPGRID_METAL)
+            if ((bench_prefill || bench_mode) && bench_prepack_micro_path.empty()) {
+                // Fail before allocating model or synthetic prefill buffers, even
+                // when --max-seq-len exceeds the model's positional limit.
+                ink::MuseGlimmerConfig::load(model_dir + "/config.json")
+                    .check_bench_context(max_seq, bench_prefill, prompt_ids.size(), bench_tokens);
+            }
+#endif
             mgmodel.load(model_dir, max_seq, mg_chunk, max_slots);
 
 #if defined(WARPGRID_METAL)
@@ -3456,27 +3488,6 @@ int main(int argc, char** argv) {
             }
 
             if (bench_mode) {
-                json::Value req;
-                req.type = json::Value::Object;
-                json::Value msgs;
-                msgs.type = json::Value::Array;
-                json::Value um;
-                um.type = json::Value::Object;
-                json::Value role_v;
-                role_v.type = json::Value::String;
-                role_v.str = "user";
-                json::Value content_v;
-                content_v.type = json::Value::String;
-                content_v.str = bench_prompt.empty() ? "What is the capital of France?" : bench_prompt;
-                um.obj["role"] = std::move(role_v);
-                um.obj["content"] = std::move(content_v);
-                msgs.arr.push_back(std::move(um));
-                req.obj["messages"] = std::move(msgs);
-                json::Value eff_v;
-                eff_v.type = json::Value::String;
-                eff_v.str = "low";
-                req.obj["reasoning_effort"] = std::move(eff_v);
-                auto prompt_ids = tok.encode_chat(req);
 #if defined(WARPGRID_METAL)
                 if (use_jsonl_bench) {
                     const std::string case_id_s = bench_case_id.empty()
