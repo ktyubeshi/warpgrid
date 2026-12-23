@@ -1,5 +1,6 @@
 """Serial, single-slot Muse Glimmer INT4 or NVFP4 greedy parity and timing screen on Metal."""
 import argparse
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 import hashlib
 import itertools
@@ -12,10 +13,14 @@ from statistics import median
 import subprocess
 
 if __package__:
+    from .mg_wave17 import bootstrap
+    from .mg_wave17_server import thermal
     from .mg_wave9 import check_gpu_exclusive, prompt
     from .mg_wave14 import audit, count, read, require
     from .mg_wave15_input import digest
 else:
+    from mg_wave17 import bootstrap
+    from mg_wave17_server import thermal
     from mg_wave9 import check_gpu_exclusive, prompt
     from mg_wave14 import audit, count, read, require
     from mg_wave15_input import digest
@@ -242,6 +247,9 @@ def check_trial(trial, diag, rounds, dump, v, uid, args):
     info = {k: trial[k] for k in (*TIMES, "emitted", "stop_reason", "prompt_tokens", "prompt_sha256",
                                   "output_sha256", "spec_rounds")}
     return dict(info, counters=counters, decode_tok_s=1000 * emitted / trial["decode_ms"],
+                actual_k=dict(Counter(r["verify_k"] for r in rounds)),
+                verify_rows=dict(Counter(r["verify_m"] for r in rounds)),
+                sources=dict(Counter(r["source"] for r in rounds)),
                 verified=sum(r["verify_k"] for r in rounds), accepted=sum(r["accepted"] for r in rounds),
                 scalar_fallbacks=trial.get("scalar_fallbacks", 0),
                 prompt_ids=ids, gen_ids=gen)
@@ -288,7 +296,7 @@ def observe(args, run, v, fingerprints):
     return results
 
 
-def compare(rows):
+def compare(rows, references=None):
     """Compare raw token sequences within a prompt, including the initial token."""
     controls = {(r["pair"], r["trial"]): r for r in rows if r["variant"] == "plain" and "error" not in r}
     first = next(iter(controls.values()), None)
@@ -309,13 +317,30 @@ def compare(rows):
                              for i, (a, b) in enumerate(zipped) if a != b), None)
                 r["first_divergence"] = diff
                 r["matches"] = diff is None and ref["stop_reason"] == r["stop_reason"]
+    # The plain oracle stays authoritative. A fixed-width control separately
+    # identifies a new difference even if plain and that control already differ.
+    if references:
+        index = {(r["variant"], r["pair"], r["trial"]): r for r in rows if "error" not in r}
+        for r in rows:
+            name = references.get(r["variant"])
+            if not name or "error" in r:
+                continue
+            ref = index.get((name, r["pair"], r["trial"]))
+            r["width_control"] = name
+            r["matches_control"] = None
+            if ref is None:
+                continue
+            changed = next((i for i, (a, b) in enumerate(
+                itertools.zip_longest(ref["gen_ids"], r["gen_ids"]), 1) if a != b), None)
+            r["first_control_difference_1based"] = changed
+            r["matches_control"] = changed is None and r["stop_reason"] == ref["stop_reason"]
     for r in rows:
         r.pop("gen_ids", None)
         r.pop("prompt_ids", None)
 
 
-def summarize(rows, names, pairs, baseline):
-    compare(rows)
+def summarize(rows, names, pairs, baseline, references=None):
+    compare(rows, references)
     by_name = {name: [r for r in rows if r["variant"] == name] for name in names}
     summary = {}
     paired = {}
@@ -327,7 +352,16 @@ def summarize(rows, names, pairs, baseline):
                              first_divergence=mismatch[0]["first_divergence"] if mismatch else None,
                              median={k: median(r[k] for r in valid) for k in (*TIMES, "decode_tok_s")}
                              if valid else None, speedup={}, speedup_by_pair={})
-        if len(valid) == len(trials) and not mismatch:
+        if references and name in references:
+            checked = [r for r in valid if r.get("matches_control") is not None]
+            summary[name]["width_control"] = dict(
+                reference=references[name], checked=len(checked),
+                matches=sum(r["matches_control"] for r in checked),
+                missing=len(trials)-len(checked),
+                first_difference_1based=next((r["first_control_difference_1based"] for r in checked
+                                              if not r["matches_control"]), None))
+        if (len(valid) == len(trials) and not mismatch
+                and all(r.get("matches_control", True) is True for r in valid)):
             paired[name] = {k: [median(r[k] for r in trials if r["pair"] == p)
                                 for p in range(pairs)] for k in TIMES}
     for name, measurements in paired.items():
@@ -337,6 +371,9 @@ def summarize(rows, names, pairs, baseline):
                           for k, values in measurements.items()}
                 summary[name]["speedup_by_pair"][base] = ratios
                 summary[name]["speedup"][base] = {k: median(values) for k, values in ratios.items()}
+                if pairs >= 10:
+                    summary[name].setdefault("speedup_ci95", {})[base] = {
+                        k: bootstrap(values) for k, values in ratios.items()}
     return summary
 
 
@@ -366,6 +403,8 @@ def main(argv=None):
     parser.add_argument("--variants", nargs="+", default=["k2", "k7", "k2_decode"],
                         help=f"{' '.join(PRESETS)} or NAME:K (0-15). Plain is always added.")
     parser.add_argument("--baseline", help="also report speedups over this variant (default k2_decode if present)")
+    parser.add_argument("--control", action="append", default=[], metavar="NAME",
+                        help="also compare IDs against this variant at its configured K (once per K)")
     for flag, form in (("binary-for", "NAME=PATH"), ("env", "NAME:KEY=VALUE"),
                        ("expect", "NAME:FLAG=VALUE"), ("require", "NAME:POSITIVE_COUNTER"),
                        ("forbid", "NAME:ZERO_COUNTER")):
@@ -390,6 +429,13 @@ def main(argv=None):
         parser.error("supply a model directory and, for DF2, an assistant directory")
     if args.baseline and args.baseline not in configs:
         parser.error("baseline must be a scheduled variant")
+    by_k = {}
+    for name in args.control:
+        if name not in configs or configs[name].k in by_k:
+            parser.error("controls must be scheduled and unique by configured K")
+        by_k[configs[name].k] = name
+    references = {name: by_k[v.k] for name, v in configs.items()
+                  if v.k in by_k and by_k[v.k] != name and name != "plain"}
     if not args.baseline and "k2_decode" in configs:
         args.baseline = "k2_decode"
     try:
@@ -411,11 +457,14 @@ def main(argv=None):
     fingerprints = {}
     for idx, run in enumerate(plan, 1):
         print(f"[{idx}/{len(plan)}] {run['case']} pair={run['pair']} {run['variant']}", flush=True)
+        state = thermal()
         records = observe(args, run, configs[run["variant"]], fingerprints)
+        for r in records:
+            r["thermal"] = state
         rows[run["case"]].extend(records)
         for r in records:
             print(f"  trial={r['trial']}", r.get("error") or f"decode={r['decode_ms']} ms", flush=True)
-    prompts = {c: summarize(rs, configs, args.pairs, args.baseline) for c, rs in rows.items()}
+    prompts = {c: summarize(rs, configs, args.pairs, args.baseline, references) for c, rs in rows.items()}
     with (args.out / "trials.jsonl").open("x") as log:
         for rs in rows.values():
             for r in rs:

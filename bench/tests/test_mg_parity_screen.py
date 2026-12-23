@@ -127,6 +127,49 @@ class TestParityScreen(unittest.TestCase):
         self.assertEqual(result["k2"]["speedup"]["plain"]["decode_ms"], 3.5)
         self.assertEqual(result["k2"]["speedup_by_pair"]["plain"]["decode_ms"], [2, 5])
 
+    def test_known_and_new_differences_are_separate(self):
+        rows = []
+        for variant, gen in (("plain", [2, 3, 4]), ("c7", [2, 8, 4]),
+                             ("d7", [2, 8, 4]), ("changed", [2, 8, 5]), ("restored", [2, 3, 4])):
+            rows.append(dict(variant=variant, pair=0, trial=0, prompt_ids=[1], gen_ids=gen, stop_reason="length",
+                             request_total_ms=4, ttft_ms=2, decode_ms=2, decode_tok_s=1000))
+        stats = screen.summarize(rows, [r["variant"] for r in rows], 1, "c7",
+                                 {k: "c7" for k in ("d7", "changed", "restored")})
+        self.assertEqual(stats["d7"]["width_control"]["matches"], 1)
+        self.assertEqual(stats["d7"]["matches"], 0)
+        self.assertEqual(stats["changed"]["width_control"]["first_difference_1based"], 3)
+        self.assertEqual(stats["changed"]["first_divergence"]["index"], 1)
+        self.assertEqual(stats["restored"]["matches"], 1)
+        self.assertTrue(all(not item["speedup"] for item in stats.values()))
+        self.assertTrue(all("gen_ids" not in row for row in rows))
+
+    def test_missing_control_and_interval_threshold(self):
+        def measured(name, p, t):
+            return dict(variant=name, pair=p, trial=0, prompt_ids=[5], gen_ids=[1, 2],
+                        stop_reason="length", request_total_ms=t+1, ttft_ms=1, decode_ms=t, decode_tok_s=1000/t)
+        for n in (9, 10):
+            rows = [measured(name, p, t) for p in range(n) for name, t in (("plain", 2), ("x", 1))]
+            stats = screen.summarize(rows, ["plain", "x"], n, None)
+            self.assertEqual("speedup_ci95" in stats["x"], n == 10)
+            if n == 10:
+                self.assertEqual(stats["x"]["speedup_ci95"]["plain"]["decode_ms"], [2.0, 2.0])
+        rows = [measured("plain", 0, 2), measured("x", 0, 1), dict(variant="c", pair=0, trial=0, error="bad")]
+        stats = screen.summarize(rows, ["plain", "x", "c"], 1, None, {"x": "c"})
+        self.assertEqual(stats["x"]["width_control"]["missing"], 1)
+        self.assertFalse(stats["x"]["speedup"])
+
+    def test_control_uses_only_its_own_width(self):
+        _, _, stats, rows = self.run_screen("--assistant", "$TMP", "--cases", "copy",
+                                             "--variants", "k7", "alt:7", "k2", "--control", "k7")
+        prompts = stats["prompts"]["copy"]
+        self.assertNotIn("width_control", prompts["k2"])
+        self.assertEqual(prompts["alt"]["width_control"]["matches"], 0)
+        self.assertEqual(prompts["alt"]["width_control"]["first_difference_1based"], 3)
+        r = next(r for r in rows if r["variant"] == "alt")
+        self.assertEqual(r["actual_k"], {"7": 1})
+        self.assertEqual(r["verify_rows"], {"8": 1})
+        self.assertEqual(r["sources"], {"df2_chained": 1})
+
     def run_screen(self, *extra):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
