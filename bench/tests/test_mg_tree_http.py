@@ -1,0 +1,249 @@
+"""Synthetic SSE, telemetry and log fixtures. Never launch a binary or make a request."""
+from contextlib import contextmanager, nullcontext, redirect_stdout
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch, Mock
+
+from tools import mg_tree_http as h
+
+
+def encode(body):
+    ids = []
+    for msg in body["messages"][::2]:
+        text = msg["content"]
+        values = re.search(r"must now be x (.) (\d+)", text)
+        n = 3089 if not ids else 57
+        ids.extend([7]*(n-1) + [int(values[2]) if values else 99])
+    return tuple(ids)
+
+
+def event(delta, finish=None, **rest):
+    return b"data: " + json.dumps(dict(choices=[dict(index=0, delta=delta, finish_reason=finish)],
+                                        **rest)).encode()+b"\n\n"
+
+
+def wire(body):
+    text = body["messages"][-1]["content"]
+    value = re.search(r"must now be x (.) (\d+)", text)
+    if value:
+        return h.edits.Fix(value[1], int(value[2])).answer
+    if "response_format" in body:
+        return '{"status":"ok","count":3}'
+    return "blue"
+
+
+class Transport:
+    """Use a 3089 to 3146 append, full replay, one-token revision and branch return."""
+    @contextmanager
+    def launch(self, args, cfg):
+        self.cfg, self.history, self.live = cfg, [], False
+        self.ids, self.end, self.high, self.errors = (), 0, 0, 0
+        self.totals = dict.fromkeys(h.srv.SPEC, 0)
+        self.probe = args.probe
+        mode = cfg["mode"]
+        self.logs = [
+            "[mg-width] source=df2 requested=7 configured=7 selected=7 block=16 scratch_rows=16 limit=none",
+            "[warpgrid] MuseGlimmer DFlash2 loaded: draft_k=7",
+            f"[mg-tree-startup] requested={mode} effective={mode} nodes=7 depth=7 capacity=16 "
+            + ("reason=off scratch_bytes=0" if mode == "off" else "reason=ok scratch_bytes=2048"),
+            *[f"[mg-startup] {k}=1 requested=1" for k in h.TILES]]
+        if cfg["fine"]:
+            self.logs.append("[mg-startup] fine_append=1 requested=1")
+        self.logs.append("[mg-startup] inplace_reuse=exact+tiled requested=exact+tiled")
+        if args.probe:
+            self.logs.append("[mg-startup] w8_route=off draft_k=7 int4_three_row=off quant_format=int4")
+        yield Mock(poll=lambda: None), 0, self.logs
+
+    def reject(self, port, timeout, body):
+        self.errors += 1
+        return 400, b'{"error":{"param":"response_format"}}'
+
+    def status(self, port):
+        return dict(runtime_profile=dict(available=True, gpu_name="M3 Ultra", weight_format="INT4", model_load_s=2,
+                                          prefix_snapshots=0, ssd_cache_enabled=False),
+                    slots=[dict(slot_id=0, active=self.live, generated=4)], recent_requests=self.history,
+                    requests=dict(total=len(self.history)+self.errors, active=int(self.live), pending=0,
+                                  error=self.errors, cancelled=sum(t["cancelled"] for t in self.history)),
+                    speculative=dict(self.totals))
+
+    def shutdown(self, _):
+        self.live = False
+        self.ids, self.end, self.high = (), 0, 0
+
+    def post(self, port, timeout, body):
+        ids = encode(body)
+        n, req, budget = len(ids), len(self.history)+1, body["max_tokens"]
+        cancel = self.live = budget == 384
+        schema, sample = "response_format" in body, body["temperature"] > 0
+        finish = "cancelled" if cancel else "length" if budget == 8 else "stop"
+        g = 8 if budget == 8 else 4
+        fine = self.cfg["fine"] and len(self.ids) < n and self.ids
+        hit = 0 if not self.ids else n if self.ids == ids else len(self.ids)//8*8 if fine else len(self.ids)//128*128
+        usage = dict(completion_tokens=g, prompt_tokens=n, total_tokens=n+g, prompt_tokens_details={"cached_tokens": hit})
+        self.history.insert(0, dict(req_id=f"req-{req}", prompt_tokens=n, cached_tokens=hit, completion_tokens=g,
+                                    cancelled=cancel, finish_reason=finish, error="", ttft_ms=5, total_ms=10))
+        mode = self.cfg["mode"]
+        tree = mode != "off" and budget >= 9 and not sample and not schema
+        k, accepted = min(budget-2, 7), g-2
+        if not schema:
+            for key, inc in (("steps", 1), ("drafted", k), ("accepted", accepted)):
+                self.totals[key] += inc
+        if self.probe:
+            src = "tree_"+mode if tree else "sampled" if sample else "chained"
+            reason = "off" if mode == "off" else "sampling" if sample else "ok" if tree else "tail"
+            self.logs.append(f"[mg-cache] req={req} slot=0 committed={self.end} hwm={self.high} hit={hit} "
+                             f"lcp={h.cache.common(ids, self.ids)} ds_start={0 if self.end else -1} ds_end={self.end} "
+                             + ("source=inplace reason=ok" if hit else "source=none reason=cold"))
+            for pos in range(hit, n, 2048) if hit < n else [n]:
+                size = min(n-pos, 2048)
+                if 0 < size < 385 and pos % 2048:
+                    if fine:
+                        self.logs.append(f"[mg-fine-append] previous={len(self.ids)} pos={pos} rows={size}")
+                    suffix = f"pos={pos} rows={size} cold={n-2048}"
+                    self.logs += ["[mg-short-final] "+suffix+" need=last_greedy", "[mg-short-final-df2] "+suffix]
+                self.logs.append(f"[mg-prefill] req={req} slot=0 pos={pos} rows={size} prompt={n} hit={hit} "
+                                 "cut=0 checkpoint=0 encoder=0")
+            digest = h.srv.digest(ids)
+            self.logs += [f"[mg-logits] req={req} count=256 sha256={digest} finite=1 argmax=42",
+                          f"[mg-ids] req={req} prompt_count={n} prompt_sha256={h.cache.Turn(body, ids).digest} "
+                          f"count={g} sha256={digest}", f"[mg-id-range] req={req} count={g} vocab=256 invalid=0",
+                          f"[mg-dispatch] req={req} light_df2_chained_calls={int(src == 'chained' and not schema)*(1+cancel)} "
+                          "light_int4_three_row_down_calls=0 light_int4_three_row_o_calls=0 "
+                          f"tree_cpu_calls={int(src=='tree_cpu')} tree_gpu_calls={int(src=='tree_gpu')} tree_split_calls=0"]
+            if not schema:
+                end = "eos" if finish == "stop" else "none" if cancel else "length"
+                self.logs.append(f"[mg-round] req={req} slot=0 i=0 pos={n} remaining={budget-1} planned=7 "
+                                 f"actual={k} verified={k} rows={k+1} accepted={accepted} committed={g-1} "
+                                 f"source={src} tree_reason={reason} end={end} limit={'budget' if k<7 else 'none'}"
+                                 + (" tree_depth=4 tree_branches=1" if tree else ""))
+            if cancel:
+                self.logs.append(f"[mg-round] req={req} slot=0 i=1 pos={n+3} remaining={budget-4} planned=7 "
+                                 "actual=7 verified=7 rows=8 accepted=0 committed=0 source=cancel end=none limit=cancel")
+        self.ids, self.end = ids, n+g-1
+        self.high = max(self.high, self.end if tree else n+k+1)
+        fragments = ["a", "b", "c", "d"] if cancel else [wire(body)]
+        payload = b"".join(event({"content": text}) for text in fragments)
+        return Mock(), self, BytesIO(payload + event({}, finish, usage=usage) + b"data: [DONE]\n\n")
+
+
+def layout(args):
+    return 256, h.cache.Geometry(2048, 10240, 2048, 10240, 2048, tiled=True, exact=True,
+                                 short_tiles=True, append_tiles=True, partial_tiles=True, fine_append=args.fine_append)
+
+
+class TestHttp(unittest.TestCase):
+    def exercise(self, root, probe=True, transport=None):
+        out = root/("audit" if probe else "timed")
+        transport = transport or Transport()
+        args = SimpleNamespace(probe=probe, reference=root/"audit", edits_only=False, binary=root/"warpgrid",
+                               model=root, assistant=root, variants=h.MODES, fine=("off", "on"), revision="mock",
+                               tokens=128, steps=2, lines=192, seed=1760, pairs=1 if probe else 2, out=out,
+                               source_root=root, context=32768, max_seq_len=32768, timeout=1)
+        with (patch.dict(h.os.environ, {}, clear=True), patch.object(h.cache, "tokenizer", return_value=nullcontext(encode)),
+              patch.object(h.srv, "fingerprint", return_value="stub"), patch.object(h.srv, "sha", return_value="same"),
+              patch.object(h.long, "layout", side_effect=layout), patch.object(h.bench, "state", return_value={}),
+              patch.object(h.rel, "launch", transport.launch), patch.object(h.rel, "post", transport.post),
+              patch.object(h.api, "request", transport.reject), patch.object(h.srv, "status", transport.status),
+              redirect_stdout(StringIO())):
+            self.assertEqual(h.run(args), 0)
+        data = (out/"runs.jsonl").read_text()
+        for raw in ("adjust_offset", "messages", "interrupt_", '"argmax": 42'):
+            self.assertNotIn(raw, data)
+        return json.loads((out/"summary.json").read_text()), list(map(json.loads, data.splitlines()))
+
+    def test_probe_then_timing(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe, runs = self.exercise(root)
+            self.assertTrue(probe["recovery"] and probe["passed"])
+            self.assertEqual(len(runs), 6)
+            t = next(t for t in runs if t["variant"] == "tree7-cpu-on")
+            self.assertTrue(t["rows"][1]["fine_used"])
+            self.assertEqual(t["rows"][2]["recomputed"], 0)
+            self.assertTrue(t["rows"][-2]["discarded"])
+            self.assertEqual(t["rows"][-1]["cold"]["ids_match"], True)
+            self.assertEqual(t["fallback"]["tail"]["dispatch"], {"chained": 1})
+            self.assertEqual(t["fallback"]["schema"]["tree_rounds"], 0)
+            result, samples = self.exercise(root, probe=False)
+            self.assertEqual(len(samples), 12)
+            stats = result["variants"]["tree7-gpu-on"]
+            self.assertEqual(stats["all"]["http_ms"]["n"], 10)
+            self.assertEqual(stats["warm"]["visible_ms"]["n"], 8)
+            self.assertEqual(stats["vs_chain7"]["http_ms_speed"]["pairs"], 2)
+            self.assertIsNone(stats["vs_chain7"]["http_ms_speed"]["ci95"])
+
+    def test_reference_and_logits_are_binding(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe, rows = self.exercise(root)
+            runs = {t["variant"]: [t] for t in rows}
+            runs["tree7-cpu-on"][0]["rows"][0]["cold"]["logits_match"] = False
+            report = h.probe_report(runs, 5)
+            self.assertFalse(report["passed"])
+            self.assertIn(["tree7-cpu-on", "edit01", "logits_match"], report["issues"])
+            probe["expected"]["chain7-off"][0]["content_sha256"] = "0"*64
+            (root/"audit"/"summary.json").write_text(json.dumps(probe))
+            with self.assertRaisesRegex(ValueError, "probe_wire_mismatch"):
+                self.exercise(root, probe=False)
+
+    def test_visible_clock_ignores_reasoning_and_keepalive(self):
+        case = h.Case("tail", h.cache.Turn(dict(max_tokens=8), (3,)))
+        usage = dict(prompt_tokens=1, completion_tokens=8, total_tokens=9, prompt_tokens_details={"cached_tokens": 0})
+        raw = (event(dict(reasoning="hidden")) + b":ping\n" + event(dict(content="left"))
+               + event(dict(content="right")) + event({}, "length", usage=usage) + b"data: [DONE]\n\n")
+        with (patch.object(h.rel, "post", return_value=(Mock(), None, BytesIO(raw))),
+              patch.object(h.time, "perf_counter", side_effect=range(20))):
+            row = h.stream(0, 20, case)
+        self.assertEqual(row["events"], 2)
+        self.assertEqual(row["gaps_ms"], [2000])
+        self.assertEqual((row["visible_ms"], row["http_ms"]), (4000, 10000))
+
+    def test_forged_counter_or_stale_trace(self):
+        for key in ("chained", "tree", "capacity", "cancel", "fine", "stale", "reuse"):
+            class Fault(Transport):
+                def post(self, *args):
+                    result = super().post(*args)
+                    for i, line in enumerate(self.logs):
+                        if key == "capacity":
+                            self.logs[i] = line.replace("capacity=16", "capacity=4")
+                        if key == "chained" and line.startswith("[mg-dispatch]"):
+                            self.logs[i] = line.replace("light_df2_chained_calls=0", "light_df2_chained_calls=1")
+                        if key == "tree" and line.startswith("[mg-dispatch]"):
+                            self.logs[i] = line.replace("tree_gpu_calls=1", "tree_gpu_calls=0")
+                        if key == "cancel" and "source=cancel" in line:
+                            self.logs[i] = line.replace("committed=0", "committed=1")
+                        if key == "fine" and line.startswith("[mg-fine-append]"):
+                            self.logs[i] = "[unrecognized]"
+                        if key == "stale" and line.startswith("[mg-id-range]"):
+                            self.logs[i] = line.replace("invalid=0", "invalid=1")
+                        if key == "reuse" and line.startswith("[mg-cache] req=2 "):
+                            self.logs[i] = line.replace("ds_start=0", "ds_start=9999")
+                    return result
+            with self.subTest(key=key), TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                self.exercise(Path(tmp), transport=Fault())
+
+    def test_stream_rejects_bad_terminal_and_wrong_answer(self):
+        case = h.Case("edit", h.cache.Turn(dict(max_tokens=128), (1,)), h.edits.Fix("+", 123))
+        usage = dict(prompt_tokens=1, completion_tokens=4, total_tokens=5, prompt_tokens_details={"cached_tokens": 0})
+        last, done = event({}, "stop", usage=usage), b"data: [DONE]\n\n"
+        good = event(dict(content=case.fix.answer))
+        for payload in (good+last, good+last+done+done, good+last+last+done,
+                        event(dict(content="wrong"))+last+done, event(dict(reasoning="a", reasoning_content="b"))):
+            with self.assertRaises(ValueError), patch.object(h.rel, "post", return_value=(Mock(), None, BytesIO(payload))):
+                h.stream(0, 1, case)
+
+    def test_cluster_resampling_and_nearest_rank(self):
+        pair = [dict(http_ms=i, visible_ms=i/2) for i in range(1, 21)]
+        result = h.paired([pair]*10, [pair]*10, 1)
+        self.assertEqual(result["http_ms_speed"]["ci95"], [1., 1.])
+        self.assertEqual(result["visible_ms_speed"]["pairs"], 10)
+        self.assertEqual(h.quantiles(range(1, 21)), {"n": 20, "p50": 10.5, "p95": 19})
+
+
+if __name__ == "__main__":
+    unittest.main()
