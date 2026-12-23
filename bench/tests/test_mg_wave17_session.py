@@ -136,4 +136,7 @@ class Session(unittest.TestCase):
         for n in range(513, 2048):
             hit = session.long.expected_edit_hit(2048+n, 2048+n-1, geo)
             cache.verify_tile(geo, 1, 2048+n, 2048+n, 2048+n-1, hit)
-            self.assertTrue(128 <= 2048+n-hit <= 255)
+            self.assertTrue(17 <= 2048+n-hit <= 144)
+        for n in range(1, 129):
+            self.assertEqual(geo.append_hit(3072, 3072+n), 2944 if n <= 16 else 3072)
+        self.assertEqual(geo.append_hit(3968, 4096), 3968)

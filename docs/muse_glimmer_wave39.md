@@ -43,7 +43,8 @@ keeps that same plan even if it runs after the forward scope has exited.
   The usual target and draft KV retention limits still apply.
 - The new final call must start on a 2,048 boundary at or after position
   2,048 and contain 513 to 2,047 rows. The skip is a positive multiple
-  of 128. A suffix of 128 to 384 rows is eligible for this override.
+  of 128. Wave 39 used this override for suffixes of 128 to 384 rows.
+  [Wave 41](muse_glimmer_wave41.md) extends it down to 17 rows.
   Larger suffixes already use the ordinary large prefill kernels.
   A complete 2,048-row call continues to use the Wave 37 rule.
 - Every complete panel keeps its original 128-row kernel. The 1–32,

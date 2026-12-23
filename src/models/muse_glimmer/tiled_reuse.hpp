@@ -10,6 +10,9 @@ namespace ink {
 inline constexpr int kMgReuseChunk = 2048;
 inline constexpr int kMgReuseTile = 128;
 inline constexpr int kMgReuseMinRows = 385;
+// The partial-final scope selects the original large prefill plan, but target
+// and DF2 projections can still select small-row kernels through 16 rows.
+inline constexpr int kMgReuseMinPartialRows = 17;
 
 struct MgTiledReuseRoute {
     MgOptProfile profile = MgOptProfile::Legacy;
@@ -61,8 +64,9 @@ struct MgTiledOptions {
     int minimum_rows(int base, int rows) const {
         if (!short_tiles) return kMgReuseMinRows;
         if (rows == kMgReuseChunk) return kMgReuseTile;
-        return partial_tiles && base >= kMgReuseChunk && rows >= kMgReuseMinRows + kMgReuseTile
-            ? kMgReuseTile : kMgReuseMinRows;
+        return partial_tiles && base >= kMgReuseChunk && base % kMgReuseChunk == 0 &&
+               rows >= kMgReuseMinRows + kMgReuseTile && rows < kMgReuseChunk
+            ? kMgReuseMinPartialRows : kMgReuseMinRows;
     }
 };
 
@@ -130,7 +134,7 @@ inline bool mg_short_tile_resume(int base, int hit, int pos, int rows, int promp
 inline bool mg_short_final_resume(int base, int hit, int pos, int rows, int prompt) {
     return base >= kMgReuseChunk && base % kMgReuseChunk == 0 &&
            hit == pos && pos > base && pos % kMgReuseTile == 0 &&
-           rows >= kMgReuseTile && rows < kMgReuseMinRows &&
+           rows >= kMgReuseMinPartialRows && rows < kMgReuseMinRows &&
            prompt > pos && prompt - pos == rows &&
            prompt - base >= kMgReuseMinRows + kMgReuseTile && prompt - base < kMgReuseChunk;
 }

@@ -7292,10 +7292,11 @@ MuseGlimmerModel::short_tiled_prefill_scope(int base, int pos, int rows, int slo
 MuseGlimmerModel::ShortTiledPrefillScope
 MuseGlimmerModel::short_final_tiled_prefill_scope(int base, int pos, int rows, int slot, int prompt_end) {
     if (impl_->short_tile.rows) throw std::logic_error("nested MuseGlimmer short tile");
+    static_assert(Impl::kPrefillMpp32Min == kMgReuseMinPartialRows);
     // A later chunk starts at or beyond the DevQ64 threshold. Skipping
     // complete tiles keeps both the MPP tail and the last query group.
     if (slot || base < kMgReuseChunk || base % kMgReuseChunk ||
-        pos <= base || pos % kMgReuseTile || rows < kMgReuseTile || rows >= kMgReuseMinRows ||
+        pos <= base || pos % kMgReuseTile || rows < kMgReuseMinPartialRows || rows >= kMgReuseMinRows ||
         prompt_end <= pos || prompt_end > max_seq_len || prompt_end - pos != rows ||
         prompt_end - base < kMgReuseMinRows + kMgReuseTile || prompt_end - base >= kMgReuseChunk)
         throw std::invalid_argument("invalid MuseGlimmer short final tile");

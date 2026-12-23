@@ -17528,14 +17528,28 @@ int main(int argc, char** argv) {
         const MgTiledOptions partial{.short_tiles=true, .append_tiles=true, .partial_tiles=true};
         EXPECT_EQ(mg_tiled_prefill_hit(3072, 2048, 3072, 3224, partial), 3072);
         EXPECT_EQ(mg_tiled_prefill_hit(3072, 2048, 3072, 3224, with_append), 2816);
-        EXPECT_EQ(mg_tiled_prefill_hit(3223, 2048, 3224, 3224, partial), 3072);
+        EXPECT_EQ(mg_tiled_prefill_hit(3223, 2048, 3224, 3224, partial), 3200);
         EXPECT_EQ(mg_tiled_prefill_hit(3071, 2048, 3072, 3224, partial), 2048);
         EXPECT_TRUE(!mg_short_final_resume(0, 1024, 1024, 152, 1176));
         EXPECT_TRUE(!mg_short_final_resume(2048, 3072, 3072, 152, 3225));
-        EXPECT_TRUE(!mg_short_final_resume(2048, 3072, 3072, 127, 3199));
+        // For a 1..16 row tail, keep one more complete panel. A larger
+        // tail can stand alone for both strict appends and equal-size edits.
+        for (int tail = 1; tail < 128; ++tail) {
+            const int end = 3072 + tail;
+            const int hit = tail <= 16 ? 2944 : 3072;
+            EXPECT_EQ(mg_tiled_prefill_hit(3072, 2048, 3072, end, partial), hit);
+            EXPECT_EQ(mg_tiled_prefill_hit(end-1, 2048, end, end, partial), hit);
+            EXPECT_EQ(mg_short_final_resume(2048, 3072, 3072, tail, end), tail > 16);
+            EXPECT_TRUE(mg_tiled_complete_step(2048, hit, hit, end-hit, end, partial));
+            EXPECT_TRUE(!mg_short_tile_resume(2048, hit, hit, end-hit, end));
+        }
+        EXPECT_EQ(mg_tiled_prefill_hit(2560, 2048, 2560, 2561, partial), 2432);
+        EXPECT_EQ(mg_tiled_prefill_hit(2560, 2048, 2560, 2577, partial), 2560);
+        EXPECT_EQ(mg_tiled_prefill_hit(3968, 2048, 3968, 4095, partial), 3968);
+        EXPECT_EQ(mg_tiled_prefill_hit(4095, 2048, 4096, 4096, partial), 3968);
         EXPECT_TRUE(!mg_short_final_resume(2048, 3073, 3073, 151, 3224));
         for (int cold = 513; cold < 2048; ++cold) {
-            for (int m = 128; m < 385; ++m) {
+            for (int m = 17; m < 385; ++m) {
                 const int skip = cold - m;
                 if (skip % 128) continue;
                 const int pos = 2048 + skip;
@@ -17597,8 +17611,8 @@ int main(int argc, char** argv) {
                 ~Guard() { if (owner) owner->in_scope = false; }
             };
             Guard short_final_tiled_prefill_scope(int base, int pos, int rows, int slot, int end) {
-                if (in_scope || !short_support || base != 2048 || pos != 2944 ||
-                    rows < 128 || rows >= 256 || slot || end != pos+rows)
+                if (in_scope || !short_support || base != 2048 || pos != 3072 ||
+                    rows < 17 || rows >= 128 || slot || end != pos+rows)
                     throw std::runtime_error("unexpected partial replay scope");
                 in_scope = true;
                 ++entered;
@@ -17790,7 +17804,8 @@ int main(int argc, char** argv) {
             const int size = (int)tok->encode_chat(middle).size();
             EXPECT_TRUE(size > 3072 && size < 4096);
             const int before = m->entered;
-            run(json::dump(middle), partial ? 2944 : 3072);
+            if (partial) EXPECT_TRUE(size - 3072 >= 17 && size - 3072 < 128);
+            run(json::dump(middle), 3072);
             run(json::dump(middle), size);
             EXPECT_EQ(m->entered.load(), before + int(partial));
             EXPECT_EQ(m->committed.load(), m->entered.load());

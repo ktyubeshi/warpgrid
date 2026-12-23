@@ -196,7 +196,7 @@ class ShortTiles:
         expected = []
         short = 0 < rows < 385 and pos % 2048 != 0
         if short:
-            if not self.enabled or rows < 128 or pos % 128:
+            if not self.enabled or rows < 17 or pos % 128:
                 raise ValueError("unrequested short replay")
             cold = pos % 2048 + rows
             need = "last_greedy" if pos+rows == row["prompt_count"] else "kv_only"

@@ -232,8 +232,17 @@ class LongContext(unittest.TestCase):
 
 
 class ShortTiles(unittest.TestCase):
+    def test_partial_shortcut_widths_are_rejected(self):
+        for rows in (1, 4, 8, 15, 16):
+            check = long.ShortTiles(True, False, partial=True)
+            check.observe(b"[mg-startup] short_tiled_prefill=1 requested=1")
+            check.observe(b"[mg-startup] partial_tiled_prefill=1 requested=1")
+            check.observe(f"[mg-short-final] pos=3072 rows={rows} cold={1024+rows} need=last_greedy".encode())
+            with self.assertRaisesRegex(ValueError, "unrequested"):
+                check.check(dict(cached=3072, prefill_rows=[rows], prompt_count=3072+rows))
+
     def test_partial_end_matches_both_traces(self):
-        for m in (128, 129, 152, 160, 161, 192, 193, 255, 256, 257, 383, 384):
+        for m in (17, 32, 33, 57, 64, 65, 127, 128, 129, 152, 160, 161, 192, 193, 255, 256, 257, 383, 384):
             row = dict(cached=3072, prefill_rows=[m], prompt_count=3072+m)
             def build(change=0):
                 check = long.ShortTiles(True, True, partial=True)

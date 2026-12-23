@@ -396,8 +396,9 @@ class Geometry:
         if self.nvfp4_tiles:
             # Never retain an interior tile of a partial final call.
             return 512 if rows == 2048 else rows
-        small_end = self.partial_tiles and 513 <= rows < 2048
-        return 128 if self.short_tiles and (rows == 2048 or small_end) else 385
+        if self.short_tiles and self.partial_tiles and 513 <= rows < 2048:
+            return 17  # Smaller M can enter a verification-specific projection.
+        return 128 if self.short_tiles and rows == 2048 else 385
 
     def append_hit(self, previous, current):
         """Find the latest safe boundary without using the generated continuation."""

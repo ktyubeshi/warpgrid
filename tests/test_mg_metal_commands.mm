@@ -38,6 +38,7 @@
 @property (nonatomic, weak) id<MTLComputePipelineState> lastPipeline;
 @property (nonatomic, weak) id<MTLComputePipelineState> watched;
 @property NSUInteger watchedGroupsY;
+@property BOOL watchSingleY;
 @property NSUInteger watchedThreads;
 @property NSUInteger maxThreads;
 @end
@@ -65,6 +66,7 @@
 - (void)setBytes:(const void*)data length:(NSUInteger)len atIndex:(NSUInteger)i {}
 - (void)dispatchThreadgroups:(MTLSize)groups threadsPerThreadgroup:(MTLSize)threads {
     if (self.watched && self.lastPipeline == self.watched) {
+        if (self.watchSingleY) CHECK(groups.height == 1);
         self.watchedGroupsY += groups.height;
         self.watchedThreads = threads.width;
     }
@@ -322,12 +324,19 @@ void check_short_tiled_prefill() {
     for (auto [base,pos,rows,slot,end] : std::vector<std::array<int,5>>{
             {0,1024,152,0,1176},{2049,3072,152,0,3224},{2048,3073,152,0,3225},
             {2048,3072,152,1,3224},{2048,3072,152,0,3223},{2048,3072,152,0,3225},
-            {2048,3072,127,0,3199},{2048,3072,385,0,3457},{2048,2432,128,0,2560},
+            {2048,3072,0,0,3072},{2048,3072,385,0,3457},{2048,2432,128,0,2560},
             {2048,3968,128,0,4096},{2048,3968,129,0,4097},{16384,17408,128,0,17536},
             {2048,INT32_MAX,128,0,INT32_MIN}}) {
         reject([&]{ (void)model.short_final_tiled_prefill_scope(base,pos,rows,slot,end); });
     }
+    for (int n=1; n<=16; ++n)
+        reject([&]{ (void)model.short_final_tiled_prefill_scope(2048,3072,n,0,3072+n); });
     reject([&]{ (void)model.short_tiled_prefill_scope(2048,3072,152,0); });
+
+    // Keep the small-M competitors available at the lower boundary.
+    p->df2_fused_linear_enabled=true;
+    p->verify_v2_min_m=4;
+    bank.p_qkvg_v2_sg16=bank.p_gate_up_v2_sg16=bank.p_linear_v2_sg16=s;
 
     // Count actual y groups for all adaptive QKVG, GEMM and SwiGLU panels.
     // An assistant adds FC and two context projections to the 52*5 calls.
@@ -342,6 +351,7 @@ void check_short_tiled_prefill() {
         p->p_bf16_gemm64_sg8=p->p_bf16_qkvg64_sg8=p->p_bf16_swiglu_ep64_sg8=panel==64?watch:s;
         p->p_bf16_gemm128_sg8=p->p_bf16_qkvg128_sg8=p->p_bf16_swiglu_ep128_sg8=panel==128?watch:s;
         cmd.watchedGroupsY=cmd.watchedThreads=0;
+        cmd.watchSingleY=rows<128;
         {
             auto hold=model.short_final_tiled_prefill_scope(base,pos,rows,0,end);
             reject([&]{ (void)model.short_tiled_prefill_scope(0,1920,128,0); });
@@ -374,10 +384,12 @@ void check_short_tiled_prefill() {
         CHECK(p->qkvg_mpp32_calls+p->qkvg_mpp64_calls==52);
         if (rows<=256) CHECK(p->attn_gqa_splitkv_calls==52);
     };
-    for (int rows:{128,129,152,160,161,192,193,255,256,257,288,289,320,321,383,384}) {
+    for (int rows:{17,32,33,57,64,65,127,128,129,144,152,160,161,192,193,255,256,257,288,289,320,321,383,384}) {
         run_final(2048,1024,rows,false,true);
         run_final(2048,1024,rows,true,true);
     }
+    run_final(2048,512,17,false,false);     // 529-row cold, 17-row panel
+    run_final(14336,1920,127,true,false);   // 2047-row cold, 127-row panel
     run_final(2048,384,129,false,false);    // 513-row cold lower bound
     run_final(14336,1792,255,true,false);   // 2047-row cold upper bound
     set_fault(cmd,Fault::Failed);
