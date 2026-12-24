@@ -7,6 +7,9 @@
     python3 tools/mg_bandwidth_bench.py time --model MODEL --layers three --pairs 10 --out /tmp/down-time
 
 Use --codec d5 for the eight BitSplit variants in place of the Huffman sweep.
+Use --codec d5-bytes for D5-3 and D5-9 through D5-15. In time mode, matched
+reports repack/direct time for the 8-, 16- and 32-value byte-field pairs.
+Ratios above one favor direct consumption. Each process contributes once.
 Each real run includes synth. Time also runs the full real-weight check first.
 One fresh process contributes one measured pair for every variant. Raw JSONL,
 commands, input hashes and bootstrap estimates go to a new private directory outside
@@ -74,6 +77,9 @@ def variants():
 
 SPECS = dict(variants())
 D5 = {"A": SPECS["A"], **{f"D5-{r}": (64, r, False, False) for r in range(1, 9)}}
+D5_BYTES = {"A": SPECS["A"], **{f"D5-{r}": (64, r, False, False) for r in (3, *range(9, 16))}}
+CODECS = {"huffman": SPECS, "d5": D5, "d5-bytes": D5_BYTES}
+ORDER_SPECS = {**SPECS, **D5, **D5_BYTES}
 D5_SYNTH = [k for k in (512, 4096, 6656, 19968) for _ in range(27)] + [512, 512]
 LAYERS = tuple(SPECS)
 
@@ -140,12 +146,19 @@ def check(row, **expected):
         require(k in row and type(row[k]) is type(v) and row[k] == v, f"invalid {k}, expected {v}")
 
 
+def specs_for(d5):
+    # Retain the boolean selector for callers replaying earlier logs.
+    if isinstance(d5, bool):
+        return D5 if d5 else SPECS
+    return CODECS[d5]
+
+
 class Trace:
     """Consume the exact producer protocol, including every warmup and audit."""
 
     def __init__(self, data, d5=False):
-        self.d5 = d5
-        self.specs = D5 if d5 else SPECS
+        self.specs = specs_for(d5)
+        self.d5 = self.specs is not SPECS
         self.stream = collections.deque(data)
         self.device = d = self.take(
             "device", name="Apple M3 Ultra", tg_threads=128, m=1, fc1=True, fc2=True, fc3=True, fc6=True
@@ -312,10 +325,10 @@ def audited(t, inputs, synth):
 def synthetic(data, d5=False):
     t = Trace(data, d5)
     activations = set()
-    cases = D5_SYNTH if d5 else SYNTH
+    cases = D5_SYNTH if t.d5 else SYNTH
     for layer, k in enumerate(cases):
         inp = t.input(layer, 2, k)
-        if d5:
+        if t.d5:
             pat = layer % 27
             if layer >= 108:
                 check(inp, max_b=layer - 98, raw_tiles=0, short=int(layer == 108), wide=int(layer == 109))
@@ -370,9 +383,30 @@ def evidence(data, layers, d5=False):
 
 
 def order(v, pair, phase):
-    _, bits, tg, local = (D5 if v in D5 else SPECS)[v]
+    _, bits, tg, local = ORDER_SPECS[v]
     reverse = (pair + phase + bits + tg + local + ord(v[0])) % 2
     return (v, "A") if reverse else ("A", v)
+
+
+def matched_blocks(t, pairs, pair, count, repeat):
+    """Check all six blocks. Keep four ABBA means per side in units of one dispatch."""
+    for block in range(6):
+        for j in range(3):
+            g = (j + block + pair) % 3
+            direct = 9 + 2 * g
+            first = (pair + g + block) % 2
+            label = f"repack:{block}:{g}"
+            quad = [
+                t.dispatch(f"D5-{direct + z}", label, count, repeat)
+                for z in (first, 1 - first, 1 - first, first)
+            ]
+            if block >= 2:
+                # The outside commands belong to the first arm. Store direct first.
+                means = {
+                    clock: [(quad[k][clock] + quad[3 - k][clock]) / (2 * count * repeat) for k in (first, 1 - first)]
+                    for clock in ("gpu_us", "wall_us")
+                }
+                pairs[f"D5-{direct}"].setdefault("matched", []).append(means)
 
 
 def measurements(data, ref, layers, pair, d5=False):
@@ -403,6 +437,8 @@ def measurements(data, ref, layers, pair, d5=False):
                 require(records[v]["checksum"] == ref["checksums"][str(SPECS[v][0])], "timed checksum differs")
             if prefix == "sample":
                 pairs[v] = {"pair": pair, "first": arms[0], "raw": records["A"], "candidate": records[v]}
+    if t.specs is D5_BYTES:
+        matched_blocks(t, pairs, pair, len(layers), repeat)
     for layer in layers:
         t.take("timed_oracle", layer=layer, rows=6656, sha256=ref["oracle"][layer]["sha256"])
     t.done("time")
@@ -433,10 +469,37 @@ def p95(values):
     return sorted(values)[math.ceil(0.95 * len(values)) - 1]
 
 
+def summarize_matched(pairs):
+    """Bootstrap paired process medians, never the individual blocks or commands."""
+    out = {}
+    for g in range(3):
+        trials = [p[f"D5-{9 + 2 * g}"] for p in pairs]
+        require(
+            trials and all(t["pair"] == i and len(t["matched"]) == 4 for i, t in enumerate(trials)),
+            "duplicate process or missing matched blocks",
+        )
+        group = out[str(8 << g)] = {}
+        for clock in ("gpu_us", "wall_us"):
+            both = [
+                [statistics.median(block[clock][k] for block in t["matched"]) for k in (0, 1)]
+                for t in trials
+            ]
+            direct, repack = zip(*both)
+            ratios = [y / x for x, y in both]
+            group[clock] = dict(
+                direct_us=statistics.median(direct),
+                repack_us=statistics.median(repack),
+                repack_over_direct=ci(ratios)[:3],
+                processes=both,
+                direct_faster=sum(x > 1 for x in ratios),
+            )
+    return out
+
+
 def summarize(pairs, d5=False):
     """Each process contributes exactly one paired sample per variant."""
     n = len(pairs)
-    candidates = tuple(D5)[1:] if d5 else LAYERS[1:]
+    candidates = tuple(specs_for(d5))[1:]
     require(n and all(set(p) == set(candidates) for p in pairs), "missing process or variant")
     shapes = {
         (t[side]["repeat"], t[side]["dispatches"])
@@ -741,7 +804,7 @@ def options(argv):
     modes = parser.add_subparsers(dest="mode", required=True)
     for name in ("synth", "check", "time"):
         p = modes.add_parser(name)
-        p.add_argument("--codec", choices=("huffman", "d5"), default="huffman")
+        p.add_argument("--codec", choices=CODECS, default="huffman")
         p.add_argument("--out", required=True, type=Path, help="new private directory outside the repository")
         if name != "synth":
             p.add_argument("--model", type=Path, required=True, help="local INT4 safetensors directory")
@@ -754,7 +817,7 @@ def options(argv):
     args = parser.parse_args(argv)
     if args.mode == "time" and not 1 <= args.pairs < (1 << 32):
         parser.error("invalid number of pairs")
-    if args.codec == "d5" and getattr(args, "cache", None):
+    if args.codec != "huffman" and getattr(args, "cache", None):
         parser.error("D5 verifies original weights in memory, omit --cache")
     return args
 
@@ -763,11 +826,11 @@ def exercise(args, out, model, cache, hashes):
     layers = SETS[args.layers] if model else []
     count = getattr(args, "pairs", 0)
     validation = getattr(args, "validation", "off")
-    d5 = args.codec == "d5"
+    d5 = args.codec != "huffman"
     lib = "mg_bitsplit_down.metallib" if d5 else "mg_huff_down.metallib"
     command = [TESTS / "mg_huff_down"]
     if d5:
-        command.append("--d5")
+        command.append("--" + args.codec)
     command.extend([ROOT / "src/metal/kernels.metallib", TESTS / lib])
     files = [ROOT / p for p in hashes]
 
@@ -808,7 +871,7 @@ def exercise(args, out, model, cache, hashes):
         promotion_eligible=False,
         scope="Metal M=1 INT4 Down microbenchmark only. No model or HTTP measurements.",
     )
-    result["synth"] = synthetic(run("synth", command + ["synth"]), d5)
+    result["synth"] = synthetic(run("synth", command + ["synth"]), args.codec)
     if model:
         records, frozen = ([], {}) if d5 else prepare(model, cache, layers, run)
 
@@ -817,7 +880,7 @@ def exercise(args, out, model, cache, hashes):
             label = f"time-{pair:03d}" if mode == "time" else "check"
             return run(label, command + [mode, model, "-" if d5 else cache, args.layers, pair])
 
-        ref = evidence(real_run("check", 0), layers, d5)
+        ref = evidence(real_run("check", 0), layers, args.codec)
         if d5:
             records = list(ref["inputs"].values())
         else:
@@ -828,17 +891,19 @@ def exercise(args, out, model, cache, hashes):
         if count:
             samples, restores = [], []
             for i in range(count):
-                pairs, restore = measurements(real_run("time", i), ref, layers, i, d5)
+                pairs, restore = measurements(real_run("time", i), ref, layers, i, args.codec)
                 samples.append(pairs)
                 restores.append(restore)
             result.update(
                 restore_us=restores,
-                variants=summarize(samples, d5),
+                variants=summarize(samples, args.codec),
                 bootstrap_draws=DRAWS,
                 ratio="raw/candidate. Geometric mean and two-sided paired 95% interval.",
                 p95="candidate p95 / raw p95. Nearest rank over process batch averages.",
                 screen="D only on rotating layers. Balanced >=10 pairs. One-sided upper95 D/A <1 for GPU and wall.",
             )
+            if args.codec == "d5-bytes":
+                result["matched"] = summarize_matched(samples)
         require(all(private(path, False) == s for path, s in frozen.items()), "cache changed")
     require(stamp() == stamps and sources() == hashes, "source or binary changed")
     return result
@@ -858,7 +923,7 @@ def main(argv=None):
             out.mkdir(mode=0o700, parents=True)
             try:
                 cache = keep
-                if model and cache is None and args.codec != "d5":
+                if model and cache is None and args.codec == "huffman":
                     cache = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=out, prefix="weights-")))
                 if cache:
                     cache.mkdir(mode=0o700, parents=True, exist_ok=True)

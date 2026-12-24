@@ -166,6 +166,74 @@ the late exchange took 169.6 µs. Both failed the performance screen.
 These results cover one projection in a controlled loop. They do not
 measure full generation, prefill or speculative verification.
 
+### Matched byte-field and repacking test
+
+D5-3 constructs a packed word directly from the tag planes and their
+corrections. Four such words hold 32 codes. It never makes an intermediate
+array of 32 integers. The test below isolates a different question. If
+eight decoded codes already occupy eight bytes, how much time does it
+take to pack them back into one word before the dot products?
+
+```sh
+make -j 4 mg-bandwidth-bench
+./tests/test_mg_bitsplit
+python3 -B -m unittest bench.tests.test_mg_bandwidth_bench
+work=$(mktemp -d)
+python3 -B tools/mg_bandwidth_bench.py synth --codec d5-bytes --out "$work/synth"
+python3 -B tools/mg_bandwidth_bench.py synth --codec d5-bytes --validation api --out "$work/api"
+python3 -B tools/mg_bandwidth_bench.py synth --codec d5-bytes --validation shader --out "$work/shader"
+python3 -B tools/mg_bandwidth_bench.py check --codec d5-bytes --model "$MODEL" --layers all --out "$work/all"
+python3 -B tools/mg_bandwidth_bench.py time --codec d5-bytes --model "$MODEL" --layers three --pairs 10 --out "$work/time"
+```
+
+The raw INT4 control and D5-3 stay in this sweep. D5-9 through D5-15
+use the same compressed images and the same 62,664-byte table. Each
+byte holds one code in the range 0–15. The direct paths position the
+codes in the low bits of half values and compensate with the scale.
+The repack paths form 32-bit words and use the ordinary nibble expansion.
+D5-15 converts four unsigned bytes at a time directly to FP32. The
+dequantizing FMA and the dot products use FP32 in every case.
+D5-13 and D5-14 each hold four `uint2` values, or 32 bytes of codes.
+Only the audit specialization writes reconstructed codes to a
+device buffer.
+
+| Codes decoded before the first dot | Direct | Repack |
+|---:|---|---|
+| 8 | D5-9 | D5-10 |
+| 16 | D5-11 | D5-12 |
+| 32 | D5-13 | D5-14 |
+
+After the raw comparisons each process runs six additional blocks per
+row of the table, alternating ABBA and BAAB. The first two blocks warm
+up both variants. For each side, average its two observations per block
+and take the median of the last four block averages. Each process
+contributes one independent pair. In `report.json`, `matched` gives
+the geometric mean and two-sided 95% bootstrap interval of repack time
+divided by direct time. Above one favors the direct path. The separate
+`variants` section compares each path with raw INT4.
+
+The matched test includes the change in expansion instructions after
+the repack. It cannot attribute the difference to a single instruction
+or determine physical register use, spilling or occupancy.
+
+On the M3 Ultra all 52 Down layers matched the raw codes, FP32
+accumulators and BF16 outputs. The synthetic suite also passed with
+API and Shader Validation enabled separately. Timings below use the
+same three layers and ten processes as the D5 comparison above, with
+validation off. Times are medians in microseconds per dispatch.
+
+| Group | Direct GPU | Repack GPU | Repack / direct GPU (95% CI) | Direct faster |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 230.99 | 253.79 | 1.0985 (1.0981–1.0989) | 10/10 |
+| 16 | 208.13 | 223.22 | 1.0723 (1.0718–1.0726) | 10/10 |
+| 32 | 208.51 | 222.33 | 1.0661 (1.0658–1.0663) | 10/10 |
+
+Skipping the repack saved time when starting from byte fields. In
+the separate raw comparisons, the fastest direct byte route was D5-11
+at 208.50 µs. D5-3 took 173.71 µs and its paired raw control took
+105.30 µs. D5-3 already avoids the byte-to-nibble conversion. The
+test adds no decoder or validation pass to inference.
+
 ## Four-code exception masks (G4)
 
 The G4 test covers Down and fused Gate/Up with SwiGLU. A code keeps its

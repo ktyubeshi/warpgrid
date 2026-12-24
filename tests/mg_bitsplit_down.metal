@@ -17,7 +17,14 @@ enum BsRoute : uint {
     bsHoistBranch    = 5,
     bsDirectCode     = 6,
     bsCentered       = 7,
-    bsHalfBits       = 8
+    bsHalfBits       = 8,
+    bsByte8          = 9,
+    bsRepack8        = 10,
+    bsByte16         = 11,
+    bsRepack16       = 12,
+    bsByte32         = 13,
+    bsRepack32       = 14,
+    bsByteInteger    = 15
 };
 
 inline uint bs_align(uint lo, uint hi, uint shift) {
@@ -239,6 +246,85 @@ inline void bs_take(thread const BsLane& s, float2 so, device const bfloat4* x,
     }
 }
 
+// D5-9..15 share one decoder. Four byte fields hold four codes per word.
+// The largest tag + correction + center fits in a byte before the mask.
+inline uint2 bs_byte_codes(thread const BsLane& s, uint g, bool shortB, constant const uint* lut) {
+    const uint shift = 8u * g, prefix = (1u << shift) - 1u;
+    const uint side = s.side >> popcount(s.maskA & prefix);
+    const uint far = bs_extra(s.extra, 3u * popcount(s.maskB & prefix), shortB);
+    const uint a = (s.maskA >> shift) & 255u, b = (s.maskB >> shift) & 255u;
+    const uint i = bs_index(a & 15u, b & 15u, side, far, lut);
+    const uint j = bs_index(a >> 4u, b >> 4u, side >> popcount(a & 15u),
+                            far >> (3u * popcount(b & 15u)), lut);
+    // The 512-word header and 11^4 corrections occupy 15153 words.
+    constant const uint2* plane = reinterpret_cast<constant const uint2*>(lut + 15154u);
+    const uint2 tag = plane[(s.lo >> shift) & 255u] + 2u * plane[(s.mid >> shift) & 255u]
+                    + 4u * plane[(s.hi >> shift) & 255u];
+    const uint2 patch = uint2(lut[512u + i], lut[512u + j]);
+    const uint2 adjust = ((patch >> 2u) & (tag << 1u)) & 0x02020202u;
+    const uint center = ((s.center + 14u) & 15u) * 0x01010101u;
+    return (tag + patch + adjust + center) & 0x0f0f0f0fu;
+}
+
+inline float4 bs_byte_weights(uint q, float step, float bias) {
+    if (bsRoute == bsByteInteger)
+        return fma(float4(as_type<uchar4>(q)), float4(step), float4(bias));
+    const float2 ac = float2(as_type<half2>(q & 0x000f000fu));
+    const float2 bd = float2(as_type<half2>((q >> 8u) & 0x000f000fu));
+    return fma(float4(ac.x, bd.x, ac.y, bd.y), float4(step * 16777216.0f), float4(bias));
+}
+
+inline uint bs_nibbles(uint q) {
+    return (q & 15u) | ((q >> 4u) & 240u) | ((q >> 8u) & 0xf00u) | ((q >> 12u) & 0xf000u);
+}
+
+// Function constants eliminate the unused paths, including trace writes.
+// Match bs_consume's two FP32 dot products and its 16-code reduction.
+inline void bs_consume_bytes(uint2 q, float2 so, device const bfloat4* x, uint g, device uint* trace,
+                             thread float& partial, thread float& sum) {
+    const bool repack = bsRoute == bsRepack8 || bsRoute == bsRepack16 || bsRoute == bsRepack32;
+    if (repack || bsAudit) {
+        const uint word = bs_nibbles(q.x) | (bs_nibbles(q.y) << 16u);
+        if (bsAudit) trace[g] = word;
+        if (repack) {
+            bs_consume(word, so, x, g, partial, sum);
+            return;
+        }
+    }
+    const float bias = so.y * so.x;
+    const float first = dot(bs_byte_weights(q.x, so.x, bias), float4(x[0]));
+    const float second = dot(bs_byte_weights(q.y, so.x, bias), float4(x[1]));
+    if (g & 1u) sum += (partial + first) + second;
+    else partial = first + second;
+}
+
+// Decode 1, 2 or 4 eight-code groups before the first multiply.
+template<bool ShortB, uint Groups>
+inline void bs_byte_block(thread const BsLane& s, float2 so, device const bfloat4* x,
+                          constant const uint* lut, device uint* trace, thread float& sum) {
+    float partial = 0;
+    #pragma unroll
+    for (uint g = 0; g < 4; g += Groups) {
+        uint2 codes[Groups];
+        #pragma unroll
+        for (uint i = 0; i < Groups; ++i) codes[i] = bs_byte_codes(s, g + i, ShortB, lut);
+        #pragma unroll
+        for (uint i = 0; i < Groups; ++i)
+            bs_consume_bytes(codes[i], so, x + 2u * (g + i), g + i, trace, partial, sum);
+    }
+}
+
+template<bool ShortB>
+inline void bs_byte_row(thread const BsLane& s, float2 so, device const bfloat4* x,
+                        constant const uint* lut, device uint* trace, thread float& sum) {
+    if (bsRoute == bsByte32 || bsRoute == bsRepack32)
+        bs_byte_block<ShortB, 4>(s, so, x, lut, trace, sum);
+    else if (bsRoute == bsByte16 || bsRoute == bsRepack16)
+        bs_byte_block<ShortB, 2>(s, so, x, lut, trace, sum);
+    else
+        bs_byte_block<ShortB, 1>(s, so, x, lut, trace, sum);
+}
+
 inline void bs_row(device const uint2* index, uint tile, uint lane, device const half2* so,
                    device const bfloat4* x, uint row, uint k, uint block, constant const uint* lut,
                    device uint4* trace, thread float& sum) {
@@ -260,6 +346,9 @@ inline void bs_row(device const uint2* index, uint tile, uint lane, device const
         }
     } else if (s.raw) {
         bs_take<true, true>(s, scale, x, lut, out, sum);
+    } else if (bsRoute >= bsByte8) {
+        if (s.shortB) bs_byte_row<true>(s, scale, x, lut, out, sum);
+        else bs_byte_row<false>(s, scale, x, lut, out, sum);
     } else if (s.shortB) {
         bs_take<true, false>(s, scale, x, lut, out, sum);
     } else {
@@ -285,7 +374,7 @@ kernel void mg_bitsplit_down(
     uint sg [[simdgroup_index_in_threadgroup]]) {
     (void)total;
     const uint pair = tgid * 4u + sg, row0 = pair * 2u, row1 = row0 + 1u;
-    if (row1 >= p.N || bsRoute < bsExchangeVector || bsRoute > bsHalfBits) return;
+    if (row1 >= p.N || bsRoute < bsExchangeVector || bsRoute > bsByteInteger) return;
     const uint tiles = p.K / 512u;
     device const bfloat4* x4 = reinterpret_cast<device const bfloat4*>(x);
     float sum0 = 0, sum1 = 0;

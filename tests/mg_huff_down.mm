@@ -38,10 +38,13 @@ struct Variant {
     }
 };
 
-std::vector<Variant> variants(bool d5) {
+std::vector<Variant> variants(bool d5, bool bytes) {
     if (d5) {
         std::vector<Variant> v{{'A'}};
-        for (unsigned r = 1; r <= 8; ++r) v.push_back({'D',64,10,false,false,r});
+        // Keep D5-3 as the common packed-word control in both sweeps.
+        if (bytes) v.push_back({'D',64,10,false,false,3});
+        for (unsigned r = bytes ? 9 : 1; r <= (bytes ? 15u : 8u); ++r)
+            v.push_back({'D',64,10,false,false,r});
         return v;
     }
     std::vector<Variant> v{{'A'}, {'B'}, {'B',64,10,true}};
@@ -66,8 +69,9 @@ struct Device {
     Library raw, lab;
     std::map<std::string, Pipeline> pipelines;
     std::map<unsigned, Buffer> tables;
-    bool d5;
-    Device(const char* app, const char* test, bool bitsplit) : d5(bitsplit) {
+    bool d5, byte_fields;
+    Device(const char* app, const char* test, bool bitsplit, bool bytes)
+        : d5(bitsplit), byte_fields(bytes) {
         gpu = MTLCreateSystemDefaultDevice();
         check(gpu && [gpu.name isEqualToString:@"Apple M3 Ultra"], "unsupported GPU, use production raw");
         queue = [gpu newCommandQueue];
@@ -76,7 +80,7 @@ struct Device {
         lab = load(test);
         if (d5) {
             tables[0] = copy(mg_bitsplit::packed_lut());
-            tables[1] = copy(mg_bitsplit::direct_lut());
+            tables[1] = copy(byte_fields ? mg_bitsplit::byte_lut() : mg_bitsplit::direct_lut());
         } else for (unsigned bits : {7u,8u,10u}) {
             auto data = mg_huff::lut(bits);
             tables[bits] = copy(data);
@@ -446,7 +450,7 @@ void synthetic(Device& dev) {
             for (auto& a : in.so) a = (0xc800u << 16) | (0x3100u + (gen() & 511u));
             Layers inputs;
             inputs.emplace_back(dev,in,count,"",1760u+count,true);
-            for (const auto& v : variants(dev.d5)) {
+            for (const auto& v : variants(dev.d5, dev.byte_fields)) {
                 if (v.kind != 'C') run(dev,inputs,v,1,"synth");
                 run(dev,inputs,v,1,"synth",true);
                 if (v.kind == 'C') run(dev,inputs,v,1,"checksum");
@@ -466,7 +470,7 @@ void synthetic(Device& dev) {
         for (auto& a : in.so) a = (0xc800u << 16) | 0x3141u;
         Layers inputs;
         inputs.emplace_back(dev,in,count,"",1760u+count,true);
-        for (const auto& v : variants(true)) {
+        for (const auto& v : variants(true, dev.byte_fields)) {
             run(dev,inputs,v,1,"synth");
             run(dev,inputs,v,1,"synth",true);
         }
@@ -488,7 +492,7 @@ void real(Device& dev, char** args, bool audit) {
         inputs.emplace_back(dev,Input::load(model,i),i,args[1],1760u+i,audit);
     }
     std::cout << "{\"type\":\"load\",\"layers\":" << inputs.size() << ",\"restore_us\":" << us(start) << "}\n";
-    auto list = variants(dev.d5);
+    auto list = variants(dev.d5, dev.byte_fields);
     if (audit) {
         for (const auto& v : list) {
             if (v.kind != 'C') run(dev,inputs,v,1,"check");
@@ -517,6 +521,21 @@ void real(Device& dev, char** args, bool audit) {
             for (auto z : {parity,1u-parity}) run(dev,inputs,z ? v : base,repeat,id);
         }
     }
+    if (dev.byte_fields) {
+        // Same byte fields, same table. Only the path from codes to the
+        // dot products changes. Rotate the three group sizes across blocks.
+        for (unsigned block = 0; block < 6; ++block) {
+            for (unsigned j = 0; j < 3; ++j) {
+                const unsigned g = (uint64_t(j) + block + pair) % 3;
+                const unsigned first = (pair + g + block) & 1;
+                const auto id = "repack:" + std::to_string(block) + ":" + std::to_string(g);
+                for (auto z : {first, 1u - first, 1u - first, first}) {
+                    Variant v{'D',64,10,false,false,9 + 2*g + z};
+                    run(dev, inputs, v, repeat, id);
+                }
+            }
+        }
+    }
     // Bind this process's BF16 reference to the independent audit after timing.
     for (const auto& d : inputs)
         std::cout << "{\"type\":\"timed_oracle\",\"layer\":" << d.layer << ",\"rows\":" << d.expected.size()
@@ -528,12 +547,13 @@ int main(int argc,char** argv) {
     try {
         @autoreleasepool {
             std::cout << std::setprecision(12) << std::unitbuf;
-            bool d5 = argc > 1 && std::string(argv[1]) == "--d5";
+            const bool bytes = argc > 1 && std::string(argv[1]) == "--d5-bytes";
+            const bool d5 = bytes || (argc > 1 && std::string(argv[1]) == "--d5");
             if (d5) { ++argv; --argc; }
             check(argc == 4 || argc == 8,
-                  "usage: mg_huff_down [--d5] APP.metallib LAB.metallib synth | check|time MODEL CACHE 25|three|all PAIR");
+                  "usage: mg_huff_down [--d5|--d5-bytes] APP.metallib LAB.metallib synth | check|time MODEL CACHE 25|three|all PAIR");
             const std::string mode = argv[3];
-            Device dev(argv[1],argv[2],d5);
+            Device dev(argv[1],argv[2],d5,bytes);
             if (mode == "synth" && argc == 4) synthetic(dev);
             else if ((mode == "check" || mode == "time") && argc == 8) real(dev,argv+4,mode=="check");
             else throw std::runtime_error("invalid mode or arguments");

@@ -65,9 +65,15 @@ def inputs(layer, n, k, d5=False):
     return row
 
 
+def fixture_variants(d5):
+    if d5 == "d5-bytes":
+        return ("A", "D5-3", "D5-9", "D5-10", "D5-11", "D5-12", "D5-13", "D5-14", "D5-15")
+    return tuple(b.D5) if d5 else b.LAYERS
+
+
 def pipeline(v, audit=False):
     d5 = v.startswith("D5-")
-    unit, bits, tg, local = (b.D5 if d5 else b.SPECS)[v]
+    unit, bits, tg, local = (64, int(v[3:]), False, False) if d5 else b.SPECS[v]
     kernel = {
         "A": "mg_huff_raw_fp32" if audit else "mg_nvfp4_gemv_t1",
         "B": "mg_huff_t1",
@@ -125,7 +131,7 @@ def image(v, row):
 
 
 def audit(data, rows, mode, first=True, constant=False, d5=False):
-    for v in (b.D5 if d5 else b.LAYERS):
+    for v in fixture_variants(d5):
         if not v.startswith("C"):
             if first:
                 data.append(pipeline(v))
@@ -151,7 +157,7 @@ def synth(d5=False):
 
 
 def real(layers, pair=None, d5=False):
-    variants = tuple(b.D5) if d5 else b.LAYERS
+    variants = fixture_variants(d5)
     rows = [inputs(i, 6656, 19968, d5) for i in layers]
     n = len(rows)
     d = [device(), *rows, dict(type="load", layers=n, restore_us=1000)]
@@ -171,6 +177,18 @@ def real(layers, pair=None, d5=False):
         for v in reversed(variants[1:]):
             for arm in b.order(v, pair, phase):
                 d.append(run(arm, step + ":" + v, n, repeat))
+    if d5 == "d5-bytes":
+        # Deliberately skew blocks and positions to distinguish medians from means.
+        for block, delay in enumerate((999, 998, 0, 2, 10, 100)):
+            for slot in range(3):
+                g = (pair + block + slot) % 3
+                arms = ((9, 10), (11, 12), (13, 14))[g]
+                if (pair + block + g) % 2:
+                    arms = arms[::-1]
+                for j, route in enumerate(arms + arms[::-1]):
+                    r = run(f"D5-{route}", f"repack:{block}:{g}", n, repeat)
+                    us = 10 * route + 10 * pair + delay + 2 * j + (20 if route == 11 else 0)
+                    d.append(dict(r, gpu_us=n * repeat * us, wall_us=n * repeat * (us + 23)))
     d.extend(dict(type="timed_oracle", layer=i, rows=6656, sha256=digest(f"bf16-{i}")) for i in layers)
     return d + [dict(type="done", mode="time")]
 
@@ -231,8 +249,61 @@ class BitsplitTest(unittest.TestCase):
             b.evidence(audit_log, layers)
 
     def test_no_d5_cache(self):
-        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            b.options(["check", "--codec", "d5", "--model", "model", "--cache", "cache", "--out", "out"])
+        for codec in ("d5", "d5-bytes"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                b.options(["check", "--codec", codec, "--model", "model", "--cache", "cache", "--out", "out"])
+
+    def test_byte_protocol(self):
+        codec = "d5-bytes"
+        layers = b.SETS["three"]
+        ref = b.evidence(real(layers, d5=codec), layers, codec)
+        self.assertEqual(tuple(ref["pipelines"]), fixture_variants(codec))
+        for v in fixture_variants(codec)[1:]:
+            self.assertEqual(b.order(v, 0, 2)[0], v if int(v[3:]) % 2 else "A")
+        with self.assertRaises(ValueError):
+            b.synthetic(synth(True), codec)
+        with self.assertRaises(ValueError):
+            b.evidence(changed(real(layers, d5=codec), "pipeline", "D5-15-audit", route=8), layers, codec)
+        d = real(layers, 0, codec)
+        pos = next(i for i, r in enumerate(d) if r.get("pair") == "repack:0:0")
+        for bad in (
+            changed(d, "pipeline", "D5-13", route=12),
+            d[:pos] + d[pos + 72:],
+            d[:pos] + d[pos + 4:pos + 8] + d[pos:pos + 4] + d[pos + 8:],
+            d[:pos] + [d[pos]] + d[pos:],
+            d[:pos] + [d[pos + 1], d[pos]] + d[pos + 2:],
+            changed(d, "timed_oracle", sha256=digest("wrong")),
+        ):
+            with self.assertRaises(ValueError):
+                b.measurements(bad, ref, layers, 0, codec)
+        for i in (pos, pos + 71):
+            for mut in (
+                dict(pair="repack:0:1"), dict(waits=2), dict(repeat=1), dict(dispatches=6),
+                dict(bit_exact=False), dict(gpu_us=0), dict(wall_us=float("inf")),
+            ):
+                with self.assertRaises(ValueError):
+                    b.measurements(d[:i] + [dict(d[i], **mut)] + d[i + 1:], ref, layers, 0, codec)
+
+    @mock.patch.object(b, "DRAWS", 25)
+    def test_byte_matched(self):
+        codec = "d5-bytes"
+        for layers in b.SETS.values():
+            ref = b.evidence(real(layers, d5=codec), layers, codec)
+            trials = [b.measurements(real(layers, i, codec), ref, layers, i, codec)[0] for i in range(3)]
+            groups = b.summarize_matched(trials)
+            self.assertEqual(list(groups), ["8", "16", "32"])
+            for size, a, c in (("8", 99, 109), ("16", 139, 129), ("32", 139, 149)):
+                for key, offset in (("gpu_us", 0), ("wall_us", 23)):
+                    row = groups[size][key]
+                    expected = [[a + offset + i, c + offset + i] for i in (0, 10, 20)]
+                    self.assertEqual(row["processes"], expected)
+                    self.assertEqual([row["direct_us"], row["repack_us"]], expected[1])
+                    self.assertEqual(row["direct_faster"], 3 if a < c else 0)
+                    self.assertEqual(row["repack_over_direct"], b.ci([y / x for x, y in expected])[:3])
+            single = b.summarize_matched(trials[:1])["8"]["gpu_us"]
+            self.assertEqual(single["repack_over_direct"][1:], [None, None])
+            with self.assertRaises(ValueError):
+                b.summarize_matched(trials + trials[:1])
 
 
 class TraceTest(unittest.TestCase):
@@ -471,6 +542,38 @@ class DriverTest(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 b.validate_stderr(text, mode)
+
+    @mock.patch.object(b, "exclusive", contextlib.nullcontext)
+    @mock.patch.object(b, "sources", return_value={})
+    @mock.patch.object(b, "DRAWS", 20)
+    def test_d5_cli(self, _sources):
+        for codec in ("d5", "d5-bytes"):
+            labels = []
+
+            def fake_launch(out, label, cmd, validation, gpu):
+                labels.append(label)
+                self.assertEqual(cmd[:2], [b.TESTS / "mg_huff_down", "--" + codec])
+                self.assertEqual(
+                    cmd[2:4], [b.ROOT / "src/metal/kernels.metallib", b.TESTS / "mg_bitsplit_down.metallib"]
+                )
+                (out / "processes.jsonl").touch()
+                if label == "synth":
+                    return synth(codec)
+                self.assertEqual(cmd[-3], "-")
+                return real([25], None if label == "check" else cmd[-1], codec)
+
+            out = self.dir / codec
+            with (
+                mock.patch.object(b, "ROOT", self.src),
+                mock.patch.object(b, "launch", fake_launch),
+                mock.patch.object(b, "prepare", side_effect=AssertionError("unexpected cache")),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                b.main(["time", "--codec", codec, "--model", str(self.model), "--pairs", "2", "--out", str(out)])
+            self.assertEqual(labels, ["synth", "check", "time-000", "time-001"])
+            report = json.loads((out / "report.json").read_text())
+            self.assertEqual(set(report["variants"]), set(fixture_variants(codec)[1:]))
+            self.assertEqual("matched" in report, codec == "d5-bytes")
 
     @mock.patch.object(b, "exclusive", contextlib.nullcontext)
     @mock.patch.object(b, "sources", return_value={})

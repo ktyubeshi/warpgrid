@@ -166,6 +166,52 @@ void lookup_tables() {
     check(!matches_table(packed, false), "truncated table");
 }
 
+// Reconstruct every possible quartet for every center. Generate tag and
+// side bits from q independently of the packer's transposed layout.
+void byte_codes() {
+    const auto t = byte_lut();
+    check(t.size() == 15666, "byte lookup length");
+    for (unsigned b = 0; b < 256; ++b) {
+        uint32_t plane = 0;
+        for (unsigned i = 0; i < 4; ++i) plane |= ((b >> i) & 1u) << (8 * i);
+        check(t[15154 + 2 * b] == plane, "low byte plane");
+        check(t[15154 + 2 * b + 1] == t[15154 + 2 * (b >> 4)], "high byte plane");
+    }
+    for (uint32_t c = 0; c < 16; ++c) {
+        for (uint32_t word = 0; word < 65536; ++word) {
+            uint32_t p[3]{}, a = 0, b = 0, side = 0, far = 0, na = 0, nb = 0, expected = 0;
+            for (unsigned i = 0; i < 4; ++i) {
+                const auto q = (word >> (4 * i)) & 15;
+                const int delta = int((q + 8 - c) & 15) - 8;
+                const unsigned rank = delta >= 0 ? 2 * delta : -2 * delta - 1;
+                const unsigned tag = rank < 5 ? rank : rank < 9 ? 5 + (rank - 5) / 2 : 7;
+                for (unsigned j = 0; j < 3; ++j) p[j] |= ((tag >> j) & 1) << i;
+                if (tag == 5 || tag == 6) {
+                    a |= 1u << i;
+                    side |= uint32_t(delta > 0) << na++;
+                } else if (tag == 7) {
+                    b |= 1u << i;
+                    far |= (rank - 9) << nb;
+                    nb += 3;
+                }
+                expected |= q << (8 * i);
+            }
+            const auto meta = t[256 + a + 16 * b];
+            check(side <= ((meta >> 16) & 15) && far <= (meta >> 20), "byte patch masks");
+            const auto pos = (meta & 65535) + (side | (far << na));
+            check(pos < 14641, "byte patch index");
+            const auto lo = p[0] ^ (p[1] & ~p[2]), mid = ((p[1] & p[2]) | ~(p[0] | p[2])) & 15;
+            const auto tag = t[15154 + 2 * lo] + 2 * t[15154 + 2 * mid] + 4 * t[15154 + 2 * p[2]];
+            const auto patch = t[512 + pos];
+            const auto adjust = ((patch >> 2) & (tag << 1)) & 0x02020202u;
+            const auto q = (tag + patch + adjust + ((c + 14) & 15) * 0x01010101u) & 0x0f0f0f0fu;
+            check(q == expected, "byte fields");
+            check(((q & 15) | ((q >> 4) & 240) | ((q >> 8) & 0xf00) | ((q >> 12) & 0xf000)) == word,
+                  "byte repack");
+        }
+    }
+}
+
 void shapes() {
     Bytes x(512);
     reject([&] { encode(nullptr, 512, 2, 512); });
@@ -190,6 +236,7 @@ int main() {
         boundary();
         mixed();
         lookup_tables();
+        byte_codes();
         shapes();
         std::cout << "PASS INT4 Down bit-split codec\n";
     } catch (const std::exception& e) {

@@ -65,4 +65,26 @@ inline std::vector<std::uint32_t> make_bitsplit_lut(bool direct) {
 inline std::vector<std::uint32_t> packed_lut() { return detail::make_bitsplit_lut(false); }
 inline std::vector<std::uint32_t> direct_lut() { return detail::make_bitsplit_lut(true); }
 
+// D5-9..15 keep the packed table's masks and corrections, widening each
+// nibble to one byte. The final uint2 lookup expands an entire bit plane.
+inline std::vector<std::uint32_t> byte_lut() {
+    using std::uint32_t;
+    constexpr unsigned records = 11 * 11 * 11 * 11;
+    constexpr unsigned planes = 512 + records + 1; // one pad word to align uint2
+    static_assert((planes + 512) * sizeof(uint32_t) <= 65536);
+    const auto packed = packed_lut();
+    std::vector<uint32_t> table(planes + 512);
+    auto widen = [](uint32_t x) {
+        return (x & 15u) | ((x & 0xf0u) << 4) | ((x & 0xf00u) << 8) | ((x & 0xf000u) << 12);
+    };
+    for (unsigned i = 0; i < 256; ++i) {
+        table[256 + i] = packed[256 + i];
+        table[planes + 2 * i] = widen(packed[i]);
+        table[planes + 2 * i + 1] = widen(packed[i >> 4]);
+    }
+    for (unsigned i = 0; i < records; ++i)
+        table[512 + i] = widen(packed[512 + i / 2] >> (16 * (i % 2)));
+    return table;
+}
+
 } // namespace mg_bitsplit
