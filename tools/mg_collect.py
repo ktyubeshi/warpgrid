@@ -145,7 +145,7 @@ class Batch(Probe):
         ).to(BF)
         return logits, ctx
 
-    def block(self, ctx, anchor, left):
+    def block(self, ctx, anchor, left, gains=None):
         b, t, _ = ctx.shape
         ids = anchor[:, None].expand(-1, 16).clone()
         ids[:, 1:] = 201818
@@ -192,7 +192,10 @@ class Batch(Probe):
                 z = self.linear(attend(q, k, v, mask), a + "o_proj")
             else:
                 z = self.mlp(z, p)
-            x = (x.float() + conv(z, 2).float()).to(BF)
+            residual = conv(z, 2).float()
+            if gains is not None:
+                residual = residual * gains[..., j, None, None]
+            x = (x.float() + residual).to(BF)
         return rms(x[:, 1:], self.weight("norm")).to(BF)
 
 
