@@ -58,6 +58,7 @@ tests/test_mg_id_range
 tests/test_mg_metal_commands
 tests/test_mg_tree_plan
 tests/test_mg_df2_shape
+tests/test_mg_df2_gains
 tests/test_mg_tree_metal
 tests/test_mg_tree_walk
 tests/test_mg_absolute_gqa

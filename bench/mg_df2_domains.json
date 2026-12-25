@@ -1,0 +1,18 @@
+{
+  "ja": {
+    "train": ["夕焼けが赤くなる理由を小学生向けに300字で説明して。","図書館の利用案内を新入生向けに書いて。","春の京都を舞台に短編小説の冒頭を書いて。","リモート会議の議事録を読みやすくする方法を5つ教えて。"],
+    "test": ["地震に備えて家庭で準備すべきことを具体的に教えて。","鉄道の旅の魅力を伝えるエッセイを書いて。","地域の清掃活動に参加を呼びかける手紙を書いて。","パン生地が膨らむしくみを中学生向けに説明して。"]
+  },
+  "python": {
+    "train": ["Write Python code for merge sort with tests.","Implement an LRU cache in Python without functools.","Write a Python CSV to dictionary converter with type hints.","Implement binary search in Python with unit tests."],
+    "test": ["Write a Python generator for breadth first traversal with examples.","Implement a Python context manager for timing and test it.","Write a Python function merging overlapping intervals with tests.","Implement a Python class for rational numbers with addition and multiplication."]
+  },
+  "math": {
+    "train": ["Prove that sqrt(3) is irrational step by step.","Derive the sum of squares formula using induction.","Explain how to integrate x sin(x) with all steps.","Find all integer solutions to 5x+7y=101 and explain."],
+    "test": ["Derive the quadratic formula by completing the square.","Prove there are infinitely many primes in detail.","Derive the variance of a binomial random variable.","Explain how to compute the eigenvalues of [[4,2],[1,3]] step by step."]
+  },
+  "json": {
+    "train": ["Return only JSON for 12 books with title, year and author.","Output only a JSON array of 15 sensor readings with id, time and value.","Generate only JSON for 10 employees with nested addresses.","Return only JSON listing 10 orders with item arrays."],
+    "test": ["Output only JSON for 12 flights with origin, destination and price.","Generate only a JSON array of 15 events with dates and venues.","Return only JSON for 10 recipes with ingredients and minutes.","Output only JSON with 12 planets from fictional systems and their moons."]
+  }
+}
