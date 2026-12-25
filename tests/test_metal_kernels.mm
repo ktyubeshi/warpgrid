@@ -12268,7 +12268,7 @@ int main(int argc, char** argv) {
                 auto bw = g_ctx.buf(hw.size() * 2u, hw.data());
                 auto bo = g_ctx.buf(hx.size() * 2u);
                 auto bc = g_ctx.buf(hx.size() * 2u);
-                struct MgDf2RmsParams { uint32_t T; uint32_t D; float eps; } rp{T, D, 1e-5f};
+                struct MgDf2RmsParams { uint32_t T; uint32_t D; float eps, gain; } rp{T, D, 1e-5f, 1.f};
                 struct MgCopyParams { uint32_t n; } cp{T * D};
                 id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
                 id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -20912,8 +20912,8 @@ int main(int argc, char** argv) {
                 struct RedConv0P { uint32_t B, D, group_size, nG, num_splits, split_stride; };
                 struct ConvP { uint32_t T, D, group_size, half_idx; };
                 struct RmsP { uint32_t T, D; float eps; };
-                struct ElemP { uint32_t n; };
-                struct ConvAddRmsP { uint32_t T, D, group_size; float eps; uint32_t norm_row_offset, sum_rounded_bf16; };
+                struct ElemP { uint32_t n; float gain; };
+                struct ConvAddRmsP { uint32_t T, D, group_size; float eps; uint32_t norm_row_offset, sum_rounded_bf16; float gain; };
 
                 std::mt19937 rng(20001u);
                 std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
@@ -21063,10 +21063,10 @@ int main(int argc, char** argv) {
                     for (auto& x : ln) x = f32_to_bf16(0.9f + 0.2f * dist(rng));
                     id<MTLComputePipelineState> p_conv = g_ctx.pso("dflash2_grouped_dyn_conv_kernel");
                     id<MTLComputePipelineState> p_add_rms = g_ctx.pso("mg_df2_add_rmsnorm");
-                    id<MTLComputePipelineState> p_add_in = g_ctx.pso("qwen4_bf16_add_inplace_kernel");
+                    id<MTLComputePipelineState> p_add_in = g_ctx.pso("mg_df2_add_inplace");
                     id<MTLComputePipelineState> p_rms = g_ctx.pso("rmsnorm_kernel");
                     id<MTLComputePipelineState> p_f = g_ctx.pso("mg_df2_conv1_add_rmsnorm");
-                    for (int mode = 0; mode < 3; ++mode) {
+                    for (float gain : {1.f, 0.9375f, 1.0625f}) for (int mode = 0; mode < 3; ++mode) {
                         const uint32_t row_off = (mode == 2) ? 1u : 0u;
                         const uint32_t rounded = (mode == 0) ? 0u : 1u;
                         const uint32_t n_out = B - row_off;
@@ -21081,7 +21081,7 @@ int main(int argc, char** argv) {
                         id<MTLBuffer> bo_r = g_ctx.buf((size_t)n_out * D * 2u, nullptr);
                         id<MTLCommandBuffer> cb = [g_ctx.q commandBuffer];
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-                        ConvAddRmsP cp{B, D, gs, 1e-5f, row_off, rounded};
+                        ConvAddRmsP cp{B, D, gs, 1e-5f, row_off, rounded, gain};
                         [enc setComputePipelineState:p_f];
                         [enc setBuffer:bp offset:0 atIndex:0]; [enc setBuffer:bb1 offset:0 atIndex:1];
                         [enc setBuffer:bd offset:0 atIndex:2]; [enc setBuffer:br_f offset:0 atIndex:3];
@@ -21095,14 +21095,14 @@ int main(int argc, char** argv) {
                         [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
                         [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         if (mode == 0) {
-                            RmsP rp{B, D, 1e-5f};
+                            struct { uint32_t T, D; float eps, scale; } rp{B, D, 1e-5f, gain};
                             [enc setComputePipelineState:p_add_rms];
                             [enc setBuffer:bxc offset:0 atIndex:0]; [enc setBuffer:br_r offset:0 atIndex:1];
                             [enc setBuffer:bln offset:0 atIndex:2]; [enc setBuffer:bo_r offset:0 atIndex:3];
                             [enc setBytes:&rp length:sizeof(rp) atIndex:4];
                             [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         } else {
-                            ElemP ep{B * D};
+                            ElemP ep{B * D, gain};
                             [enc setComputePipelineState:p_add_in];
                             [enc setBuffer:br_r offset:0 atIndex:0]; [enc setBuffer:bxc offset:0 atIndex:1];
                             [enc setBytes:&ep length:sizeof(ep) atIndex:2];
@@ -21121,6 +21121,11 @@ int main(int argc, char** argv) {
                         std::memcpy(rr.data(), br_r.contents, rr.size() * 2u);
                         std::memcpy(of.data(), bo_f.contents, of.size() * 2u);
                         std::memcpy(or_.data(), bo_r.contents, or_.size() * 2u);
+                        const auto* conv = static_cast<const uint16_t*>(bxc.contents);
+                        for (size_t j = 0; j < rf.size(); ++j) {
+                            const float v = bf16_to_f32(res0[j]) + gain * bf16_to_f32(conv[j]);
+                            EXPECT_TRUE(rf[j] == f32_to_bf16(v));
+                        }
                         EXPECT_TRUE(rf == rr);
                         EXPECT_TRUE(rel_l2(of, or_) < 1e-3);
                     }

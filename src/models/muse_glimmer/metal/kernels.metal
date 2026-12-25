@@ -1579,10 +1579,24 @@ kernel void mg_copy_bf16(
     }
 }
 
+struct MgDf2AddParams { uint n; float gain; };
+
+kernel void mg_df2_add_inplace(
+    device bfloat* dst        [[buffer(0)]],
+    device const bfloat* src  [[buffer(1)]],
+    constant MgDf2AddParams& p [[buffer(2)]],
+    uint gid                  [[thread_position_in_grid]])
+{
+    if (gid < p.n)
+        dst[gid] = bfloat(float(dst[gid]) + p.gain * float(src[gid]));
+}
+
 struct MgDf2RmsParams {
+    // Gain scales the BF16 convolution result, never the residual.
     uint T;
     uint D;
     float eps;
+    float gain;
 };
 
 kernel void mg_df2_add_rmsnorm(
@@ -1606,7 +1620,7 @@ kernel void mg_df2_add_rmsnorm(
     uint n4 = p.D >> 2u;
     float ss = 0.0f;
     for (uint i = tid; i < n4; i += tpg) {
-        float4 v = float4(r4[i]) + float4(x4[i]);
+        float4 v = float4(r4[i]) + p.gain * float4(x4[i]);
         r4[i] = bfloat4(v);
         ss += dot(v, v);
     }
@@ -2954,6 +2968,7 @@ struct MgDf2ConvAddRmsParams {
     float eps;
     uint norm_row_offset;
     uint sum_rounded_bf16;
+    float gain;
 };
 
 kernel void mg_df2_k_rope_store_ring_kv(
@@ -3231,7 +3246,7 @@ kernel void mg_df2_conv1_add_rmsnorm(
         float x0 = float(proj_out[row_off + ulong(d)]);
         float x1 = (t > 0u) ? float(proj_out[row_off - ulong(p.D) + ulong(d)]) : 0.0f;
         bfloat c_bf = bfloat(fma(w0, x0, w1 * x1));
-        float v = float(res[row_off + ulong(d)]) + float(c_bf);
+        float v = float(res[row_off + ulong(d)]) + p.gain * float(c_bf);
         bfloat v_bf = bfloat(v);
         res[row_off + ulong(d)] = v_bf;
         float sv = (p.sum_rounded_bf16 != 0u) ? float(v_bf) : v;

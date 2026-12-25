@@ -3,6 +3,7 @@
 #include <dispatch/dispatch.h>
 #include "models/muse_glimmer/metal/model.hpp"
 #include "models/muse_glimmer/df2_shape.hpp"
+#include "models/muse_glimmer/df2_gains.hpp"
 #include "models/muse_glimmer/eight_row.hpp"
 #include "models/muse_glimmer/tiled_reuse.hpp"
 #include "models/muse_glimmer/weight_pack.hpp"
@@ -71,6 +72,8 @@ struct GemvParams { uint32_t M; uint32_t N; uint32_t K; uint32_t out_fp32; };
 struct Q4ElemParams { uint32_t n; };
 struct Q4Df2ConcatParams { uint32_t T; uint32_t D; uint32_t stack_stride; uint32_t n_taps; };
 struct Q4Df2RingKvParams { uint32_t T; uint32_t start_pos; uint32_t cap; uint32_t kv_dim; };
+struct MgDf2AddParams { uint32_t n; float gain; };
+struct MgDf2AddRmsParams { uint32_t T, D; float eps, gain; };
 struct Df2RmsParams { uint32_t T; uint32_t D; float eps; };
 struct Df2QkRopeParams { uint32_t start_pos; uint32_t T; uint32_t n_heads; uint32_t head_dim; float rope_theta; float eps; };
 struct Df2ConvParams { uint32_t T; uint32_t D; uint32_t group_size; uint32_t half_idx; };
@@ -105,7 +108,10 @@ struct MgDf2ConvAddRmsParams {
     float eps;
     uint32_t norm_row_offset;
     uint32_t sum_rounded_bf16;
+    float gain;
 };
+static_assert(sizeof(MgDf2ConvAddRmsParams) == 28 && sizeof(MgDf2AddRmsParams) == 16 &&
+              sizeof(MgDf2AddParams) == 8);
 struct Df2DraftAttnParams {
     uint32_t anchor_pos; uint32_t B; uint32_t cap; uint32_t is_local;
     uint32_t window_size; uint32_t n_heads; uint32_t n_kv_heads; uint32_t head_dim;
@@ -670,6 +676,7 @@ struct MuseGlimmerModel::Impl {
     std::vector<size_t> slot_ngram_pre_verify_len;
 
     bool df2_loaded = false;
+    MgDf2Gains df2_gains;
     int df2_num_layers = 5;
     int df2_hidden = 6656;
     int df2_heads = 32;
@@ -5086,7 +5093,7 @@ struct MuseGlimmerModel::Impl {
             encode_linear(enc, B, df2_attn_out, dlw.o_proj, df2_proj_out, LinearCaller::Df2Draft);
 
             if (use_conv_fuse) {
-                MgDf2ConvAddRmsParams carp{B, D, (uint32_t)df2_group_size, df2_eps, 0u, 0u};
+                MgDf2ConvAddRmsParams carp{B, D, (uint32_t)df2_group_size, df2_eps, 0u, 0u, df2_gains.attention(i)};
                 [enc setComputePipelineState:p_df2_conv1_add_rmsnorm];
                 [enc setBuffer:df2_proj_out offset:0 atIndex:0];
                 [enc setBuffer:dlw.attn_conv_base offset:(size_t)2u * (size_t)D * 2u atIndex:1];
@@ -5107,12 +5114,13 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
                 [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+                MgDf2AddRmsParams add_rms{B, D, df2_eps, df2_gains.attention(i)};
                 [enc setComputePipelineState:p_df2_add_rmsnorm];
                 [enc setBuffer:df2_xc offset:0 atIndex:0];
                 [enc setBuffer:df2_res offset:0 atIndex:1];
                 [enc setBuffer:dlw.post_ln offset:0 atIndex:2];
                 [enc setBuffer:df2_x offset:0 atIndex:3];
-                [enc setBytes:&erp length:sizeof(erp) atIndex:4];
+                [enc setBytes:&add_rms length:sizeof(add_rms) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             }
 
@@ -5141,7 +5149,7 @@ struct MuseGlimmerModel::Impl {
             if (use_conv_fuse) {
                 const bool is_last = (i + 1 == df2_num_layers);
                 MgDf2ConvAddRmsParams carp{B, D, (uint32_t)df2_group_size, df2_eps,
-                                           is_last ? 1u : 0u, 1u};
+                                           is_last ? 1u : 0u, 1u, df2_gains.mlp(i)};
                 id<MTLBuffer> next_ln = is_last ? df2_final_norm : df2_layers[(size_t)(i + 1)].input_ln;
                 [enc setComputePipelineState:p_df2_conv1_add_rmsnorm];
                 [enc setBuffer:df2_proj_out offset:0 atIndex:0];
@@ -5163,7 +5171,7 @@ struct MuseGlimmerModel::Impl {
                 [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
                 [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                Q4ElemParams ap{B * D};
+                MgDf2AddParams ap{B * D, df2_gains.mlp(i)};
                 [enc setComputePipelineState:p_bf16_add_inplace];
                 [enc setBuffer:df2_res offset:0 atIndex:0];
                 [enc setBuffer:df2_xc offset:0 atIndex:1];
@@ -6492,6 +6500,9 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
 
     // Inspect assistant metadata before device setup or loading either set
     // of tensor values. Keep the checked catalog for the later reads.
+    const char* gain_env = std::getenv("WARPGRID_MG_DF2_GAINS");
+    if (gain_env && dflash2_dir.empty())
+        throw std::runtime_error("WARPGRID_MG_DF2_GAINS requires --dflash2");
     std::unique_ptr<SafetensorsFile> assistant;
     if (!dflash2_dir.empty()) {
         std::ifstream cf(dflash2_dir + "/config.json");
@@ -6504,6 +6515,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         assistant->open(dflash2_dir);
         mg_check_df2_weights(*assistant, shape, cfg.vocab_size);
 
+        impl_->df2_gains = MgDf2Gains::parse(gain_env, shape.layers);
         impl_->df2_num_layers = shape.layers;
         impl_->df2_hidden = shape.hidden;
         impl_->df2_heads = shape.heads;
@@ -7051,7 +7063,7 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
         // accepts all M rows via the Y dimension of the dispatch grid.
         impl_->p_bf16_gemm32 = impl_->metal4_lib
             ? impl_->make_pso("bf16_gemm_tiled32x64_kernel") : nil;
-        impl_->p_bf16_add_inplace = impl_->make_pso("qwen4_bf16_add_inplace_kernel");
+        impl_->p_bf16_add_inplace = impl_->make_pso("mg_df2_add_inplace");
         impl_->p_df2_concat_taps = impl_->make_pso("qwen4_df2_concat_taps_kernel");
         impl_->p_df2_store_ring_kv = impl_->make_pso("qwen4_df2_store_ring_kv_kernel");
         impl_->p_df2_rmsnorm = impl_->make_pso("rmsnorm_kernel");
@@ -7066,6 +7078,10 @@ void MuseGlimmerModel::load(const std::string& model_dir, int max_seq, int max_c
             impl_->p_bf16_linear_v2_sg16 = impl_->make_pso_optional("mg_bf16_linear_v2_sg16");
             impl_->p_df2_splitk_reduce_conv0 = impl_->make_pso_optional("mg_df2_splitk_reduce_and_conv0");
             impl_->p_df2_conv1_add_rmsnorm = impl_->make_pso_optional("mg_df2_conv1_add_rmsnorm");
+        }
+        if (gain_env) {
+            fprintf(stderr, "[mg-df2-gains] values=%s fused=%d\n", gain_env,
+                    int(impl_->df2_fusion_enabled && impl_->p_df2_conv1_add_rmsnorm != nil));
         }
         impl_->p_df2_conv = impl_->make_pso("dflash2_grouped_dyn_conv_kernel");
         impl_->p_df2_attn = impl_->make_pso("dflash2_block_attn_kernel");
@@ -8985,12 +9001,13 @@ void MuseGlimmerModel::draft_tokens(
             [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
+            MgDf2AddRmsParams add_rms{B, D, impl_->df2_eps, impl_->df2_gains.attention(i)};
             [enc setComputePipelineState:impl_->p_df2_add_rmsnorm];
             [enc setBuffer:impl_->df2_xc offset:0 atIndex:0];
             [enc setBuffer:impl_->df2_res offset:0 atIndex:1];
             [enc setBuffer:dlw.post_ln offset:0 atIndex:2];
             [enc setBuffer:impl_->df2_x offset:0 atIndex:3];
-            [enc setBytes:&erp length:sizeof(erp) atIndex:4];
+            [enc setBytes:&add_rms length:sizeof(add_rms) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
             impl_->encode_bf16_linear(enc, impl_->df2_x, dlw.mlp_conv_proj, impl_->df2_dyn, B, dyn_dim, D);
@@ -9025,7 +9042,7 @@ void MuseGlimmerModel::draft_tokens(
             [enc setBytes:&cv1 length:sizeof(cv1) atIndex:4];
             [enc dispatchThreads:MTLSizeMake(D, B, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-            Q4ElemParams ap{B * D};
+            MgDf2AddParams ap{B * D, impl_->df2_gains.mlp(i)};
             [enc setComputePipelineState:impl_->p_bf16_add_inplace];
             [enc setBuffer:impl_->df2_res offset:0 atIndex:0];
             [enc setBuffer:impl_->df2_xc offset:0 atIndex:1];

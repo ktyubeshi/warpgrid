@@ -345,7 +345,7 @@ static void isolate(Model& model, Impl* p, const Input& in, unsigned l, const La
             // Only consume the residual write from the existing add kernel.
             // Its uncentered norm is discarded. Recompute from the saved BF16.
             rms(p, enc, m, d, cfg.post_norm_eps, p->d_sub_out, lw.post_attention_layernorm);
-            ink::Df2RmsParams rp{m, d, cfg.rms_norm_eps};
+            ink::MgDf2AddRmsParams rp{m, d, cfg.rms_norm_eps, 1.f};
             [enc setComputePipelineState:add_bf16];
             [enc setBuffer:p->d_norm offset:0 atIndex:0];
             [enc setBuffer:p->d_hidden offset:0 atIndex:1];
