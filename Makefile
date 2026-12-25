@@ -125,6 +125,9 @@ tools/mg_wave16: tools/mg_wave16.mm tools/mg_wave16_pso.hpp src/models/muse_glim
 	$(CXX) $(OBJCXXFLAGS) $< -o $@ $(LDFLAGS)
 endif
 
+tools/mg_df2_replay: tools/mg_df2_replay.mm src/models/muse_glimmer/df2_replay.hpp src/models/muse_glimmer/metal/model.mm src/models/muse_glimmer/metal/model.hpp $(COMMON_HDRS) $(METAL_EMBED_HDR)
+	$(CXX) $(OBJCXXFLAGS) $< -o $@ $(LDFLAGS)
+
 tools/mg_wave15: tools/mg_wave15.mm tools/mg_wave16_pso.hpp src/models/muse_glimmer/metal/model.mm $(COMMON_HDRS) $(METAL_EMBED_HDR)
 	$(CXX) $(OBJCXXFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -235,10 +238,13 @@ tests/test_mg_cache_probe: tests/test_mg_cache_probe.cpp src/models/muse_glimmer
 tests/test_mg_df2_shape: tests/test_mg_df2_shape.cpp src/models/muse_glimmer/df2_shape.hpp $(COMMON_HDRS)
 	$(CXX) $(CXXFLAGS) $< -o $@
 
+tests/test_mg_df2_replay: tests/test_mg_df2_replay.cpp src/models/muse_glimmer/df2_replay.hpp src/models/muse_glimmer/draft_width.hpp src/json.hpp
+	$(CXX) $(CXXFLAGS) -UNDEBUG $< -o $@
+
 tests/test_mg_df2_gains: tests/test_mg_df2_gains.cpp src/models/muse_glimmer/df2_gains.hpp
 	$(CXX) $(CXXFLAGS) -UNDEBUG $< -o $@
 
-test: tests/test_mg_df2_gains tests/test_mg_df2_shape tests/test_weight_codec tests/test_mg_bitsplit tests/test_mg_g4
+test: tests/test_mg_df2_replay tests/test_mg_df2_gains tests/test_mg_df2_shape tests/test_weight_codec tests/test_mg_bitsplit tests/test_mg_g4
 
 tests/test_mg_id_range: tests/test_mg_id_range.cpp src/models/muse_glimmer/width_trace.hpp
 	$(CXX) $(CXXFLAGS) -UNDEBUG $< -o $@
@@ -248,6 +254,7 @@ test: tests/test_host tests/test_mg_cache_probe tests/test_mg_id_range tests/tes
 	./tests/test_mg_id_range
 	./tests/test_mg_df2_shape
 	./tests/test_mg_df2_gains
+	./tests/test_mg_df2_replay
 	./tests/test_weight_codec
 	./tests/test_mg_bitsplit
 	./tests/test_mg_g4
@@ -259,7 +266,7 @@ clean:
 	rm -f tests/test_mg_g4 tests/mg_g4_mlp tests/mg_g4_mlp.metallib tests/mg_g4_mlp.metallib.air
 	rm -f tests/test_mg_bitsplit tests/mg_bitsplit_down.metallib tests/mg_bitsplit_down.metallib.air
 	rm -f tests/test_weight_codec tests/mg_huff_pack tests/mg_huff_down tests/mg_huff_down.metallib tests/mg_huff_down.metallib.air tests/mg_huff_oracle.inc tests/mg_huff_oracle.inc.tmp
-	rm -f tests/test_mg_absolute_gqa tests/test_mg_df2_gains tests/test_mg_df2_shape tests/test_mg_tree_plan tests/test_mg_tree_metal tests/test_mg_tree_walk tests/mg_tree_plan.metallib tests/mg_tree_plan.metallib.air
+	rm -f tools/mg_df2_replay tests/test_mg_df2_replay tests/test_mg_absolute_gqa tests/test_mg_df2_gains tests/test_mg_df2_shape tests/test_mg_tree_plan tests/test_mg_tree_metal tests/test_mg_tree_walk tests/mg_tree_plan.metallib tests/mg_tree_plan.metallib.air
 	rm -rf $(TARGET) tests/test_mg_cache_probe tests/test_mg_id_range tests/test_mg_metal_commands tools/mg_server_probe tools/mg_lookup_replay tools/mg_wave15 tools/mg_wave16 tools/mg_wave16_*.metallib tools/mg_wave16_*.metallib.air tools/mg_projection tools/mg_wave17_o tools/mg_projection_fp32.metallib tools/mg_projection_fp32.metallib.air tools/mg_exact_check tools/mg_exact_int4.metallib tools/mg_exact_int4.metallib.air tools/mg_exact_wide.metallib tools/mg_exact_wide.metallib.air src/main.o src/models/inkling/metal/model.o src/models/qwen4/metal/model.o src/models/muse_glimmer/metal/model.o src/models/nemochonk/metal/model.o src/metal/deepseek_v41_metal.o src/metal/inkling_kernels.air src/metal/qwen4_kernels.air src/metal/exl3_kernels.air src/metal/deepseek_v41_kernels.air src/metal/muse_glimmer_kernels.air src/metal/muse_glimmer_int4_three_row.air src/metal/nemochonk_kernels.air src/metal/kernels.metallib src/metal/kernels_metallib_embed.hpp src/metal/kernels_source_embed.hpp tests/test_host tests/test_host_asan tests/test_host_asan.dSYM tests/test_host_cov tests/test_host_cov.dSYM tests/test_host_cov.profraw tests/test_host_cov.profdata tests/test_metal_kernels
 
 else

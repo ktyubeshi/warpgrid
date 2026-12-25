@@ -56,3 +56,74 @@ CPU checks from the repository root (Python 3.10+ and C++20):
 c++ -std=c++20 -Isrc tests/test_mg_df2_gains.cpp -o /tmp/test_mg_df2_gains && /tmp/test_mg_df2_gains
 python3 -m unittest bench.tests.test_mg_df2_gains bench.tests.test_mg_wave17_server
 ```
+
+## E4 — Draft Replay Evaluator
+
+Run a resident Metal worker to avoid repeating target inference for every
+candidate. The worker uses the same model directories as E3. It owns one
+model pair and a single slot for the run. It never starts an HTTP server.
+
+```sh
+make -j4 tools/mg_df2_replay tests/test_mg_df2_replay
+./tests/test_mg_df2_replay
+
+# Check baseline reproduction first.
+python3 tools/mg_df2_replay.py --model "$MODEL" --assistant "$DRAFT" \
+  --parity-only --out replay-parity
+
+# Unity and 20 single-axis changes, followed by held-out cross evaluation.
+python3 tools/mg_df2_replay.py --model "$MODEL" --assistant "$DRAFT" \
+  --k 7 --tokens 128 --rounds 0 --out replay-pilot
+
+# Joint search using the same candidate generator and report as E3.
+python3 tools/mg_df2_replay.py --model "$MODEL" --assistant "$DRAFT" \
+  --data bench/mg_df2_domains.json --rounds 2 --children 4 --seed 42 \
+  --cache-mib 2048 --out replay-search
+```
+
+1. Each prompt is rendered with the Muse chat template and low reasoning effort.
+   Capture uses ordinary greedy draft and target verify calls with unit gains.
+   It records the committed token stream, live proposals and the context K/V
+   produced from target taps. Rejected suffix rows are never committed.
+2. Only the ten residual gains may change. Context K/V is computed independently
+   from the taps, feature projection, normalization and per-layer K/V projections.
+   Changing those weights would require new tapes. Use one fixed width, model
+   pair and fusion mode per run.
+3. For each candidate the worker restores the prompt's K/V on device. Attention
+   uses only history before the current anchor. Each draft is compared to the
+   fixed continuation up to its first mismatch. The next anchor advances by
+   the matches plus a bonus, capped by EOS. A single remaining output is scalar.
+   The original budget determines tail widths so early EOS cannot leak into
+   the proposed block size. Candidate boundaries can differ from the reference.
+4. Unit replay must reproduce every live anchor, width, proposed token (even
+   rejected ones), and accepted length before scoring other candidates. Each
+   split starts from unity. The training tapes are released before collecting
+   test prompts. A parity-only run checks training prompts only.
+
+The cache is private Metal memory scoped to the process. No checkpoint changes,
+prompt text, raw IDs or K/V are written to result files. The default 2048 MiB cap
+covers snapshot buffers only. For five layers, eight KV heads, head dimension
+128 and BF16, each committed position costs 20 KiB. Increase the cap or reduce
+the data per split if necessary. Prompt tokens plus requested generation must
+fit both the context and the DF2 ring without wrap. Overflows, empty speculative
+runs, and parity failures stop the study. The timeout is per worker response,
+including a whole split for one candidate.
+
+* `parity.json` reports the checked splits, cache size and unit replay time.
+* `observations.jsonl` records one trace per prompt and candidate. Each tuple is
+  [absolute anchor position, proposal width, accepted count].
+* `report.json` uses E3's scoring, bootstrap and held-out matrix, with
+  `mode=fixed_greedy_replay`.
+
+This estimates acceptance on a fixed greedy trajectory. A different live
+verification width or batching path can change target rounding and future taps.
+The replay worker uses separate draft and verify calls, with no HTTP sampling
+processors, tree, adaptive width or chained verification. Validate finalists
+with E3 and measure actual tokens/second separately. This tool targets Apple
+Metal. Its host algorithm and protocol can be tested on Linux:
+
+```sh
+c++ -std=c++20 -Isrc tests/test_mg_df2_replay.cpp -o /tmp/test_mg_df2_replay
+/tmp/test_mg_df2_replay
+python3 -m unittest bench.tests.test_mg_df2_replay
+```

@@ -9,7 +9,7 @@
 
 namespace ink {
 
-// Immutable for the lifetime of a loaded assistant. Applies to every slot.
+// Fixed at model load in the server. The offline replay tool swaps gains between completed runs.
 struct MgDf2Gains {
     std::array<float, 10> values{1,1,1,1,1,1,1,1,1,1};
 
